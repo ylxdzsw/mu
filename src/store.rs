@@ -2502,9 +2502,9 @@ impl Store {
             })
             .with_context(|| format!("provider request not found: {exchange_id}"))?;
         let api = match recipe.format.as_str() {
-            "openai.chat_completions.v1" | "openai.chat_completions.v2" => {
-                ModelApi::ChatCompletions
-            }
+            "openai.chat_completions.v1"
+            | "openai.chat_completions.v2"
+            | "openai.chat_completions.v3" => ModelApi::ChatCompletions,
             "openai.responses.v1" | "openai.responses.v2" => ModelApi::Responses,
             "anthropic.messages.v1" | "anthropic.messages.v2" => ModelApi::AnthropicMessages,
             format => bail!("unsupported provider request format: {format}"),
@@ -5406,6 +5406,16 @@ mod tests {
 
     #[test]
     fn recorded_replay_selection_reconstructs_exactly_after_model_change() {
+        for format in [
+            "openai.chat_completions.v1",
+            "openai.chat_completions.v2",
+            ModelApi::ChatCompletions.request_format(),
+        ] {
+            check_chat_reconstruction(format);
+        }
+    }
+
+    fn check_chat_reconstruction(format: &str) {
         let (store, session) = test_session();
         store
             .start_turn(&session.id, "/tmp", None, &"run".into())
@@ -5424,9 +5434,11 @@ mod tests {
                         provider_id: "test".into(),
                         endpoint: String::new(),
                         model: "model".into(),
-                        payload: crate::provider::NativeReplayPayload::ChatReasoning(
-                            "trace".into(),
-                        ),
+                        payload: if format == ModelApi::ChatCompletions.request_format() {
+                            serde_json::from_value(serde_json::json!({"api":"chat", "data":{"reasoning_text":"trace", "reasoning_opaque":"token"}})).unwrap()
+                        } else {
+                            NativeReplayPayload::ChatReasoning("trace".into())
+                        },
                     }),
                 ),
             )
@@ -5449,7 +5461,8 @@ mod tests {
             )
             .unwrap();
 
-        let messages = store.load_context_messages(&session.id).unwrap();
+        let reopened = Store::open(&store.root).unwrap();
+        let messages = reopened.load_context_messages(&session.id).unwrap();
         let replay = messages.iter().find_map(|message| match message {
             Message::Assistant {
                 native_replay: Some(native),
@@ -5477,10 +5490,28 @@ mod tests {
             messages: request_messages,
         };
         let endpoint = "https://target.test/v1/chat/completions";
-        let native = request.json(ModelApi::ChatCompletions).unwrap();
+        let mut native = request.json(ModelApi::ChatCompletions).unwrap();
+        let assistant = native["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        if format == ModelApi::ChatCompletions.request_format() {
+            assert_eq!(assistant["reasoning_opaque"], "token");
+            assert_eq!(assistant["reasoning_text"], "trace");
+        } else {
+            assert_eq!(assistant["reasoning_content"], "trace");
+        }
+        if format == "openai.chat_completions.v1" {
+            let props = &mut native["tools"][0]["function"]["parameters"]["properties"];
+            props["command"]["description"] =
+                "Command to run with bash -lc; can be multiline".into();
+            props["cwd"]["description"] = "Working directory for this invocation; Prefer absolute path; Prefer this argument over `cd`".into();
+        }
         let recipe = store
             .request_recipe(
-                ModelApi::ChatCompletions.request_format(),
+                format,
                 &native,
                 serde_json::json!({
                     "native_replay_origins": replay_origins,
@@ -5504,7 +5535,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store
+            Store::open(&store.root)
+                .unwrap()
                 .reconstruct_provider_request(&session.id, &exchange)
                 .unwrap(),
             native

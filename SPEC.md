@@ -522,8 +522,9 @@ invocations suppress the bell.
 
 ### 5.2 Reasoning visibility
 
-- Chat Completions `reasoning_content` is open text. `detail` commits a compact
-  thought status; `full` streams the text.
+- Chat Completions may expose readable reasoning alongside signed or opaque
+  continuation state. `detail` commits a compact thought status; `full` streams
+  one readable representation, never opaque state or signatures.
 - Responses and Anthropic reasoning may be opaque. `detail` may show duration
   and a conservative provider summary title; `full` shows only summary text the
   provider exposed.
@@ -632,9 +633,9 @@ agent loop, tool executor, retries, and compaction remain protocol-neutral.
 The semantic transcript is always authoritative. Native replay follows these
 additional rules:
 
-- **Chat Completions:** completed open `reasoning_content` attached to tool-use
-  responses can replay across Chat providers and models. Empty and omitted
-  reasoning remain distinct.
+- **Chat Completions:** completed assistant messages, including turns without tool
+  calls, retain supported native reasoning fields. They replay only under the
+  same API and effective `replay_key`. Empty and omitted fields remain distinct.
 - **Responses:** requests are stateless (`store:false`; no
   `previous_response_id`). Completed output items replay only under the same API
   and effective `replay_key`.

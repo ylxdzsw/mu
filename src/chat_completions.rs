@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::provider::{
@@ -30,7 +30,16 @@ struct ChunkChoice {
 struct ChunkDelta {
     content: Option<String>,
     refusal: Option<String>,
-    reasoning_content: Option<Value>,
+    #[serde(default)]
+    reasoning_content: Value,
+    #[serde(default)]
+    reasoning: Value,
+    #[serde(default)]
+    reasoning_text: Value,
+    #[serde(default)]
+    reasoning_opaque: Value,
+    #[serde(default)]
+    reasoning_details: Value,
     tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
@@ -39,6 +48,8 @@ struct ToolCallDelta {
     index: usize,
     id: Option<String>,
     function: Option<FunctionDelta>,
+    #[serde(default)]
+    extra_content: Value,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -79,14 +90,165 @@ struct CompletionTokensDetailsJson {
     reasoning_tokens: Option<u64>,
 }
 
-type ToolCallAccumulator = BTreeMap<usize, (Option<String>, Option<String>, String)>;
+#[derive(Default)]
+struct PartialToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+    signature: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatReplay {
+    #[serde(flatten)]
+    fields: ChatFields,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tool_signatures: BTreeMap<String, String>,
+}
+
+/// Captured assistant-message extensions. Only the wire projection drops mirrors
+/// and validates signed formats; the journal retains the assembled records.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct ChatFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_opaque: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<Vec<Value>>,
+}
+
+impl ChatFields {
+    fn capture(&mut self, delta: &ChunkDelta) {
+        for (dest, src) in [
+            (&mut self.reasoning_content, &delta.reasoning_content),
+            (&mut self.reasoning, &delta.reasoning),
+            (&mut self.reasoning_text, &delta.reasoning_text),
+        ] {
+            if let Some(text) = src.as_str() {
+                dest.get_or_insert_default().push_str(text);
+            }
+        }
+        if let Some(opaque) = delta.reasoning_opaque.as_str()
+            && (!opaque.is_empty() || self.reasoning_opaque.is_none())
+        {
+            self.reasoning_opaque = Some(opaque.to_owned());
+        }
+        if let Some(details) = delta.reasoning_details.as_array() {
+            if details.is_empty() {
+                self.reasoning_details.get_or_insert_default();
+            }
+            for detail in details.iter().filter(|d| d.is_object()) {
+                append_detail(self.reasoning_details.get_or_insert_default(), detail);
+            }
+        }
+    }
+
+    fn replay_text_fields(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let plain = self.reasoning_details.is_none();
+        [
+            (
+                "reasoning_content",
+                self.reasoning_content.as_deref().filter(|_| plain),
+            ),
+            ("reasoning", self.reasoning.as_deref().filter(|_| plain)),
+            ("reasoning_text", self.reasoning_text.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, text)| Some((key, text?)))
+    }
+
+    fn replay_details(&self) -> impl Iterator<Item = &Value> {
+        self.reasoning_details.iter().flatten().filter(|d| {
+            // These tagged text records require a signature. Never replace a
+            // filtered record with its unsigned scalar mirror.
+            !(d["type"] == "reasoning.text"
+                && matches!(
+                    d["format"].as_str(),
+                    Some("anthropic-claude-v1" | "google-gemini-v1")
+                ))
+                || has_signature(d)
+        })
+    }
+
+    fn write_message_fields(&self, message: &mut Value) {
+        for (key, text) in self.replay_text_fields() {
+            message[key] = text.into();
+        }
+        if let Some(opaque) = &self.reasoning_opaque {
+            message["reasoning_opaque"] = opaque.clone().into();
+        }
+        if self.reasoning_details.is_some() {
+            message["reasoning_details"] = Value::Array(self.replay_details().cloned().collect());
+        }
+    }
+}
+
+impl ChatReplay {
+    pub(crate) fn approx_tokens(&self) -> u64 {
+        self.fields
+            .replay_text_fields()
+            .map(|(_, s)| s)
+            .chain(self.fields.replay_details().filter_map(detail_text))
+            .map(crate::provider::approx_tokens)
+            .sum()
+    }
+}
+
+fn detail_field(record: &Value) -> Option<&'static str> {
+    match record["type"].as_str()? {
+        "reasoning.text" => Some("text"),
+        "reasoning.summary" => Some("summary"),
+        _ => None,
+    }
+}
+
+fn detail_text(record: &Value) -> Option<&str> {
+    record[detail_field(record)?].as_str()
+}
+
+fn has_signature(record: &Value) -> bool {
+    record["signature"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+fn append_detail(records: &mut Vec<Value>, fragment: &Value) {
+    // Index is not a global identity: consecutive independently signed blocks
+    // can both have index zero. Only the last, still-open block can grow.
+    if let Some(field) = detail_field(fragment)
+        && let Some(last) = records.last_mut()
+        && last["type"] == fragment["type"]
+        && !has_signature(last)
+        && ["id", "index", "format"].iter().all(|&key| {
+            last[key].is_null() || fragment[key].is_null() || last[key] == fragment[key]
+        })
+    {
+        for (key, value) in fragment.as_object().unwrap() {
+            if key == field
+                && let Some(text) = value.as_str()
+                && let Some(Value::String(prev)) = last.get_mut(key)
+            {
+                prev.push_str(text);
+            } else if !value.is_null() {
+                last[key] = value.clone();
+            }
+        }
+    } else {
+        records.push(fragment.clone());
+    }
+}
 
 #[derive(Default)]
 struct StreamParseState {
     content: String,
     refusal: Option<String>,
-    reasoning_content: Option<String>,
-    tool_accum: ToolCallAccumulator,
+    replay: ChatReplay,
+    display_source: Option<&'static str>,
+    display_reasoning: Option<String>,
+    tool_accum: BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<FinishReason>,
     usage: Option<Usage>,
     service_tier: Option<String>,
@@ -117,35 +279,47 @@ pub(crate) async fn stream(
     if state.reasoning_active {
         on_event(StreamEvent::ReasoningEnd)?;
     }
+    finish(state, request, &provider.endpoint)
+}
+
+fn finish(
+    mut state: StreamParseState,
+    request: &Request,
+    endpoint: &str,
+) -> Result<StreamResult, ProviderError> {
     let finish_reason = finalized_finish_reason(&state);
 
-    let has_tool_calls = !state.tool_accum.is_empty();
-    let validate_arguments = matches!(finish_reason, FinishReason::ToolCalls);
-    let tool_calls = has_tool_calls
-        .then(|| completed_tool_calls(state.tool_accum, validate_arguments))
-        .transpose()?;
+    let mut calls = Vec::with_capacity(state.tool_accum.len());
+    for partial in state.tool_accum.into_values() {
+        let (call, signature) = partial.complete(finish_reason == FinishReason::ToolCalls)?;
+        if let Some(signature) = signature {
+            state
+                .replay
+                .tool_signatures
+                .insert(call.id.clone(), signature);
+        }
+        calls.push(call);
+    }
+    let tool_calls = (!calls.is_empty()).then_some(calls);
     let content = (!state.content.is_empty()).then_some(state.content);
-    let reasoning_content = state.reasoning_content;
-    let native_response = Some(serde_json::json!({
+    let mut assistant = serde_json::json!(state.replay.fields);
+    let has_replay = state.replay != ChatReplay::default();
+    assistant["role"] = "assistant".into();
+    assistant["content"] = serde_json::json!(content);
+    assistant["refusal"] = serde_json::json!(state.refusal);
+    assistant["tool_calls"] = serde_json::json!(tool_calls.as_ref().map(|calls| {
+        calls
+            .iter()
+            .map(|call| tool_call_json(call, Some(&state.replay)))
+            .collect::<Vec<_>>()
+    }));
+    let native_response = serde_json::json!({
         "object": "chat.completion",
         "model": request.model.model_id,
         "service_tier": state.service_tier,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
-                "refusal": state.refusal,
-                "reasoning_content": reasoning_content,
-                "tool_calls": tool_calls.as_ref().map(|calls| calls.iter().map(|call| serde_json::json!({
-                    "id": &call.id,
-                    "type": "function",
-                    "function": {
-                        "name": "bash",
-                        "arguments": &call.arguments,
-                    },
-                })).collect::<Vec<_>>()),
-            },
+            "message": assistant,
             "finish_reason": match state.finish_reason.as_ref().unwrap_or(&FinishReason::Stop) {
                 FinishReason::Stop => "stop",
                 FinishReason::ToolCalls => "tool_calls",
@@ -166,22 +340,24 @@ pub(crate) async fn stream(
                 "reasoning_tokens": usage.reasoning_output_tokens,
             },
         })),
-    }));
-    let native_replay = reasoning_content
-        .as_ref()
-        .filter(|_| has_tool_calls)
-        .map(|reasoning| NativeReplay {
-            provider_id: request.model.provider_id.clone(),
-            endpoint: provider.endpoint.clone(),
-            model: request.model.model_id.clone(),
-            payload: NativeReplayPayload::ChatReasoning(reasoning.clone()),
-        });
-    let message = Message::assistant(content, reasoning_content, tool_calls, native_replay);
+    });
+    let native_replay = (has_replay
+        && matches!(
+            finish_reason,
+            FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Resume
+        ))
+    .then(|| NativeReplay {
+        provider_id: request.model.provider_id.clone(),
+        endpoint: endpoint.to_owned(),
+        model: request.model.model_id.clone(),
+        payload: NativeReplayPayload::Chat(Box::new(state.replay)),
+    });
+    let message = Message::assistant(content, state.display_reasoning, tool_calls, native_replay);
     Ok(StreamResult {
         message,
         finish_reason,
         usage: state.usage,
-        native_response,
+        native_response: Some(native_response),
     })
 }
 
@@ -245,30 +421,22 @@ fn chat_message_json(message: &Message) -> Vec<Value> {
                 "role": "assistant",
                 "content": content,
             });
-            if let Some(NativeReplay {
-                payload: NativeReplayPayload::ChatReasoning(reasoning),
-                ..
-            }) = native_replay.as_ref()
-            {
-                value["reasoning_content"] = Value::String(reasoning.clone());
-            }
-            let tool_calls = tool_calls.collect::<Vec<_>>();
-            if !tool_calls.is_empty() {
-                value["tool_calls"] = Value::Array(
-                    tool_calls
-                        .into_iter()
-                        .map(|call| {
-                            serde_json::json!({
-                                "id": call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": "bash",
-                                    "arguments": &call.arguments,
-                                },
-                            })
-                        })
-                        .collect(),
-                );
+            let replay = match native_replay.as_ref().map(|native| &native.payload) {
+                Some(NativeReplayPayload::ChatReasoning(text)) => {
+                    value["reasoning_content"] = text.clone().into();
+                    None
+                }
+                Some(NativeReplayPayload::Chat(replay)) => {
+                    replay.fields.write_message_fields(&mut value);
+                    Some(replay.as_ref())
+                }
+                _ => None,
+            };
+            let calls: Vec<_> = tool_calls
+                .map(|call| tool_call_json(call, replay))
+                .collect();
+            if !calls.is_empty() {
+                value["tool_calls"] = Value::Array(calls);
             }
             vec![value]
         }
@@ -310,6 +478,17 @@ fn chat_message_json(message: &Message) -> Vec<Value> {
             messages
         }
     }
+}
+
+fn tool_call_json(call: &ToolCall, replay: Option<&ChatReplay>) -> Value {
+    let mut value = serde_json::json!({
+        "id": call.id, "type": "function",
+        "function": { "name": "bash", "arguments": call.arguments }
+    });
+    if let Some(signature) = replay.and_then(|r| r.tool_signatures.get(&call.id)) {
+        value["extra_content"] = serde_json::json!({"google":{"thought_signature":signature}});
+    }
+    value
 }
 
 fn user_content_json(content: &UserContent) -> Value {
@@ -397,20 +576,41 @@ fn consume_event(
     }
 
     if let Some(choice) = parsed.choices.first() {
-        let reasoning_delta = choice.delta.reasoning_content.as_ref().and_then(|value| {
-            let reasoning = state.reasoning_content.get_or_insert_default();
-            let text = reasoning_text_from_value(value)?;
-            reasoning.push_str(&text);
-            Some(text)
+        let delta = &choice.delta;
+        state.replay.fields.capture(delta);
+        // Select a readable channel once per assistant message, so even mirrors
+        // arriving in different SSE frames are not printed twice.
+        let details: String = delta
+            .reasoning_details
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(detail_text)
+            .collect();
+        let content = reasoning_text_from_value(&delta.reasoning_content);
+        let readable = [
+            ("reasoning_details", Some(details.as_str())),
+            ("reasoning_content", content.as_deref()),
+            ("reasoning", delta.reasoning.as_str()),
+            ("reasoning_text", delta.reasoning_text.as_str()),
+        ]
+        .into_iter()
+        .find_map(|(key, text)| {
+            let text = text.filter(|s| !s.is_empty())?;
+            (*state.display_source.get_or_insert(key) == key).then_some(text)
         });
-        if let Some(text) = reasoning_delta {
+        if let Some(text) = readable {
+            state
+                .display_reasoning
+                .get_or_insert_default()
+                .push_str(text);
             if !state.reasoning_active {
                 on_event(StreamEvent::ReasoningStart(
                     ReasoningVisibility::StreamedTrace,
                 ))?;
                 state.reasoning_active = true;
             }
-            on_event(StreamEvent::ReasoningDelta(text))?;
+            on_event(StreamEvent::ReasoningDelta(text.to_owned()))?;
         } else if state.reasoning_active
             && (choice.delta.content.is_some()
                 || choice.delta.refusal.is_some()
@@ -436,19 +636,23 @@ fn consume_event(
         }
         if let Some(ref tcs) = choice.delta.tool_calls {
             for tc in tcs {
-                let entry = state
-                    .tool_accum
-                    .entry(tc.index)
-                    .or_insert_with(|| (None, None, String::new()));
+                let entry = state.tool_accum.entry(tc.index).or_default();
+                if let Some(signature) = tc
+                    .extra_content
+                    .pointer("/google/thought_signature")
+                    .and_then(Value::as_str)
+                {
+                    entry.signature = Some(signature.to_owned());
+                }
                 if let Some(id) = tc.id.as_deref().filter(|id| !id.is_empty()) {
-                    entry.0 = Some(id.to_string());
+                    entry.id = Some(id.to_string());
                 }
                 if let Some(ref f) = tc.function {
                     if let Some(name) = f.name.as_deref().filter(|name| !name.is_empty()) {
-                        entry.1 = Some(name.to_string());
+                        entry.name = Some(name.to_string());
                     }
                     if let Some(ref args) = f.arguments {
-                        entry.2.push_str(args);
+                        entry.arguments.push_str(args);
                     }
                 }
                 let arguments_delta = tc
@@ -498,28 +702,25 @@ fn finalized_finish_reason(state: &StreamParseState) -> FinishReason {
     }
 }
 
-fn completed_tool_calls(
-    tool_accum: ToolCallAccumulator,
-    validate_arguments: bool,
-) -> Result<Vec<ToolCall>, ProviderError> {
-    tool_accum
-        .into_values()
-        .map(|(id, name, arguments)| {
-            let id = id.unwrap_or_else(|| "call".into());
-            let name = name.unwrap_or_default();
-            if name != "bash" {
-                return Err(ProviderError::Protocol(format!(
-                    "Chat Completions tool call `{id}` calls unsupported tool `{name}`"
-                )));
-            }
-            let arguments = if validate_arguments {
-                validate_completed_tool_arguments(&arguments)?
-            } else {
-                arguments
-            };
-            Ok(ToolCall { id, arguments })
-        })
-        .collect()
+impl PartialToolCall {
+    fn complete(
+        self,
+        validate_arguments: bool,
+    ) -> Result<(ToolCall, Option<String>), ProviderError> {
+        let id = self.id.unwrap_or_else(|| "call".into());
+        let name = self.name.unwrap_or_default();
+        if name != "bash" {
+            return Err(ProviderError::Protocol(format!(
+                "Chat Completions tool call `{id}` calls unsupported tool `{name}`"
+            )));
+        }
+        let arguments = if validate_arguments {
+            validate_completed_tool_arguments(&self.arguments)?
+        } else {
+            self.arguments
+        };
+        Ok((ToolCall { id, arguments }, self.signature))
+    }
 }
 
 fn reasoning_text_from_value(value: &Value) -> Option<String> {
@@ -756,12 +957,12 @@ mod tests {
             "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\"},\"finish_reason\":null}]}";
         let mut state = StreamParseState::default();
         consume_event(data, &mut state, &mut on_event).unwrap();
-        assert_eq!(state.reasoning_content.as_deref(), Some(""));
+        assert_eq!(state.replay.fields.reasoning_content.as_deref(), Some(""));
 
         let data = "{\"choices\":[{\"delta\":{},\"finish_reason\":null}]}";
         let mut state = StreamParseState::default();
         consume_event(data, &mut state, &mut on_event).unwrap();
-        assert!(state.reasoning_content.is_none());
+        assert!(state.replay.fields.reasoning_content.is_none());
     }
 
     #[test]
@@ -782,50 +983,33 @@ mod tests {
 
     #[test]
     fn validates_only_completed_tool_call_arguments() {
-        let calls = |arguments: &str| {
-            BTreeMap::from([(
-                0,
-                (Some("call_1".into()), Some("bash".into()), arguments.into()),
-            )])
+        let call = |name: &str, args: &str, validate| {
+            PartialToolCall {
+                id: Some("call_1".into()),
+                name: Some(name.into()),
+                arguments: args.into(),
+                signature: None,
+            }
+            .complete(validate)
+            .map(|(call, _)| call)
         };
 
-        assert_eq!(
-            completed_tool_calls(calls("  \n"), true).unwrap()[0].arguments,
-            "{}"
-        );
+        assert_eq!(call("bash", "  \n", true).unwrap().arguments, "{}");
         let preserved = "  {\"command\":\"pwd\"} \n";
-        assert_eq!(
-            completed_tool_calls(calls(preserved), true).unwrap()[0].arguments,
-            preserved
-        );
+        assert_eq!(call("bash", preserved, true).unwrap().arguments, preserved);
         for invalid in ["{", "[]", "\"text\"", "1", "true", "null"] {
             assert!(
-                matches!(
-                    completed_tool_calls(calls(invalid), true),
-                    Err(ProviderError::Protocol(_))
-                ),
+                matches!(call("bash", invalid, true), Err(ProviderError::Protocol(_))),
                 "accepted {invalid}"
             );
         }
         assert!(matches!(
-            completed_tool_calls(
-                calls(r#"{"command":"pwd","command":"whoami"}"#),
-                true
-            ),
+            call("bash", r#"{"command":"pwd","command":"whoami"}"#, true),
             Err(ProviderError::Protocol(message)) if message.contains("duplicate key `command`")
         ));
-        assert_eq!(
-            completed_tool_calls(calls("{"), false).unwrap()[0].arguments,
-            "{"
-        );
+        assert_eq!(call("bash", "{", false).unwrap().arguments, "{");
         assert!(matches!(
-            completed_tool_calls(
-                BTreeMap::from([(
-                    0,
-                    (Some("call_1".into()), Some("python".into()), "{}".into())
-                )]),
-                true
-            ),
+            call("python", "{}", true),
             Err(ProviderError::Protocol(_))
         ));
     }
@@ -928,8 +1112,229 @@ mod tests {
         }
 
         assert_eq!(
-            state.reasoning_content.as_deref(),
+            state.replay.fields.reasoning_content.as_deref(),
             Some("  first line\n\tsecond line  ")
+        );
+    }
+
+    fn completed_message(deltas: Vec<Value>, reason: &str) -> (Message, String) {
+        let mut state = StreamParseState::default();
+        let mut displayed = String::new();
+        for (delta, finish_reason) in deltas
+            .into_iter()
+            .map(|d| (d, None))
+            .chain([(serde_json::json!({}), Some(reason))])
+        {
+            let frame =
+                serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish_reason}]});
+            consume_event(&frame.to_string(), &mut state, &mut |event| {
+                if let StreamEvent::ReasoningDelta(text) = event {
+                    displayed.push_str(&text);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        (
+            finish(
+                state,
+                &request(None, vec![]),
+                "http://local/chat/completions",
+            )
+            .unwrap()
+            .message,
+            displayed,
+        )
+    }
+
+    fn call_delta() -> Value {
+        serde_json::json!({"tool_calls":[{"index":0,"id":"call-1","function":{"name":"bash","arguments":"{}"}}]})
+    }
+
+    fn tool_result() -> Message {
+        Message::Tool {
+            content: "ok".into(),
+            attachments: vec![],
+            tool_call_id: "call-1".into(),
+        }
+    }
+
+    #[test]
+    fn scalar_replay_keeps_earlier_answers_and_tool_turns() {
+        use serde_json::json;
+        for key in ["reasoning_content", "reasoning"] {
+            let (answer, text) = completed_message(
+                vec![
+                    json!({key:"  first"}),
+                    json!({key:" trace\n", "content":"answer"}),
+                ],
+                "stop",
+            );
+            assert_eq!(text, "  first trace\n");
+            let (call, _) =
+                completed_message(vec![json!({key:"next"}), call_delta()], "tool_calls");
+            let history = chat_messages_json(&[
+                answer,
+                call,
+                tool_result(),
+                Message::User {
+                    content: "continue".into(),
+                },
+            ]);
+            assert_eq!(
+                history[0],
+                json!({"role":"assistant","content":"answer",key:"  first trace\n"})
+            );
+            assert_eq!(history[1][key], "next");
+            assert_eq!(
+                history[1]["tool_calls"][0]["id"],
+                history[2]["tool_call_id"]
+            );
+            assert_eq!(history[3]["role"], "user");
+        }
+    }
+
+    #[test]
+    fn structured_replay_preserves_signed_block_boundaries_and_hides_mirrors() {
+        use serde_json::json;
+        let record = |detail| json!({"reasoning_details":[detail]});
+        let first =
+            json!({"type":"reasoning.text","index":0,"format":"anthropic-claude-v1","text":"one"});
+        let second = json!({"type":"reasoning.text","index":0,"text":"two","signature":"s2"});
+        let encrypted = json!({"type":"reasoning.encrypted","data":"ciphertext","metadata":42});
+        let unknown = json!({"type":"future","text":"not for display"});
+        let (call, displayed) = completed_message(
+            vec![
+                json!({"reasoning_details":[first],"reasoning":"one"}),
+                record(json!({"type":"reasoning.text","text":"!"})),
+                json!({"content":"answer"}),
+                record(json!({"type":"reasoning.text","signature":"s1","index":0})),
+                record(second.clone()),
+                record(json!({"type":"reasoning.summary","summary":"sum","id":"r"})),
+                record(json!({"type":"reasoning.summary","summary":"mary"})),
+                json!({"reasoning_details":[encrypted, encrypted, unknown]}),
+                json!({"reasoning_details":[]}),
+                record(
+                    json!({"type":"reasoning.text","format":"anthropic-claude-v1","text":"unsigned"}),
+                ),
+                json!({"reasoning":"late mirror"}),
+                call_delta(),
+            ],
+            "tool_calls",
+        );
+        assert_eq!(displayed, "one!twosummaryunsigned");
+        let history = chat_messages_json(&[call, tool_result()]);
+        assert_eq!(
+            history[0]["reasoning_details"],
+            json!([
+                {"type":"reasoning.text","index":0,"format":"anthropic-claude-v1","text":"one!","signature":"s1"},
+                second, {"type":"reasoning.summary","summary":"summary","id":"r"}, encrypted, encrypted, unknown
+            ])
+        );
+        assert!(history[0].get("reasoning").is_none());
+        assert!(history[1].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn opaque_replay_keeps_latest_whole_value_even_after_tool_delta() {
+        use serde_json::json;
+        for with_text in [false, true] {
+            let mut deltas = vec![json!({"reasoning_opaque":"old"})];
+            if with_text {
+                deltas.extend([
+                    json!({"reasoning_text":"ab"}),
+                    json!({"reasoning_text":" c"}),
+                ]);
+            }
+            deltas.extend([
+                call_delta(),
+                json!({"reasoning_opaque":"new"}),
+                json!({"reasoning_opaque":""}),
+            ]);
+            let (call, displayed) = completed_message(deltas, "tool_calls");
+            let history = chat_messages_json(&[call, tool_result()]);
+            assert_eq!(history[0]["reasoning_opaque"], "new");
+            assert_eq!(
+                history[0]["reasoning_text"].as_str(),
+                with_text.then_some("ab c")
+            );
+            assert_eq!(displayed, if with_text { "ab c" } else { "" });
+        }
+    }
+
+    #[test]
+    fn tool_signature_follows_its_call_and_not_the_semantic_projection() {
+        use serde_json::json;
+        let (call, displayed) = completed_message(
+            vec![
+                json!({"tool_calls":[{"index":3,"extra_content":{"google":{"thought_signature":"sig", "other":"ignored"},"other":true}}]}),
+                call_delta(),
+                json!({"tool_calls":[{"index":3,"id":"call-2","function":{"name":"bash","arguments":"{}"}}]}),
+            ],
+            "tool_calls",
+        );
+        assert_eq!(displayed, "");
+        let messages = [
+            call,
+            tool_result(),
+            Message::Tool {
+                content: "ok".into(),
+                attachments: vec![],
+                tool_call_id: "call-2".into(),
+            },
+        ];
+        let mut wire = chat_messages_json(&messages);
+        let calls = wire[0]["tool_calls"].as_array_mut().unwrap();
+        assert!(calls[0].get("extra_content").is_none());
+        assert_eq!(calls[1]["id"], "call-2");
+        assert_eq!(
+            calls[1].as_object_mut().unwrap().remove("extra_content"),
+            Some(json!({"google":{"thought_signature":"sig"}}))
+        );
+        let semantic = crate::provider::filter_native_replay_for_origins(
+            &messages,
+            ModelApi::ChatCompletions,
+            &[],
+        );
+        assert_eq!(chat_messages_json(&semantic), wire);
+    }
+
+    #[test]
+    fn only_observed_well_typed_extensions_are_replayed() {
+        use serde_json::json;
+        for (delta, expected) in [
+            (json!({}), json!({})),
+            (
+                json!({"reasoning":true,"reasoning_content":{"text":"display only"},"reasoning_details":42,"reasoning_opaque":[],"unknown":7}),
+                json!({}),
+            ),
+            (
+                json!({"reasoning":"","reasoning_text":null}),
+                json!({"reasoning":""}),
+            ),
+            (
+                json!({"reasoning_details":[],"reasoning":"mirror"}),
+                json!({"reasoning_details":[]}),
+            ),
+            (
+                json!({"reasoning_opaque":"opaque"}),
+                json!({"reasoning_opaque":"opaque"}),
+            ),
+        ] {
+            let (message, _) = completed_message(vec![delta, json!({"content":"answer"})], "stop");
+            let mut expected = expected;
+            expected["role"] = "assistant".into();
+            expected["content"] = "answer".into();
+            assert_eq!(chat_message_json(&message), [expected]);
+        }
+        let (partial, _) = completed_message(
+            vec![json!({"reasoning_opaque":"partial","content":"answer"})],
+            "length",
+        );
+        assert!(
+            chat_message_json(&partial)[0]
+                .get("reasoning_opaque")
+                .is_none()
         );
     }
 

@@ -197,8 +197,10 @@ configuration field or default and does not change context metadata, effective
 reference](cli.md) for adapter mappings and restrictions.
 
 `replay_key` is a non-empty, non-secret compatibility label, defaulting to
-`provider/model`. Responses and Anthropic native state is shared only within
-the same API and effective key; Chat Completions replay is API-wide.
+`provider/model`. All adapters share native state only within the same API and
+effective key. Sharing a key allows signed or opaque reasoning to be sent
+across models and endpoints; use it only for compatible targets. A different
+API or key uses semantic history without modifying the session journal.
 
 ## Environment
 

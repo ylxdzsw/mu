@@ -134,6 +134,9 @@ fn message_approx_tokens(message: &Message, keep_native_replay: bool) -> u64 {
                 Some(NativeReplayPayload::ChatReasoning(reasoning)) => {
                     semantic.saturating_add(approx_tokens(reasoning))
                 }
+                Some(NativeReplayPayload::Chat(replay)) => {
+                    semantic.saturating_add(replay.approx_tokens())
+                }
                 Some(NativeReplayPayload::ResponsesOutput(items))
                 | Some(NativeReplayPayload::AnthropicContent(items)) => {
                     approx_tokens(&serde_json::to_string(items).unwrap_or_default())
@@ -194,6 +197,7 @@ pub struct ReplayOrigin {
 #[serde(tag = "api", content = "data", rename_all = "snake_case")]
 pub enum NativeReplayPayload {
     ChatReasoning(String),
+    Chat(Box<crate::chat_completions::ChatReplay>),
     ResponsesOutput(Vec<Value>),
     AnthropicContent(Vec<Value>),
 }
@@ -207,7 +211,9 @@ impl NativeReplay {
 impl NativeReplayPayload {
     pub(crate) fn api(&self) -> ModelApi {
         match self {
-            NativeReplayPayload::ChatReasoning(_) => ModelApi::ChatCompletions,
+            NativeReplayPayload::ChatReasoning(_) | NativeReplayPayload::Chat(_) => {
+                ModelApi::ChatCompletions
+            }
             NativeReplayPayload::ResponsesOutput(_) => ModelApi::Responses,
             NativeReplayPayload::AnthropicContent(_) => ModelApi::AnthropicMessages,
         }
@@ -281,9 +287,8 @@ pub(crate) fn native_replay_compatible_for_config(
     if native.api() != target_api {
         return false;
     }
-    target_api == ModelApi::ChatCompletions
-        || config.replay_key(&native.provider_id, &native.model)
-            == config.replay_key(&target.provider_id, &target.model_id)
+    config.replay_key(&native.provider_id, &native.model)
+        == config.replay_key(&target.provider_id, &target.model_id)
 }
 
 pub fn filter_native_replay_for_origins(
@@ -340,7 +345,7 @@ impl ModelApi {
 
     pub fn request_format(self) -> &'static str {
         match self {
-            Self::ChatCompletions => "openai.chat_completions.v2",
+            Self::ChatCompletions => "openai.chat_completions.v3",
             Self::Responses => "openai.responses.v2",
             Self::AnthropicMessages => "anthropic.messages.v2",
         }
@@ -1945,6 +1950,45 @@ mod tests {
     }
 
     #[test]
+    fn chat_replay_projects_by_api_and_key_without_modifying_history() {
+        let payload = serde_json::from_value(serde_json::json!({
+            "api":"chat", "data": {"reasoning":"display mirror", "reasoning_details":[
+                {"type":"reasoning.summary","summary":"summary"},
+                {"type":"reasoning.encrypted","data":"not plaintext tokens"}
+            ], "reasoning_opaque":"opaque state"}
+        }))
+        .unwrap();
+        let messages = vec![replay_message(payload)];
+        let target = target_model();
+        for (config, api, retain) in [
+            (
+                replay_config(Some("shared"), Some("shared")),
+                ModelApi::ChatCompletions,
+                true,
+            ),
+            (replay_config(None, None), ModelApi::ChatCompletions, false),
+            (
+                replay_config(Some("shared"), Some("shared")),
+                ModelApi::Responses,
+                false,
+            ),
+            (
+                replay_config(Some("shared"), Some("shared")),
+                ModelApi::ChatCompletions,
+                true,
+            ),
+        ] {
+            let filtered = filter_native_replay_for_config(&messages, &config, &target, api);
+            assert_eq!(!native_replay_origins(&filtered).is_empty(), retain);
+            assert_eq!(filtered[0].assistant_text().as_deref(), Some("semantic"));
+            assert_eq!(
+                estimate_messages_tokens(&messages, &config, &target, api),
+                approx_tokens("semantic") + if retain { approx_tokens("summary") } else { 0 }
+            );
+        }
+    }
+
+    #[test]
     fn replay_filter_respects_keys_and_api() {
         let messages = vec![replay_message(NativeReplayPayload::ResponsesOutput(vec![
             serde_json::json!({"type":"reasoning","encrypted_content":"opaque"}),
@@ -1997,7 +2041,7 @@ mod tests {
         assert!(matches!(
             &filtered[0],
             Message::Assistant {
-                native_replay: Some(_),
+                native_replay: None,
                 ..
             }
         ));
