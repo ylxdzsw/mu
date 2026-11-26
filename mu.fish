@@ -442,44 +442,19 @@ function _mu_fish_model_records
 end
 
 function _mu_fish_model_candidates --argument-names fragment
+    if string match -q '*@*' -- "$fragment"
+        set -l reference (string split -m 1 @ -- "$fragment")[1]
+        test -n "$reference"; and not string match -q '*:' -- "$reference"; or return 0
+        printf '%s\n' "$reference@"{fast,standard,ultrafast}
+        return 0
+    end
+
     set -e argv[1]
     set -l records $argv
     test (count $records) -gt 0; or set records (_mu_fish_model_records 2>/dev/null)
     test (count $records) -gt 0; or return 0
 
     set -l matches
-    if string match -q '*@*' -- "$fragment"
-        set -l reference (string replace -r '@.*$' '' -- "$fragment")
-        if string match -q '*:*' -- "$reference"
-            set -l model_prefix (string replace -r ':.*$' '' -- "$reference")
-            set -l effort_prefix (string replace -r '^[^:]*:' '' -- "$reference")
-            test -n "$effort_prefix"; or return 0
-            for field_index in 2 1
-                for record in $records
-                    set -l fields (string split \t -- "$record")
-                    set -l model "$fields[$field_index]"
-                    test -n "$model"; or continue
-                    string match -q "$model_prefix*" -- "$model"; or continue
-                    contains -- "$model:$effort_prefix@fast" $matches; or set -a matches "$model:$effort_prefix@fast"
-                    contains -- "$model:$effort_prefix@standard" $matches; or set -a matches "$model:$effort_prefix@standard"
-                end
-            end
-        else
-            for field_index in 2 1
-                for record in $records
-                    set -l fields (string split \t -- "$record")
-                    set -l model "$fields[$field_index]"
-                    test -n "$model"; or continue
-                    string match -q "$reference*" -- "$model"; or continue
-                    contains -- "$model@fast" $matches; or set -a matches "$model@fast"
-                    contains -- "$model@standard" $matches; or set -a matches "$model@standard"
-                end
-            end
-        end
-        printf '%s\n' $matches
-        return 0
-    end
-
     for field_index in 2 1
         for record in $records
             set -l fields (string split \t -- "$record")
@@ -544,12 +519,11 @@ function _mu_fish_model_completion_transition --argument-names fragment
 end
 
 function _mu_fish_native_model_candidates
-    set -l records (_mu_fish_model_records 2>/dev/null)
     set -l fragment (commandline -ct)
     if set -q _MU_FISH_SPECULATIVE_MODEL_BUFFER[1]; and test -n "$_MU_FISH_SPECULATIVE_MODEL_BUFFER"; and string match -q '*:' -- "$fragment"
         printf '%s\n' "$fragment"
     end
-    _mu_fish_model_candidates "$fragment" $records
+    _mu_fish_model_candidates "$fragment"
 end
 
 function _mu_fish_install_model_completion

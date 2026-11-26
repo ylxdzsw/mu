@@ -17,6 +17,7 @@ pub struct ResolvedModelRef {
 pub enum Processing {
     Fast,
     Standard,
+    Ultrafast,
 }
 
 impl Processing {
@@ -24,6 +25,7 @@ impl Processing {
         match self {
             Self::Fast => "fast",
             Self::Standard => "standard",
+            Self::Ultrafast => "ultrafast",
         }
     }
 
@@ -31,6 +33,7 @@ impl Processing {
         match self {
             Self::Fast => "priority",
             Self::Standard => "default",
+            Self::Ultrafast => "ultrafast",
         }
     }
 }
@@ -218,8 +221,9 @@ pub(crate) fn split_processing(raw: &str) -> Result<(&str, Option<Processing>)> 
     let processing = match suffix {
         "fast" => Processing::Fast,
         "standard" => Processing::Standard,
+        "ultrafast" => Processing::Ultrafast,
         _ => bail!(
-            "invalid processing suffix `@{suffix}`: use `@fast` or `@standard` after the optional effort"
+            "invalid processing suffix `@{suffix}`: use `@fast`, `@standard`, or `@ultrafast` after the optional effort"
         ),
     };
     if base.is_empty() {
@@ -405,6 +409,7 @@ mod tests {
         for (suffix, processing) in [
             ("fast", Processing::Fast),
             ("standard", Processing::Standard),
+            ("ultrafast", Processing::Ultrafast),
         ] {
             let fixed =
                 resolve_model_ref(&test_config(), &format!("alpha/common-model:high@{suffix}"))

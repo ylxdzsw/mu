@@ -412,6 +412,12 @@ _mu_zsh_models_json() {
 
 _mu_zsh_model_query() {
   local fragment=$1 mode=${2:-candidates}
+  if [[ "$mode" == candidates && "$fragment" == *@* ]]; then
+    local reference=${fragment%%@*}
+    [[ -n "$reference" && "$reference" != *: ]] || return 0
+    print -rl -- "$reference@"{fast,standard,ultrafast}
+    return 0
+  fi
   local json
   if (( ${+_mu_zsh_completion_models} )); then
     json=$_mu_zsh_completion_models
@@ -433,39 +439,14 @@ _mu_zsh_model_query() {
       efforts: (.supported_efforts // [])
     }] as $models
     | if $mode == "candidates" then
-        if ($fragment | contains("@")) then
-          ($fragment | split("@")[0]) as $reference
-          | if ($reference | contains(":")) then
-              ($reference | split(":")) as $parts
-              | if ($parts | length) == 2 and $parts[1] != "" then
-                  [
-                    ("short", "canonical") as $key
-                    | $models[]
-                    | select(.[$key] | startswith($parts[0]))
-                    | .[$key] as $model
-                    | "\($model):\($parts[1])@fast",
-                      "\($model):\($parts[1])@standard"
-                  ] | dedup | .[]
-                else empty end
-            else
-              [
-                ("short", "canonical") as $key
-                | $models[]
-                | select(.[$key] | startswith($reference))
-                | .[$key] as $model
-                | "\($model)@fast", "\($model)@standard"
-              ] | dedup | .[]
+        [
+          ("short", "canonical") as $key
+          | $models[]
+          | if ($fragment | contains(":")) then
+              .[$key] as $model | .efforts[]? | "\($model):\(.)"
+            else .[$key]
             end
-        else
-          [
-            ("short", "canonical") as $key
-            | $models[]
-            | if ($fragment | contains(":")) then
-                .[$key] as $model | .efforts[]? | "\($model):\(.)"
-              else .[$key]
-              end
-          ] | dedup | .[]
-        end
+        ] | dedup | .[]
       else
         (if $mode == "transition" then
           ($fragment | if contains("/") then "canonical" else "short" end) as $key

@@ -804,7 +804,12 @@ mod tests {
     #[test]
     fn processing_maps_to_openai_service_tiers_without_changing_model_or_effort() {
         use crate::models::Processing;
-        for processing in [None, Some(Processing::Fast), Some(Processing::Standard)] {
+        for (processing, tier) in [
+            (None, None),
+            (Some(Processing::Fast), Some("priority")),
+            (Some(Processing::Standard), Some("default")),
+            (Some(Processing::Ultrafast), Some("ultrafast")),
+        ] {
             let mut request = request(
                 Some("high"),
                 vec![Message::System {
@@ -815,10 +820,7 @@ mod tests {
             for api in [ModelApi::ChatCompletions, ModelApi::Responses] {
                 let body = request.json(api).unwrap();
                 assert_eq!(body["model"], "gpt-test");
-                assert_eq!(
-                    body.get("service_tier").and_then(Value::as_str),
-                    processing.map(Processing::service_tier)
-                );
+                assert_eq!(body.get("service_tier").and_then(Value::as_str), tier);
                 assert_eq!(
                     body.pointer(if api == ModelApi::Responses {
                         "/reasoning/effort"

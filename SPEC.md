@@ -557,7 +557,8 @@ The plugins provide the same product contract:
   current session, model, trap level, and scope.
 - Shift+Enter inserts a newline when the terminal provides a distinguishable
   key sequence.
-- Slash commands and model names use native shell completion.
+- Slash commands and model names use native shell completion. After `@`,
+  `/model` completes the recognized processing suffixes.
 - Trap completion offers the four levels and the shell-only `default` action.
 
 The plugins never implement provider, store, tool, retry, or compaction
@@ -703,15 +704,15 @@ event. A known refusal remains a failure even if delivery ends early.
 
 ### 7.3 Model selection
 
-- `provider/model[:effort][@fast|@standard]` is fixed.
-- `model[:effort][@fast|@standard]` expands to providers defining that model
+- `provider/model[:effort][@fast|@standard|@ultrafast]` is fixed.
+- `model[:effort][@fast|@standard|@ultrafast]` expands to providers defining that model
   in merged configuration order.
-- `(provider)/model[:effort][@fast|@standard]` selects a floating choice
+- `(provider)/model[:effort][@fast|@standard|@ultrafast]` selects a floating choice
   starting at that configured provider; shell invocations must quote the
   parentheses.
 - The parser resolves a reference into model, optional effort, and optional
-  processing preference. The final `@fast` or `@standard` suffix selects that
-  preference; unknown `@` suffixes are rejected. Model ids and effort strings
+  processing preference. The final suffix (`@fast`, `@standard`, or `@ultrafast`)
+  selects that preference; unknown `@` suffixes are rejected. Model ids and effort strings
   cannot contain `@`. There is no separate fast flag or slash command.
 - Model ids cannot contain `:`; it separates the optional effort.
 - `supported_efforts` is an ordered status/completion hint, not validation of
@@ -733,16 +734,17 @@ the choice without an explicit processing preference. Processing does not
 change the provider, model id, effort, `context_window`, effective
 `replay_key`, floating provider position, or cache-epoch identity.
 
-Chat Completions and Responses map `@fast` to `service_tier: "priority"` and
-`@standard` to `service_tier: "default"`; without a suffix they omit
-`service_tier`. Priority processing can cost more than standard processing.
+Chat Completions and Responses map `@fast` to `service_tier: "priority"`,
+`@standard` to `service_tier: "default"`, and `@ultrafast` to
+`service_tier: "ultrafast"`. Without a suffix they omit `service_tier`.
+Priority and ultrafast processing can cost more than standard processing.
 These are requested preferences, not strict service or speed
 guarantees. A successful upstream or gateway response at standard tier is
 accepted even when priority was requested. Mu does not use model allowlists or
 automatically remove or downgrade a preference after provider errors; existing
 retry and fallback policy is unchanged.
 
-Native Anthropic Messages locally rejects either processing suffix before
+Native Anthropic Messages locally rejects any processing suffix before
 accepting a new prompt or contacting the network, rather than silently
 ignoring it. OpenRouter Chat and
 Responses can apply the same tier mapping to models supported by its tier

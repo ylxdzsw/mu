@@ -32,15 +32,15 @@ Session and model selection:
 - No `-s` or `-c`: create a fresh session.
 - `-s|--session <id>`: run in that session in the active scope.
 - `-c|--continue`: continue the active scope's last selected session.
-- `-m|--model provider/model[:effort][@fast|@standard]`: use a fixed provider.
-- `-m|--model model[:effort][@fast|@standard]`: use ordered provider fallback.
-- `-m|--model '(provider)/model[:effort][@fast|@standard]'`: use fallback
+- `-m|--model provider/model[:effort][@fast|@standard|@ultrafast]`: use a fixed provider.
+- `-m|--model model[:effort][@fast|@standard|@ultrafast]`: use ordered provider fallback.
+- `-m|--model '(provider)/model[:effort][@fast|@standard|@ultrafast]'`: use fallback
   starting at that configured provider. Quote the parentheses in shell
   commands.
 - `--trap off|destructive|reversible|all`: set the turn's Bash trap level.
 
-The optional final processing suffix is `@fast` or `@standard`; `@` is reserved
-in model IDs and effort strings, and unknown suffixes are rejected. Without a
+The optional final processing suffix is `@fast`, `@standard`, or `@ultrafast`.
+`@` is reserved in model IDs and effort strings, and unknown suffixes are rejected. Without a
 suffix, no processing preference is requested. There is no separate `--fast`
 option or `/fast` command. The complete model reference, including its suffix,
 is the canonical selection: continuation, retry, and compaction retain it, and
@@ -49,13 +49,13 @@ reference without a suffix replaces the selection without an explicit
 processing preference.
 
 For Chat Completions and Responses, `@fast` requests
-`service_tier: "priority"` and `@standard` requests
-`service_tier: "default"`; no suffix omits `service_tier`. Priority processing
-can cost more than standard processing. These are
+`service_tier: "priority"`, `@standard` requests `service_tier: "default"`,
+and `@ultrafast` requests `service_tier: "ultrafast"`. No suffix omits
+`service_tier`. Priority and ultrafast can cost more than standard. These are
 preferences, not strict guarantees: an upstream or gateway may successfully
 serve a priority request at standard tier. Mu does not use a model allowlist or
 automatically strip/downgrade the preference after errors; ordinary retry and
-fallback policy applies. Native Anthropic Messages rejects either suffix
+fallback policy applies. Native Anthropic Messages rejects any processing suffix
 locally before accepting a new prompt or contacting the network, rather than
 ignoring it. OpenRouter Chat and
 Responses can apply the mapping to models it supports through tier
@@ -64,6 +64,7 @@ native Anthropic, but Mu defers all Messages tier mapping for v1. Actual
 provider tier is kept in native audit/status metadata when supplied; missing
 or null metadata remains unknown and is not inferred from the request.
 
+In zsh and Fish prompt mode, press Tab after `@` to complete the tier.
 For example, `/model openai/gpt-5:high@fast` selects priority processing in
 shell prompt mode; `mu -m openai/gpt-5:high@standard` explicitly requests
 standard processing. Use your configured provider and model names. Removing

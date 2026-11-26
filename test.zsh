@@ -425,10 +425,10 @@ CURSOR=${#BUFFER}
 completion_candidates=("${(@f)$(_mu_zsh_completion_candidates)}")
 [[ " ${(j: :)completion_candidates} " == *" openai/gpt:high "* ]] || fail "offers model variants to zsh from the zle buffer"
 [[ " ${(j: :)completion_candidates} " == *" local/solo:max "* ]] || fail "does not prefilter model variants in zsh"
-BUFFER="/model openai/gpt:high@f"
+BUFFER="/model openai/gpt:high@ul"
 CURSOR=${#BUFFER}
 completion_candidates=("${(@f)$(_mu_zsh_completion_candidates)}")
-[[ " ${(j: :)completion_candidates} " == *" openai/gpt:high@fast "* ]] || fail "offers suffix candidates for effort refs from the zle buffer"
+[[ " ${(j: :)completion_candidates} " == *" openai/gpt:high@ultrafast "* ]] || fail "offers suffix candidates for effort refs from the zle buffer"
 
 _MU_ZSH_MODEL=openai/gpt
 rm -f "$MU_ZSH_FAKE_LOG"

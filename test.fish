@@ -247,6 +247,9 @@ set model_records (_mu_fish_model_records)
 set bare_suffix_candidates (_mu_fish_model_candidates 'gpt@' $model_records)
 contains gpt@fast $bare_suffix_candidates; or fail 'completes @fast for bare model refs'
 contains gpt@standard $bare_suffix_candidates; or fail 'completes @standard for bare model refs'
+contains gpt@ultrafast $bare_suffix_candidates; or fail 'completes @ultrafast for bare model refs'
+_mu_fish_install_model_completion
+assert_equal (complete -C '/model openai/gpt:high@ul') openai/gpt:high@ultrafast 'completes a partial tier after effort'
 set qualified_suffix_candidates (_mu_fish_model_candidates 'openai/gpt@' $model_records)
 contains openai/gpt@fast $qualified_suffix_candidates; or fail 'completes suffix for provider-qualified model refs'
 set effort_suffix_candidates (_mu_fish_model_candidates 'gpt:custom@' $model_records)

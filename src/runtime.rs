@@ -21,7 +21,7 @@ pub struct InvocationOverrides {
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     pub continue_current: bool,
 
-    /// Model reference: [provider/]model[:effort][@fast|@standard]
+    /// Model reference: [provider/]model[:effort][@fast|@standard|@ultrafast]
     #[arg(short = 'm', long)]
     pub model: Option<String>,
 }
