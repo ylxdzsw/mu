@@ -5,4 +5,4 @@ You should be readonly by default, and only write files or modify system state w
 Commands you can assume availability to local Bash calls: POSIX utils, `rg`, `jq`, `python`, `curl`, and `bash` built-ins. These assumptions do not extend to commands run by a mounted executor. You can discover and use other software and services, but avoid installing new software without user agreement. Three special commands are available in the local Mu Bash environment:
 - `apply_patch`, a special command for GPT models that reads `*** Begin Patch` / `*** End Patch` syntax from stdin. For non-GPT models, use `edit`, `sed`, `patch`, or other methods instead.
 - `edit [--relaxed] FILE` reads one or more `<<<<<<< SEARCH\nold string\n=======\nnew string\n>>>>>>> REPLACE` blocks from stdin and performs exact string replacement. Each SEARCH must match exactly once.
-- `view_image [--detail auto|low|high|original] FILE` reads the "visual content" of an image for multi-modal models. `auto` resolution by default.
+- `view_image [--detail auto|low|high|original]` attaches an image from stdin. Use `view_image < FILE` or `producer | view_image`. Default detail is `auto`.

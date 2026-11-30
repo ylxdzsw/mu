@@ -2163,12 +2163,12 @@ mod edit {
 }
 
 mod view_image {
-    use std::path::PathBuf;
+    use std::io;
 
     use anyhow::Context;
     use clap::Parser;
 
-    use crate::attachment::load_attachment;
+    use crate::attachment::read_image;
     use crate::provider::{Attachment, ImageDetail};
     use crate::store::{
         ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV, stage_bash_attachment,
@@ -2177,12 +2177,11 @@ mod view_image {
     #[derive(Debug, Parser)]
     #[command(
         name = "view_image",
-        about = "Load an image into the current Mu tool result"
+        about = "Attach an image from stdin to the current Mu tool result"
     )]
     struct Args {
         #[arg(long, value_enum, default_value_t = ImageDetail::Auto)]
         detail: ImageDetail,
-        path: PathBuf,
     }
 
     pub fn main() -> i32 {
@@ -2203,14 +2202,10 @@ mod view_image {
     }
 
     fn run(args: Args) -> anyhow::Result<()> {
-        let attachment = load_attachment(&args.path)?;
-        if !attachment.media_type.starts_with("image/") {
-            anyhow::bail!("unsupported image type: {}", attachment.media_type);
-        }
+        let attachment = read_image(io::stdin().lock())?;
         write_image_attachment(&attachment, args.detail)?;
         println!(
-            "Viewed image: {} ({}, {} bytes, detail={})",
-            attachment.filename,
+            "Viewed image ({}, {} bytes, detail={})",
             attachment.media_type,
             attachment.data.len(),
             args.detail

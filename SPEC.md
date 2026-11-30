@@ -407,12 +407,13 @@ These are shell commands, not function tools:
   snapshot and overlapping matches are rejected. The write preserves the
   existing inode, permissions, hard links, and symlink target relationship,
   using an advisory lock and a recoverable sibling backup.
-- **`view_image [--detail auto|low|high|original] PATH`** validates and attaches
-  a PNG, JPEG, WebP, or GIF to the current Bash result. It works only inside a
+- **`view_image [--detail auto|low|high|original]`** reads one image from stdin
+  (`view_image < FILE` or `producer | view_image`), detects PNG, JPEG, WebP, or
+  GIF by signature, and attaches it to the current Bash result. It works only inside a
   live Mu tool call, snapshots immutable bytes into the session object store,
   and permits at most eight staged images per claim.
 
-User attachments and `view_image` use the same 20 MiB per-file limit. Turn
+User attachments and `view_image` use the same 20 MiB per-attachment limit. Turn
 attachments additionally support WAV and MP3. Provider-specific media support
 is defined in §7.
 
