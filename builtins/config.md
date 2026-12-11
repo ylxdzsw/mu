@@ -104,7 +104,8 @@ provider/model block. The actual starter provider is OpenCode Zen's keyless
 
 At least one provider and model are required. Endpoint paths must end in
 `/chat/completions`, `/responses`, or `/messages`; the suffix selects the API.
-`endpoint` is required; `api_key_env` and all model metadata are optional.
+Each effective provider block requires an `endpoint`; `api_key_env` and all model
+metadata are optional.
 HTTP over a Unix socket uses one endpoint string with the socket path
 percent-encoded as the authority:
 `http+unix://%2Frun%2Flocal-ai.sock/v1/responses`. This connects to
@@ -178,6 +179,45 @@ compatible report, Mu estimates the full context. Estimated percentages have a
 The limits bound the model-visible preview of bash output by lines, total bytes,
 and bytes per line. The bell sounds only for turns lasting at least
 `min_duration_ms`.
+
+### Grouping models under one provider
+
+Use a terminal `[label]` on provider block keys when one provider serves models
+through different endpoints:
+
+```jsonc
+"providers": {
+  "relay": {
+    "endpoint": "https://relay.example/v1/responses",
+    "api_key_env": "RELAY_KEY",
+    "models": { "gpt-a": {}, "gpt-b": {} }
+  },
+  "relay[chat]": {
+    "endpoint": "https://relay.example/v1/chat/completions",
+    "api_key_env": "RELAY_KEY",
+    "models": { "deepseek": {} }
+  }
+}
+```
+
+Select `relay/deepseek`, not `relay[chat]/deepseek`. Labels name config blocks
+only; the URL still selects the API. A bare `relay` block is optional and
+behaves like any labeled block. To use the same key on two routes, specify the
+same environment variable name in both. If a block has no `api_key_env` after
+overlays, or sets it to `""`, that route sends no key.
+
+Project config overrides the **literal** block key. For example,
+`"providers": { "relay[chat]": { "endpoint": "https://new.example/v1/chat/completions" } }`
+changes only the chat route, retaining its models **and credential**. Clear or
+replace the key when redirecting to a host that should not receive it. A model
+can appear in only one effective block per public provider. The first block
+with models establishes the provider's position; models from later blocks
+are appended in order.
+
+A literal provider ID formerly named `relay[chat]` now selects as `relay`;
+existing journal entries are not renamed.
+
+### Model selection
 
 Model references use `provider/model[:effort][@fast|@standard|@ultrafast]` for a fixed
 provider or `model[:effort][@fast|@standard|@ultrafast]` for ordered provider fallback.

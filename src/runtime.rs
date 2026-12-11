@@ -437,7 +437,7 @@ fn context_usage(
     let Some(session) = session else {
         return Ok(None);
     };
-    let provider = config.provider(&model.provider_id)?;
+    let provider = config.route(model)?;
     let api = crate::provider::classify_endpoint(&provider.endpoint)?;
     let estimate = store.context_tokens(&session.id, config, model, api)?;
     Ok(Some((

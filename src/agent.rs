@@ -1052,7 +1052,7 @@ impl<'a> AgentLoop<'a> {
             return Ok(false);
         }
         let next_provider = &self.model.active_model().provider_id;
-        self.provider = build_provider(self.config, next_provider)?;
+        self.provider = build_provider(self.config, self.model.active_model())?;
         self.renderer.cancel_live_state()?;
         self.renderer.notice(&format!(
             "[mu] switching provider {previous} -> {next_provider} after {reason}"

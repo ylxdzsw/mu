@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, public_provider_id};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelRef {
@@ -117,8 +117,8 @@ pub fn validate_config(config: &Config) -> Result<()> {
 }
 
 pub fn first_model_choice(config: &Config) -> Result<ResolvedModelChoice> {
-    for (provider_id, provider) in config.providers.iter() {
-        if let Some((model_id, _)) = provider.models.iter().next() {
+    for provider_id in config.provider_ids() {
+        if let Some((model_id, _)) = config.models_for(provider_id).next() {
             return resolve_model(config, provider_id, model_id, None, None, false)
                 .map(ResolvedModelChoice::fixed);
         }
@@ -138,43 +138,35 @@ pub fn resolve_model_choice(config: &Config, raw: &str) -> Result<ResolvedModelC
     }
 
     if let Some((provider_id, rest)) = parenthesized_provider(raw) {
+        if public_provider_id(provider_id) != provider_id {
+            bail!(
+                "use public provider `{}` in model selections, not `{provider_id}`",
+                public_provider_id(provider_id)
+            );
+        }
         let (rest, processing) = split_processing(rest)?;
         let (model_id, effort) = split_model_effort(rest);
         return resolve_floating_model(config, model_id, effort, processing, Some(provider_id));
     }
 
-    if let Some((provider_id, model_id)) = explicit_provider(config, raw) {
+    if let Some((provider_id, model_id)) = raw.split_once('/') {
         let (model_id, processing) = split_processing(model_id)?;
         let (model_id, effort) = split_model_effort(model_id);
         return resolve_model(config, provider_id, model_id, effort, processing, false)
             .map(ResolvedModelChoice::fixed);
     }
 
-    if raw.contains('/') {
-        bail!("model not configured: {raw}");
-    }
-
     let (raw, processing) = split_processing(raw)?;
     let (model_id, effort) = split_model_effort(raw);
-    if config
-        .providers
-        .iter()
-        .any(|(_, provider)| provider.models.contains_key(model_id))
-    {
-        return resolve_floating_model(config, model_id, effort, processing, None);
-    }
-
-    bail!("model not configured: {model_id}")
+    resolve_floating_model(config, model_id, effort, processing, None)
 }
 
 pub fn available_models(config: &Config) -> AvailableModelsPayload {
     let providers = config
-        .providers
-        .iter()
-        .map(|(provider_id, provider)| {
-            let models = provider
-                .models
-                .iter()
+        .provider_ids()
+        .map(|provider_id| {
+            let models = config
+                .models_for(provider_id)
                 .map(|(model_id, model)| AvailableModel {
                     id: canonical_base(provider_id, model_id),
                     model_id: model_id.clone(),
@@ -184,20 +176,12 @@ pub fn available_models(config: &Config) -> AvailableModelsPayload {
                 })
                 .collect::<Vec<_>>();
             AvailableProvider {
-                id: provider_id.clone(),
+                id: provider_id.to_owned(),
                 models,
             }
         })
         .collect::<Vec<_>>();
     AvailableModelsPayload { providers }
-}
-
-fn explicit_provider<'a>(config: &'a Config, base: &'a str) -> Option<(&'a str, &'a str)> {
-    let (provider_id, model_id) = base.split_once('/')?;
-    config
-        .providers
-        .contains_key(provider_id)
-        .then_some((provider_id, model_id))
 }
 
 fn parenthesized_provider(raw: &str) -> Option<(&str, &str)> {
@@ -240,10 +224,9 @@ fn resolve_floating_model(
     preferred_provider: Option<&str>,
 ) -> Result<ResolvedModelChoice> {
     let candidates = config
-        .providers
-        .iter()
-        .filter(|(_, provider)| provider.models.contains_key(model_id))
-        .map(|(provider_id, _)| {
+        .provider_ids()
+        .filter(|id| config.model_config(id, model_id).is_some())
+        .map(|provider_id| {
             resolve_model(
                 config,
                 provider_id,

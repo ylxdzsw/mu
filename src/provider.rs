@@ -1132,9 +1132,12 @@ pub fn approx_tokens(s: &str) -> u64 {
     (s.len() as u64).div_ceil(4)
 }
 
-pub fn build_provider(config: &Config, provider_id: &str) -> anyhow::Result<Box<dyn Provider>> {
-    let provider = config.provider(provider_id)?;
-    let api_key = config.api_key_for_provider(provider_id)?;
+pub fn build_provider(
+    config: &Config,
+    model: &ResolvedModelRef,
+) -> anyhow::Result<Box<dyn Provider>> {
+    let provider = config.route(model)?;
+    let api_key = config.api_key(model, provider)?;
     Ok(Box::new(HttpProvider::new(
         provider.endpoint.clone(),
         api_key,

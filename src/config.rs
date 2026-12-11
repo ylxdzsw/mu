@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -7,6 +7,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::OutputFormat;
+use crate::models::ResolvedModelRef;
 use crate::paths;
 
 pub type EnvMap = HashMap<String, String>;
@@ -173,6 +174,7 @@ fn parse_double_quoted_env_value(source: &str) -> std::result::Result<String, &'
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Literal block keys in merged config order. Use `provider_ids` for selection.
     pub providers: OrderedMap<ProviderConfig>,
     pub output: OutputFormat,
     pub trap: crate::bash::TrapLevel,
@@ -369,48 +371,105 @@ where
     }
 }
 
+/// Only a single, nonempty terminal `[label]` has grouping semantics.
+pub fn public_provider_id(block: &str) -> &str {
+    if let Some((id, label)) = block.strip_suffix(']').and_then(|s| s.split_once('['))
+        && !id.is_empty()
+        && !id.contains(']')
+        && !label.is_empty()
+        && !label.contains(['[', ']'])
+    {
+        id
+    } else {
+        block
+    }
+}
+
 impl Config {
     pub fn load_for_scope(project_config_dir: Option<&Path>, mode: ConfigLoadMode) -> Result<Self> {
         load_config(&paths::global_dir(), project_config_dir, mode)
     }
 
-    pub fn provider(&self, provider_id: &str) -> Result<&ProviderConfig> {
+    pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
+        let mut seen = HashSet::new();
         self.providers
-            .get(provider_id)
-            .with_context(|| format!("unknown provider `{provider_id}` in config.jsonc"))
+            .iter()
+            .filter(|(key, block)| {
+                !block.models.is_empty() || !self.has_groups(public_provider_id(key))
+            })
+            .map(|(key, _)| public_provider_id(key))
+            .filter(move |id| seen.insert(*id))
+    }
+
+    fn has_groups(&self, provider: &str) -> bool {
+        self.providers
+            .keys()
+            .any(|key| key != provider && public_provider_id(key) == provider)
+    }
+
+    fn blocks_for<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a ProviderConfig> {
+        self.providers
+            .iter()
+            .filter_map(move |(key, block)| (public_provider_id(key) == id).then_some(block))
+    }
+
+    pub fn models_for<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a ModelConfig)> {
+        self.blocks_for(id).flat_map(|b| b.models.iter())
     }
 
     pub fn model_config(&self, provider_id: &str, model_id: &str) -> Option<&ModelConfig> {
-        self.providers
-            .get(provider_id)
-            .and_then(|provider| provider.models.get(model_id))
+        self.blocks_for(provider_id)
+            .find_map(|block| block.models.get(model_id))
     }
 
-    pub fn api_key_for_provider(&self, provider_id: &str) -> Result<Option<String>> {
-        let provider = self.provider(provider_id)?;
-        if provider.api_key_env.trim().is_empty() {
+    pub fn route(&self, model: &ResolvedModelRef) -> Result<&ProviderConfig> {
+        self.blocks_for(&model.provider_id)
+            .find(|block| block.models.contains_key(&model.model_id))
+            .with_context(|| format!("model not configured: {}", model.canonical))
+    }
+
+    pub fn api_key(
+        &self,
+        model: &ResolvedModelRef,
+        route: &ProviderConfig,
+    ) -> Result<Option<String>> {
+        let name = &route.api_key_env;
+        if name.trim().is_empty() {
             return Ok(None);
         }
-        let key = self
-            .env
-            .get(&provider.api_key_env)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "API key env var `{}` is not set (provider `{provider_id}` in config.jsonc)",
-                    provider.api_key_env
-                )
-            })?;
+        let key = self.env.get(name).cloned().with_context(|| {
+            format!(
+                "API key env var `{name}` is not set (model `{}` in config.jsonc)",
+                model.canonical
+            )
+        })?;
         if key.is_empty() {
-            bail!("API key env var `{}` is empty", provider.api_key_env);
+            bail!("API key env var `{name}` is empty");
         }
         Ok(Some(key))
+    }
+
+    fn validate_model_owners(&self) -> Result<()> {
+        let mut owners = HashMap::new();
+        for (block, route) in &self.providers {
+            let id = public_provider_id(block);
+            for model in route.models.keys() {
+                if let Some(other) = owners.insert((id, model), block) {
+                    bail!("model `{id}/{model}` is defined by both `{other}` and `{block}`");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_structure(&self) -> Result<()> {
         if self.providers.is_empty() {
             bail!("no providers configured in config.jsonc: set `providers`");
         }
+        self.validate_model_owners()?;
         for selector in &self.redaction.env {
             redaction_suffix(selector)?;
         }
@@ -428,7 +487,7 @@ impl Config {
         for (provider_id, provider) in &self.providers {
             if provider.endpoint.trim().is_empty() {
                 bail!(
-                    "provider `{provider_id}` is missing `endpoint` in config.jsonc; configure the complete URL ending in `/chat/completions` or `/responses`"
+                    "provider `{provider_id}` is missing `endpoint` in config.jsonc; configure the complete URL ending in `/chat/completions`, `/responses`, or `/messages`"
                 );
             }
             crate::provider::classify_endpoint(&provider.endpoint).map_err(|error| {
@@ -506,6 +565,9 @@ fn load_config(
         ConfigLoadMode::Permissive => deserialize_config(value, true)?,
     };
     apply_config_order(&mut config, &order);
+    if mode == ConfigLoadMode::Permissive && config.validate_model_owners().is_err() {
+        config.providers = OrderedMap::default();
+    }
     if mode == ConfigLoadMode::Runtime {
         config.env = load_effective_env_from(global_config_dir, project_config_dir)?;
         config.validate_runtime()?;
@@ -869,6 +931,133 @@ mod tests {
         for selector in ["*", "**_TOKEN", "AWS_*", "*TOKEN*"] {
             assert!(redaction_suffix(selector).is_err());
         }
+    }
+
+    #[test]
+    fn grouped_routes_merge_by_block_and_select_by_public_name() {
+        use crate::models::{
+            available_models, first_model_choice, resolve_model_choice, resolve_model_ref,
+        };
+        use crate::provider::{ModelApi, build_provider};
+
+        let root =
+            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-config-groups-").unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(root.join("config.jsonc"), r#"{"providers": {
+          "relay": {"endpoint": "http://one/responses", "api_key_env": "RELAY_CREDENTIAL", "models": {"shared": {}, "gpt": {}}},
+          "relay[two]": {"endpoint": "http://two/messages", "api_key_env": "PRIVATE_CREDENTIAL", "models": {"chat": {}}},
+          "other": {"endpoint": "http://other/messages", "models": {"shared": {}}},
+          "relay[three]": {"endpoint": "http://three/messages", "models": {"claude": {}}}
+        }}"#).unwrap();
+        std::fs::write(
+            project.join("config.jsonc"),
+            r#"{"providers": {
+          "other": {}, "relay[two]": {"endpoint": "http://project/chat/completions"},
+          "relay": {"api_key_env": "PROJECT_CREDENTIAL"}
+        }}"#,
+        )
+        .unwrap();
+        let mut config = load_config(&root, Some(&project), ConfigLoadMode::Runtime).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        config.env.clear();
+        let public = available_models(&config);
+        assert_eq!(
+            public
+                .providers
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["other", "relay"]
+        );
+        assert_eq!(
+            public.providers[1]
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["relay/chat", "relay/shared", "relay/gpt", "relay/claude"]
+        );
+        assert_eq!(
+            first_model_choice(&config)
+                .unwrap()
+                .active_model()
+                .canonical,
+            "other/shared"
+        );
+        let mut floating = resolve_model_choice(&config, "shared").unwrap();
+        assert_eq!(floating.active_model().provider_id, "other");
+        assert!(floating.advance());
+        assert_eq!(floating.active_model().canonical, "(relay)/shared");
+        assert!(!floating.advance());
+        assert!(resolve_model_ref(&config, "relay[two]/chat").is_err());
+        assert!(resolve_model_ref(&config, "(relay[two])/chat").is_err());
+
+        config.env.extend([
+            ("PROJECT_CREDENTIAL".into(), "shared-secret".into()),
+            ("PRIVATE_CREDENTIAL".into(), "private-secret".into()),
+        ]);
+        for (id, endpoint, api, key) in [
+            (
+                "gpt",
+                "http://one/responses",
+                ModelApi::Responses,
+                Some("shared-secret"),
+            ),
+            (
+                "chat",
+                "http://project/chat/completions",
+                ModelApi::ChatCompletions,
+                Some("private-secret"),
+            ),
+            (
+                "claude",
+                "http://three/messages",
+                ModelApi::AnthropicMessages,
+                None,
+            ),
+        ] {
+            let model = resolve_model_ref(&config, &format!("relay/{id}")).unwrap();
+            assert_eq!(config.replay_key("relay", id), model.canonical);
+            assert_eq!(
+                config
+                    .api_key(&model, config.route(&model).unwrap())
+                    .unwrap()
+                    .as_deref(),
+                key
+            );
+            let adapter = build_provider(&config, &model).unwrap();
+            assert_eq!((adapter.endpoint(), adapter.api()), (endpoint, api));
+        }
+        let mut redactor = crate::redaction::SecretRedactor::from_config(&config).unwrap();
+        let text = redactor.redact_chunk(b"shared-secret/private-secret") + &redactor.finish();
+        assert_eq!(
+            text,
+            "[redacted:PROJECT_CREDENTIAL]/[redacted:PRIVATE_CREDENTIAL]"
+        );
+    }
+
+    #[test]
+    fn grouped_model_collision_is_not_implicit_fallback() {
+        let root =
+            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-config-collision-").unwrap();
+        std::fs::write(
+            root.join("config.jsonc"),
+            r#"{"output":"full", "providers": {
+          "relay": {"endpoint":"http://one/messages", "models":{"same":{}}},
+          "relay[chat]": {"endpoint":"http://two/chat/completions", "models":{"same":{}}}
+        }}"#,
+        )
+        .unwrap();
+        let error = load_config(&root, None, ConfigLoadMode::Runtime).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "model `relay/same` is defined by both `relay` and `relay[chat]`"
+        );
+        let config = load_config(&root, None, ConfigLoadMode::Permissive).unwrap();
+        assert!(config.providers.is_empty());
+        assert_eq!(config.output, OutputFormat::Full);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

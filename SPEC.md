@@ -620,7 +620,8 @@ Mu has three hand-written streaming adapters:
 - OpenAI Responses;
 - Anthropic Messages.
 
-Each provider has one complete endpoint. A request path ending in
+Each provider/model resolves to one complete endpoint, from the config block
+that declares the model. A request path ending in
 `/chat/completions`, `/responses`, or `/messages` selects the adapter. Any other
 path is invalid. HTTP(S) and `http+unix` endpoints are supported; Unix-socket
 paths are percent-encoded in the URI authority. Protocol selection never
@@ -705,6 +706,9 @@ event. A known refusal remains a failure even if delivery ends early.
 
 ### 7.3 Model selection
 
+- Provider IDs in selectors, status, completion, floating fallback, session
+  records, and default replay keys are public names (`relay`), never block
+  labels (`relay[chat]`). A label rename alone does not change model identity.
 - `provider/model[:effort][@fast|@standard|@ultrafast]` is fixed.
 - `model[:effort][@fast|@standard|@ultrafast]` expands to providers defining that model
   in merged configuration order.
@@ -904,12 +908,24 @@ Provider/model object order is meaningful for defaults, fallback, status, and
 completion. Bundled provider entries seed a missing global config but do not
 silently merge into an existing one.
 
+A provider block key may be `provider[label]` (one nonempty terminal bracket
+pair after a nonempty provider name). The label is opaque, not an API selector.
+Scopes merge by literal block key first. Blocks with the same public name
+then contribute models in merged block and model order. The first block with
+models establishes the public provider's position. A public provider/model
+in two distinct effective blocks is an error, not a fallback route.
+
+Bare and labeled blocks are independent routes. Each effective block requires
+its own `endpoint` and uses only its own `api_key_env`; omitted or `""` sends
+no key. A project override of the same literal block retains its credential
+unless the override replaces or clears it.
+
 [`src/default_config.jsonc`](src/default_config.jsonc) is the source of truth
 for field defaults. The durable field groups are:
 
 - `output`, `trap`, `auto_resume`, and `soft_interrupt`;
-- ordered `providers`, each with `endpoint`, optional `api_key_env`, and
-  ordered `models`;
+- ordered `providers` blocks with a complete `endpoint`,
+  optional `api_key_env`, and ordered `models`;
 - per-model `context_window`, optional `supported_efforts`, and optional
   `replay_key`;
 - `terminal_bell`;
