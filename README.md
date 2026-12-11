@@ -21,6 +21,10 @@ commands need no teaching, the total system prompt of `mu` is < 1k tokens.
 
 **"Applets"**&emsp; `apply_patch`, `edit`, and `view_image` are provided as "applets" (symlinks to `mu` that dispatch based on `argv[0]`), as
 a workaround for reliable file editing without escaping (with the `stdin` argument of the `bash` tool) and taking multi-modal inputs.
+To attach an image from a local Bash tool call, use `view_image < FILE` or pipe image bytes into it.
+
+**Executor Mounts**&emsp; Register a wrapper with `mu mount ID -- PROGRAM [ARG…]` to route Bash calls with `cwd` set to `ID:path`
+through that wrapper. Mounts are scoped to a session. See the [mount guide](builtins/mount.md) for SSH and container examples.
 
 **Advisory Risk Labeling**&emsp; The `bash` tool requires the model to label every invocation as `readonly`, `reversible`, or `destructive`.
 It affects concurrent execution and retry (`readonly` calls are run in parallel and can auto retry), as well as trapping (`destructive` actions

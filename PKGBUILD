@@ -1,5 +1,5 @@
 pkgname=mu
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Small composable agent runtime for the terminal'
 arch=('x86_64')
