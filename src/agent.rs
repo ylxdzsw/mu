@@ -641,7 +641,7 @@ impl<'a> AgentLoop<'a> {
             )?;
             context.push(accepted_message.clone());
             self.renderer.provider_tier(
-                self.model.active_model().processing,
+                self.model.active_model().processing.as_deref(),
                 crate::provider::reported_service_tier(stream_result.native_response.as_ref()),
             );
 

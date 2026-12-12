@@ -559,7 +559,7 @@ The plugins provide the same product contract:
 - Shift+Enter inserts a newline when the terminal provides a distinguishable
   key sequence.
 - Slash commands and model names use native shell completion. After `@`,
-  `/model` completes the recognized processing suffixes.
+  `/model` suggests common service tiers without restricting manual choices.
 - Trap completion offers the four levels and the shell-only `default` action.
 
 The plugins never implement provider, store, tool, retry, or compaction
@@ -713,16 +713,16 @@ event. A known refusal remains a failure even if delivery ends early.
 - Provider IDs in selectors, status, completion, floating fallback, session
   records, and default replay keys are public names (`relay`), never block
   labels (`relay[chat]`). A label rename alone does not change model identity.
-- `provider/model[:effort][@fast|@standard|@ultrafast]` is fixed.
-- `model[:effort][@fast|@standard|@ultrafast]` expands to providers defining that model
+- `provider/model[:effort][@service_tier]` is fixed.
+- `model[:effort][@service_tier]` expands to providers defining that model
   in merged configuration order.
-- `(provider)/model[:effort][@fast|@standard|@ultrafast]` selects a floating choice
+- `(provider)/model[:effort][@service_tier]` selects a floating choice
   starting at that configured provider; shell invocations must quote the
   parentheses.
-- The parser resolves a reference into model, optional effort, and optional
-  processing preference. The final suffix (`@fast`, `@standard`, or `@ultrafast`)
-  selects that preference; unknown `@` suffixes are rejected. Model ids and effort strings
-  cannot contain `@`. There is no separate fast flag or slash command.
+- The optional final `@service_tier` suffix selects a provider-defined processing
+  preference. The tier must be nonempty and cannot contain `@` or `:`. Model ids
+  and effort strings cannot contain `@`. There is no separate fast flag or slash
+  command.
 - Model ids cannot contain `:`; it separates the optional effort.
 - `supported_efforts` is an ordered status/completion hint, not validation of
   manually entered effort strings.
@@ -743,26 +743,18 @@ the choice without an explicit processing preference. Processing does not
 change the provider, model id, effort, `context_window`, effective
 `replay_key`, floating provider position, or cache-epoch identity.
 
-Chat Completions and Responses map `@fast` to `service_tier: "priority"`,
-`@standard` to `service_tier: "default"`, and `@ultrafast` to
-`service_tier: "ultrafast"`. Without a suffix they omit `service_tier`.
-Priority and ultrafast processing can cost more than standard processing.
-These are requested preferences, not strict service or speed
-guarantees. A successful upstream or gateway response at standard tier is
-accepted even when priority was requested. Mu does not use model allowlists or
-automatically remove or downgrade a preference after provider errors; existing
-retry and fallback policy is unchanged.
+Chat Completions, Responses, and Anthropic Messages send the suffix verbatim
+as `service_tier`, or omit the field when no suffix is present. For example,
+`@fast` sends `"fast"` and `@standard` sends `"standard"`, not `"default"`.
+Mu neither validates tier names against an allowlist nor rewrites them on
+retry or fallback. Providers may charge different rates, reject a tier, or
+serve a different tier. A different reported tier is not a failure.
 
-Native Anthropic Messages locally rejects any processing suffix before
-accepting a new prompt or contacting the network, rather than silently
-ignoring it. OpenRouter Chat and
-Responses can apply the same tier mapping to models supported by its tier
-normalization, including Claude models. OpenRouter Messages accepts `priority`
-unlike native Anthropic, but Mu defers all Messages tier mapping for v1. The
-requested preference is retained in the canonical selection and native request
-envelope, and covered by the checksummed request recipe. Actual provider tier
-is preserved in native audit/status metadata when supplied; missing or null
-tier metadata remains unknown and is not inferred from the request.
+New requests use the literal suffix even when inherited from a saved choice.
+Historical requests retain the wire value in their checksummed request
+envelope. Actual provider tier is preserved in native audit/status metadata
+when supplied; missing or null tier metadata remains unknown and is not
+inferred from the request.
 
 The normal interactive `detail`/`full` summary reports actual tiers across
 completed exchanges in the invocation, including mixed or unknown tiers and

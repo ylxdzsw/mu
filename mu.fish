@@ -445,7 +445,7 @@ function _mu_fish_model_candidates --argument-names fragment
     if string match -q '*@*' -- "$fragment"
         set -l reference (string split -m 1 @ -- "$fragment")[1]
         test -n "$reference"; and not string match -q '*:' -- "$reference"; or return 0
-        printf '%s\n' "$reference@"{fast,standard,ultrafast}
+        printf '%s\n' "$reference@"{fast,default,flex,priority,ultrafast,auto,standard_only}
         return 0
     end
 

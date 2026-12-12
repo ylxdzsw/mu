@@ -368,11 +368,11 @@ model_candidates=("${(@f)$(_mu_zsh_model_query "")}")
 [[ " ${(j: :)model_candidates} " == *" shared "* ]] || fail "offers shared model as floating choice"
 [[ " ${(j: :)model_candidates} " != *":low "* ]] || fail "does not show variants before colon"
 model_suffix_candidates=("${(@f)$(_mu_zsh_model_query "gpt@")}")
-[[ " ${(j: :)model_suffix_candidates} " == *" gpt@fast "* && " ${(j: :)model_suffix_candidates} " == *" gpt@standard "* ]] || fail "completes fast and standard for bare model refs"
+[[ " ${(j: :)model_suffix_candidates} " == *" gpt@fast "* && " ${(j: :)model_suffix_candidates} " == *" gpt@default "* ]] || fail "completes fast and default for bare model refs"
 qualified_suffix_candidates=("${(@f)$(_mu_zsh_model_query "openai/gpt@")}")
-[[ " ${(j: :)qualified_suffix_candidates} " == *" openai/gpt@fast "* && " ${(j: :)qualified_suffix_candidates} " == *" openai/gpt@standard "* ]] || fail "completes suffixes for provider-qualified model refs"
+[[ " ${(j: :)qualified_suffix_candidates} " == *" openai/gpt@fast "* && " ${(j: :)qualified_suffix_candidates} " == *" openai/gpt@default "* ]] || fail "completes suffixes for provider-qualified model refs"
 effort_suffix_candidates=("${(@f)$(_mu_zsh_model_query "gpt:custom@")}")
-[[ " ${(j: :)effort_suffix_candidates} " == *" gpt:custom@fast "* && " ${(j: :)effort_suffix_candidates} " == *" gpt:custom@standard "* ]] || fail "completes suffixes for effort refs"
+[[ " ${(j: :)effort_suffix_candidates} " == *" gpt:custom@fast "* && " ${(j: :)effort_suffix_candidates} " == *" gpt:custom@default "* ]] || fail "completes suffixes for effort refs"
 post_suffix_candidates=("${(@f)$(_mu_zsh_model_query "gpt@high")}")
 [[ " ${(j: :)post_suffix_candidates} " == *" gpt@fast "* && " ${(j: :)post_suffix_candidates} " != *":high"* ]] || fail "does not interpret text after @ as an effort"
 model_candidates=("${(@f)$(_mu_zsh_model_query "gpt")}")

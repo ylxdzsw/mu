@@ -977,7 +977,7 @@ impl Store {
                 provider_id: provider_id.to_string(),
                 model_id: wire_model.to_string(),
                 effort: effort.map(str::to_string),
-                processing,
+                processing: processing.map(str::to_owned),
             },
             cache_key: None,
             messages: self.load_context_messages(session_id)?,
@@ -5237,16 +5237,15 @@ mod tests {
 
     #[test]
     fn processing_request_reconstructs_and_reports_actual_tier() {
-        use crate::models::Processing;
         for api in [ModelApi::ChatCompletions, ModelApi::Responses] {
-            for processing in [None, Some(Processing::Fast), Some(Processing::Standard)] {
+            for processing in [None, Some("fast"), Some("custom")] {
                 let (store, session) = test_session();
                 let turn = store
                     .start_turn(&session.id, "/tmp", None, &"hello".into())
                     .unwrap();
                 let canonical = format!(
                     "test/model:high{}",
-                    processing.map_or(String::new(), |p| format!("@{}", p.name()))
+                    processing.map_or(String::new(), |p| format!("@{p}"))
                 );
                 let request = Request {
                     model: ResolvedModelRef {
@@ -5254,7 +5253,7 @@ mod tests {
                         provider_id: "test".into(),
                         model_id: "model".into(),
                         effort: Some("high".into()),
-                        processing,
+                        processing: processing.map(str::to_owned),
                     },
                     cache_key: Some(format!("test/model:{}:0", session.id)),
                     messages: store.load_context_messages(&session.id).unwrap(),
@@ -5309,10 +5308,7 @@ mod tests {
                 );
                 let tier = reopened.last_provider_tier(&session.id).unwrap().unwrap();
                 assert_eq!(tier.model, canonical);
-                assert_eq!(
-                    tier.requested.as_deref(),
-                    processing.map(Processing::service_tier)
-                );
+                assert_eq!(tier.requested.as_deref(), processing);
                 assert_eq!(tier.actual.as_deref(), Some("default"));
             }
         }

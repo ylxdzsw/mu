@@ -246,7 +246,7 @@ contains shared:medium $shared_efforts; or fail 'floating effort candidates merg
 set model_records (_mu_fish_model_records)
 set bare_suffix_candidates (_mu_fish_model_candidates 'gpt@' $model_records)
 contains gpt@fast $bare_suffix_candidates; or fail 'completes @fast for bare model refs'
-contains gpt@standard $bare_suffix_candidates; or fail 'completes @standard for bare model refs'
+contains gpt@default $bare_suffix_candidates; or fail 'completes @default for bare model refs'
 contains gpt@ultrafast $bare_suffix_candidates; or fail 'completes @ultrafast for bare model refs'
 _mu_fish_install_model_completion
 assert_equal (complete -C '/model openai/gpt:high@ul') openai/gpt:high@ultrafast 'completes a partial tier after effort'
@@ -254,7 +254,7 @@ set qualified_suffix_candidates (_mu_fish_model_candidates 'openai/gpt@' $model_
 contains openai/gpt@fast $qualified_suffix_candidates; or fail 'completes suffix for provider-qualified model refs'
 set effort_suffix_candidates (_mu_fish_model_candidates 'gpt:custom@' $model_records)
 contains gpt:custom@fast $effort_suffix_candidates; or fail 'completes suffix for manually entered effort refs'
-contains gpt:custom@standard $effort_suffix_candidates; or fail 'completes standard suffix for effort refs'
+contains gpt:custom@default $effort_suffix_candidates; or fail 'completes default suffix for effort refs'
 set post_suffix_candidates (_mu_fish_model_candidates 'gpt@high' $model_records)
 contains gpt@fast $post_suffix_candidates; or fail 'suffix completion uses the model before @'
 contains gpt:high $post_suffix_candidates; and fail 'text after @ is not treated as a reasoning effort'

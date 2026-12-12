@@ -1022,14 +1022,9 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn provider_tier(
-        &mut self,
-        requested: Option<crate::models::Processing>,
-        served: Option<&str>,
-    ) {
+    pub fn provider_tier(&mut self, requested: Option<&str>, served: Option<&str>) {
         self.processing_requested |= requested.is_some();
-        let requested =
-            requested.map_or("upstream default", |processing| processing.service_tier());
+        let requested = requested.unwrap_or("upstream default");
         for (tiers, tier) in [
             (&mut self.requested_tiers, requested),
             (&mut self.served_tiers, served.unwrap_or("unknown")),
@@ -4839,8 +4834,8 @@ mod tests {
         for format in [OutputFormat::Detail, OutputFormat::Final] {
             let (mut renderer, stdout, stderr) =
                 Renderer::with_test_output(format, false, true, None);
-            renderer.provider_tier(Some(crate::models::Processing::Fast), Some("default"));
-            renderer.provider_tier(Some(crate::models::Processing::Fast), None);
+            renderer.provider_tier(Some("fast"), Some("default"));
+            renderer.provider_tier(Some("fast"), None);
             renderer
                 .turn_summary(1, 0, None, 1, None, Duration::from_millis(1))
                 .unwrap();
@@ -4851,7 +4846,7 @@ mod tests {
                 assert!(
                     stderr
                         .transcript()
-                        .contains("tier: default, unknown (requested: priority)")
+                        .contains("tier: default, unknown (requested: fast)")
                 );
             }
         }

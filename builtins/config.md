@@ -219,9 +219,9 @@ existing journal entries are not renamed.
 
 ### Model selection
 
-Model references use `provider/model[:effort][@fast|@standard|@ultrafast]` for a fixed
-provider or `model[:effort][@fast|@standard|@ultrafast]` for ordered provider fallback.
-`(provider)/model[:effort][@fast|@standard|@ultrafast]` starts a floating choice at that
+Model references use `provider/model[:effort][@service_tier]` for a fixed
+provider or `model[:effort][@service_tier]` for ordered provider fallback.
+`(provider)/model[:effort][@service_tier]` starts a floating choice at that
 configured provider; quote it in the shell.
 A bare model includes every provider defining that model id; a session
 remembers its position per model.
@@ -229,12 +229,12 @@ Provider and model object order controls the default model, fallback, status,
 and completion order, with project entries before inherited global entries.
 Effort strings are provider-defined; `supported_efforts` is
 only an ordered status/completion hint. Model ids cannot contain `:` because it
-separates the effort suffix. The processing suffix is final: only `@fast`,
-`@standard`, and `@ultrafast` are recognized, `@` is reserved in model IDs and effort strings,
-and unknown suffixes are errors. This per-reference preference adds no
+separates the effort suffix. The optional final `@service_tier` suffix is
+passed through verbatim. `@` is reserved in model IDs and effort strings.
+This per-reference preference adds no
 configuration field or default and does not change context metadata, effective
 `replay_key`, floating provider position, or cache-epoch identity; see [the CLI
-reference](cli.md) for adapter mappings and restrictions.
+reference](cli.md) for examples.
 
 `replay_key` is a non-empty, non-secret compatibility label, defaulting to
 `provider/model`. All adapters share native state only within the same API and

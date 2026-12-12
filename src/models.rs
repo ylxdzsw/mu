@@ -9,33 +9,7 @@ pub struct ResolvedModelRef {
     pub provider_id: String,
     pub model_id: String,
     pub effort: Option<String>,
-    pub processing: Option<Processing>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Processing {
-    Fast,
-    Standard,
-    Ultrafast,
-}
-
-impl Processing {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Fast => "fast",
-            Self::Standard => "standard",
-            Self::Ultrafast => "ultrafast",
-        }
-    }
-
-    pub fn service_tier(self) -> &'static str {
-        match self {
-            Self::Fast => "priority",
-            Self::Standard => "default",
-            Self::Ultrafast => "ultrafast",
-        }
-    }
+    pub processing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,29 +172,24 @@ fn split_model_effort(raw: &str) -> (&str, Option<String>) {
         })
 }
 
-pub(crate) fn split_processing(raw: &str) -> Result<(&str, Option<Processing>)> {
+pub(crate) fn split_processing(raw: &str) -> Result<(&str, Option<&str>)> {
     let Some((base, suffix)) = raw.split_once('@') else {
         return Ok((raw, None));
     };
-    let processing = match suffix {
-        "fast" => Processing::Fast,
-        "standard" => Processing::Standard,
-        "ultrafast" => Processing::Ultrafast,
-        _ => bail!(
-            "invalid processing suffix `@{suffix}`: use `@fast`, `@standard`, or `@ultrafast` after the optional effort"
-        ),
-    };
+    if suffix.is_empty() || suffix.contains(['@', ':']) {
+        bail!("expected model[:effort]@service_tier");
+    }
     if base.is_empty() {
         bail!("processing suffix requires a model id");
     }
-    Ok((base, Some(processing)))
+    Ok((base, Some(suffix)))
 }
 
 fn resolve_floating_model(
     config: &Config,
     model_id: &str,
     effort: Option<String>,
-    processing: Option<Processing>,
+    processing: Option<&str>,
     preferred_provider: Option<&str>,
 ) -> Result<ResolvedModelChoice> {
     let candidates = config
@@ -259,7 +228,7 @@ fn resolve_model(
     provider_id: &str,
     model_id: &str,
     effort: Option<String>,
-    processing: Option<Processing>,
+    processing: Option<&str>,
     floating: bool,
 ) -> Result<ResolvedModelRef> {
     if model_id.trim().is_empty() {
@@ -280,7 +249,7 @@ fn resolve_model(
         provider_id: provider_id.to_string(),
         model_id: model_id.to_string(),
         effort,
-        processing,
+        processing: processing.map(str::to_owned),
     })
 }
 
@@ -288,7 +257,7 @@ fn canonical_ref(
     provider_id: &str,
     model_id: &str,
     effort: Option<&str>,
-    processing: Option<Processing>,
+    processing: Option<&str>,
     floating: bool,
 ) -> String {
     let base = if floating {
@@ -301,7 +270,7 @@ fn canonical_ref(
         None => base,
     };
     match processing {
-        Some(processing) => format!("{reference}@{}", processing.name()),
+        Some(processing) => format!("{reference}@{processing}"),
         None => reference,
     }
 }
@@ -389,17 +358,13 @@ mod tests {
 
     #[test]
     fn processing_suffix_is_canonical_and_follows_floating_selection() {
-        for (suffix, processing) in [
-            ("fast", Processing::Fast),
-            ("standard", Processing::Standard),
-            ("ultrafast", Processing::Ultrafast),
-        ] {
+        for suffix in ["fast", "default", "priority", "provider-custom"] {
             let fixed =
                 resolve_model_ref(&test_config(), &format!("alpha/common-model:high@{suffix}"))
                     .unwrap();
             assert_eq!(fixed.model_id, "common-model");
             assert_eq!(fixed.effort.as_deref(), Some("high"));
-            assert_eq!(fixed.processing, Some(processing));
+            assert_eq!(fixed.processing.as_deref(), Some(suffix));
             assert_eq!(fixed.canonical, format!("alpha/common-model:high@{suffix}"));
             let mut choice =
                 resolve_model_choice(&test_config(), &format!("common-model@{suffix}")).unwrap();
@@ -422,7 +387,6 @@ mod tests {
     fn rejects_invalid_processing_suffixes() {
         for reference in [
             "common-model@",
-            "common-model@priority",
             "common-model@fast:high",
             "common-model@fast@standard",
             "alpha/@fast",

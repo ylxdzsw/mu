@@ -32,44 +32,27 @@ Session and model selection:
 - No `-s` or `-c`: create a fresh session.
 - `-s|--session <id>`: run in that session in the active scope.
 - `-c|--continue`: continue the active scope's last selected session.
-- `-m|--model provider/model[:effort][@fast|@standard|@ultrafast]`: use a fixed provider.
-- `-m|--model model[:effort][@fast|@standard|@ultrafast]`: use ordered provider fallback.
-- `-m|--model '(provider)/model[:effort][@fast|@standard|@ultrafast]'`: use fallback
+- `-m|--model provider/model[:effort][@service_tier]`: use a fixed provider.
+- `-m|--model model[:effort][@service_tier]`: use ordered provider fallback.
+- `-m|--model '(provider)/model[:effort][@service_tier]'`: use fallback
   starting at that configured provider. Quote the parentheses in shell
   commands.
 - `--trap off|destructive|reversible|all`: set the turn's Bash trap level.
 
-The optional final processing suffix is `@fast`, `@standard`, or `@ultrafast`.
-`@` is reserved in model IDs and effort strings, and unknown suffixes are rejected. Without a
-suffix, no processing preference is requested. There is no separate `--fast`
-option or `/fast` command. The complete model reference, including its suffix,
-is the canonical selection: continuation, retry, and compaction retain it, and
-a fresh session may inherit it through `current-session`. An explicit `-m`
-reference without a suffix replaces the selection without an explicit
-processing preference.
+The optional final `@service_tier` suffix sets `service_tier` verbatim on Chat
+Completions, Responses, and Messages. Without a suffix Mu omits the field.
+`@` is reserved in model IDs and effort strings. Tier names are provider-defined;
+zsh and Fish suggest common names after `@` but do not restrict the choice.
 
-For Chat Completions and Responses, `@fast` requests
-`service_tier: "priority"`, `@standard` requests `service_tier: "default"`,
-and `@ultrafast` requests `service_tier: "ultrafast"`. No suffix omits
-`service_tier`. Priority and ultrafast can cost more than standard. These are
-preferences, not strict guarantees: an upstream or gateway may successfully
-serve a priority request at standard tier. Mu does not use a model allowlist or
-automatically strip/downgrade the preference after errors; ordinary retry and
-fallback policy applies. Native Anthropic Messages rejects any processing suffix
-locally before accepting a new prompt or contacting the network, rather than
-ignoring it. OpenRouter Chat and
-Responses can apply the mapping to models it supports through tier
-normalization, including Claude. OpenRouter Messages accepts `priority` unlike
-native Anthropic, but Mu defers all Messages tier mapping for v1. Actual
-provider tier is kept in native audit/status metadata when supplied; missing
-or null metadata remains unknown and is not inferred from the request.
+For example, `/model openai/gpt-6.3-astra:high@fast` sends `"fast"`;
+`mu -m openai/gpt-6.3-astra:high@default` sends `"default"`. Use `@default`,
+not `@standard`, for OpenAI standard processing. Anthropic Messages supports
+`@standard_only`. Providers may charge more, serve a different tier, or reject
+an unsupported value. Mu does not rewrite or remove tiers on retry or fallback.
 
-In zsh and Fish prompt mode, press Tab after `@` to complete the tier.
-For example, `/model openai/gpt-5:high@fast` selects priority processing in
-shell prompt mode; `mu -m openai/gpt-5:high@standard` explicitly requests
-standard processing. Use your configured provider and model names. Removing
-the suffix leaves upstream defaults in control, which may still select
-priority processing on providers with a project-level priority default.
+Continuation, retry, and compaction retain the suffix, and a fresh session may
+inherit it through `current-session`. To clear a saved tier, select the model
+again with `-m` and no suffix.
 
 The normal interactive `detail`/`full` turn summary shows reported tiers,
 including mixed or unknown tiers, and an explicit requested preference.
@@ -225,8 +208,8 @@ text and JSON output. Plain `mu status` also lists the scope's current-session
 mounts if any, labeled with their owning session ID. This does not change its
 fresh-turn preview or contact the mounted executors.
 
-The model object includes its selected `processing` preference (`fast`,
-`standard`, or null). `--include-session-details` also reports
+The model object includes its selected `processing` preference (tier string
+or null). `--include-session-details` also reports
 `last_provider_tier` for the latest completed exchange: its canonical `model`,
 `requested` service tier, and provider-reported `actual` tier. A null actual
 tier means unknown; a null requested tier means upstream default. This record

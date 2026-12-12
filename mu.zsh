@@ -415,7 +415,7 @@ _mu_zsh_model_query() {
   if [[ "$mode" == candidates && "$fragment" == *@* ]]; then
     local reference=${fragment%%@*}
     [[ -n "$reference" && "$reference" != *: ]] || return 0
-    print -rl -- "$reference@"{fast,standard,ultrafast}
+    print -rl -- "$reference@"{fast,default,flex,priority,ultrafast,auto,standard_only}
     return 0
   fi
   local json

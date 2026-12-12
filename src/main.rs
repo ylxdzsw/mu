@@ -1119,8 +1119,7 @@ async fn run_turn_from_source(
     turn.selection.model = turn.selection.model.or(loaded_prompt.model);
     let resolved = resolve_invocation(&store, config, &turn.selection)?;
     let active_model = resolved.model.active_model();
-    provider::classify_endpoint(&config.route(active_model)?.endpoint)?
-        .validate_processing(active_model.processing)?;
+    provider::classify_endpoint(&config.route(active_model)?.endpoint)?;
     if let Some(error) = &resolved.ignored_current_session {
         warn_unsupported_session(error, "starting a new session");
     }
@@ -1378,11 +1377,7 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
     let mut invocation_config = config.clone();
     invocation_config.trap = trap;
     let config = &invocation_config;
-    let active_model = model.active_model();
-    let provider = build_provider(config, active_model)?;
-    provider
-        .api()
-        .validate_processing(active_model.processing)?;
+    let provider = build_provider(config, model.active_model())?;
 
     let turn_done_bell_min_duration = (config.terminal_bell.enabled && !automated)
         .then_some(Duration::from_millis(config.terminal_bell.min_duration_ms));

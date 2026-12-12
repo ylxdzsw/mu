@@ -802,21 +802,15 @@ mod tests {
     }
 
     #[test]
-    fn processing_maps_to_openai_service_tiers_without_changing_model_or_effort() {
-        use crate::models::Processing;
-        for (processing, tier) in [
-            (None, None),
-            (Some(Processing::Fast), Some("priority")),
-            (Some(Processing::Standard), Some("default")),
-            (Some(Processing::Ultrafast), Some("ultrafast")),
-        ] {
+    fn processing_passes_through_without_changing_model_or_effort() {
+        for tier in [None, Some("fast"), Some("standard"), Some("custom")] {
             let mut request = request(
                 Some("high"),
                 vec![Message::System {
                     content: "system".into(),
                 }],
             );
-            request.model.processing = processing;
+            request.model.processing = tier.map(str::to_owned);
             for api in [ModelApi::ChatCompletions, ModelApi::Responses] {
                 let body = request.json(api).unwrap();
                 assert_eq!(body["model"], "gpt-test");
@@ -831,17 +825,8 @@ mod tests {
                     "high"
                 );
             }
-            if processing.is_some() {
-                assert_eq!(
-                    request
-                        .json(ModelApi::AnthropicMessages)
-                        .unwrap_err()
-                        .class(),
-                    "bad_request"
-                );
-            } else {
-                assert!(request.json(ModelApi::AnthropicMessages).is_ok());
-            }
+            let body = request.json(ModelApi::AnthropicMessages).unwrap();
+            assert_eq!(body.get("service_tier").and_then(Value::as_str), tier);
         }
     }
 

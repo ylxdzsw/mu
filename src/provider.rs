@@ -351,18 +351,6 @@ impl ModelApi {
         }
     }
 
-    pub fn validate_processing(
-        self,
-        processing: Option<crate::models::Processing>,
-    ) -> Result<(), ProviderError> {
-        if processing.is_some() && self == Self::AnthropicMessages {
-            return Err(ProviderError::BadRequestPermanent {
-                status: None,
-                detail: "processing suffixes are supported only by Chat Completions and Responses; Messages tier mapping is not supported".into(),
-            });
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -382,7 +370,6 @@ impl Request {
         api: ModelApi,
         parameters: Value,
     ) -> Result<Value, ProviderError> {
-        api.validate_processing(self.model.processing)?;
         let description = crate::bash::description();
         // Bump ModelApi request formats when this wire definition changes.
         let tools = [match api {
@@ -415,8 +402,8 @@ impl Request {
             ModelApi::Responses => crate::responses::build_request_body(self, &tools),
             ModelApi::AnthropicMessages => crate::anthropic::build_request_body(self, &tools),
         }?;
-        if let Some(processing) = self.model.processing {
-            body["service_tier"] = Value::String(processing.service_tier().into());
+        if let Some(tier) = &self.model.processing {
+            body["service_tier"] = Value::String(tier.clone());
         }
         Ok(body)
     }

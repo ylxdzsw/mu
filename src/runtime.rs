@@ -21,7 +21,7 @@ pub struct InvocationOverrides {
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     pub continue_current: bool,
 
-    /// Model reference: [provider/]model[:effort][@fast|@standard|@ultrafast]
+    /// Model reference: [provider/]model[:effort][@service_tier]
     #[arg(short = 'm', long)]
     pub model: Option<String>,
 }
@@ -56,7 +56,7 @@ pub struct StatusModel {
     pub provider_id: String,
     pub model_id: String,
     pub effort: Option<String>,
-    pub processing: Option<crate::models::Processing>,
+    pub processing: Option<String>,
     pub canonical: String,
     pub replay_key: String,
 }
@@ -422,7 +422,7 @@ fn status_model(config: &Config, model: &ResolvedModelRef) -> StatusModel {
         provider_id: model.provider_id.clone(),
         model_id: model.model_id.clone(),
         effort: model.effort.clone(),
-        processing: model.processing,
+        processing: model.processing.clone(),
         canonical: model.canonical.clone(),
         replay_key: config.replay_key(&model.provider_id, &model.model_id),
     }
@@ -674,10 +674,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            report.model.processing,
-            Some(crate::models::Processing::Fast)
-        );
+        assert_eq!(report.model.processing.as_deref(), Some("fast"));
         assert!(report.last_provider_tier.unwrap().actual.is_none());
     }
 
