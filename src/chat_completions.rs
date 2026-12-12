@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::provider::{
-    AssistantItem, ContentPart, FinishReason, HttpProvider, Message, NativeReplay,
-    NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent, StreamEvent,
-    StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage, UserContent,
-    assistant_text, base64_encode, classify_stream_error, validate_completed_tool_arguments,
+    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, ImageDetail, Message,
+    NativeReplay, NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent,
+    StreamEvent, StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage,
+    UserContent, assistant_text, base64_encode, classify_stream_error,
+    validate_completed_tool_arguments,
 };
 
 #[derive(Debug, Deserialize)]
@@ -451,25 +452,21 @@ fn chat_message_json(message: &Message) -> Vec<Value> {
                 "tool_call_id": tool_call_id,
             })];
             if !attachments.is_empty() {
+                // Preserve image-only wording for checksummed historical requests.
+                let label = if attachments.iter().any(|a| a.attachment.is_audio()) {
+                    "Media"
+                } else {
+                    "Images"
+                };
                 let mut content = vec![serde_json::json!({
                     "type": "text",
-                    "text": format!(
-                        "Images returned by the preceding tool call `{tool_call_id}`."
-                    ),
+                    "text": format!("{label} returned by the preceding tool call `{tool_call_id}`."),
                 })];
-                content.extend(attachments.iter().map(|attachment| {
-                    serde_json::json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!(
-                                "data:{};base64,{}",
-                                attachment.attachment.media_type,
-                                base64_encode(&attachment.attachment.data)
-                            ),
-                            "detail": attachment.detail.to_string(),
-                        },
-                    })
-                }));
+                content.extend(
+                    attachments
+                        .iter()
+                        .map(|a| media_part(&a.attachment, Some(a.detail))),
+                );
                 messages.push(serde_json::json!({
                     "role": "user",
                     "content": content,
@@ -504,30 +501,28 @@ fn content_part_json(part: &ContentPart) -> Value {
             "type": "text",
             "text": text,
         }),
-        ContentPart::Attachment { attachment } if attachment.media_type.starts_with("image/") => {
-            let encoded = base64_encode(&attachment.data);
-            serde_json::json!({
-                "type": "image_url",
-                "image_url": {
-                    "url": format!("data:{};base64,{encoded}", attachment.media_type),
-                },
-            })
-        }
-        ContentPart::Attachment { attachment } => {
-            let format = match attachment.media_type.as_str() {
-                "audio/wav" => "wav",
-                "audio/mpeg" => "mp3",
-                other => panic!("unsupported attachment media type reached provider: {other}"),
-            };
-            serde_json::json!({
-                "type": "input_audio",
-                "input_audio": {
-                    "data": base64_encode(&attachment.data),
-                    "format": format,
-                },
-            })
-        }
+        ContentPart::Attachment { attachment } => media_part(attachment, None),
     }
+}
+
+fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
+    if attachment.is_audio() {
+        let format = match attachment.media_type.as_str() {
+            "audio/wav" => "wav",
+            "audio/mpeg" => "mp3",
+            other => panic!("unsupported audio type reached provider: {other}"),
+        };
+        return serde_json::json!({
+            "type": "input_audio",
+            "input_audio": {"data": base64_encode(&attachment.data), "format": format},
+        });
+    }
+    let mut image =
+        serde_json::json!({"type": "image_url", "image_url": {"url": attachment.data_url()}});
+    if let Some(detail) = detail {
+        image["image_url"]["detail"] = Value::String(detail.to_string());
+    }
+    image
 }
 
 fn consume_event(
@@ -1511,26 +1506,38 @@ mod tests {
     }
 
     #[test]
-    fn responses_rejects_audio_locally() {
-        let error = body(
-            ModelApi::Responses,
-            None,
-            vec![Message::User {
-                content: UserContent::Parts(vec![ContentPart::Attachment {
-                    attachment: crate::provider::Attachment {
-                        filename: "sound.wav".into(),
-                        media_type: "audio/wav".into(),
-                        data: vec![1],
-                    },
-                }]),
-            }],
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("do not support audio attachment `sound.wav`")
-        );
+    fn serializes_user_and_tool_audio_without_image_detail() {
+        for (mime, format) in [("audio/wav", "wav"), ("audio/mpeg", "mp3")] {
+            let attachment = Attachment {
+                filename: format!("clip.{format}"),
+                media_type: mime.into(),
+                data: vec![1, 2, 3],
+            };
+            let messages = vec![
+                Message::User {
+                    content: UserContent::Parts(vec![ContentPart::Attachment {
+                        attachment: attachment.clone(),
+                    }]),
+                },
+                Message::Tool {
+                    content: "Loaded audio".into(),
+                    tool_call_id: "call-audio".into(),
+                    attachments: vec![crate::provider::ToolAttachment {
+                        attachment,
+                        detail: ImageDetail::High,
+                        object_sha256: None,
+                    }],
+                },
+            ];
+            let responses = body(ModelApi::Responses, None, messages.clone()).unwrap();
+            let audio = serde_json::json!({"type": "input_audio", "audio_url": format!("data:{mime};base64,AQID")});
+            assert_eq!(responses["input"][0]["content"][0], audio);
+            assert_eq!(responses["input"][1]["output"][1], audio);
+            let chat = body(ModelApi::ChatCompletions, None, messages).unwrap();
+            let audio = serde_json::json!({"type": "input_audio", "input_audio": {"format": format, "data": "AQID"}});
+            assert_eq!(chat["messages"][0]["content"][0], audio);
+            assert_eq!(chat["messages"][2]["content"][1], audio);
+        }
     }
 
     #[test]

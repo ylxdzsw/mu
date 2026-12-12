@@ -13,14 +13,14 @@ fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 pub enum Applet {
     ApplyPatch,
     Edit,
-    ViewImage,
+    LoadMedia,
 }
 
 pub fn from_argv0(argv0: &OsStr) -> Option<Applet> {
     match Path::new(argv0).file_name().and_then(OsStr::to_str) {
         Some("apply_patch") => Some(Applet::ApplyPatch),
         Some("edit") => Some(Applet::Edit),
-        Some("view_image") => Some(Applet::ViewImage),
+        Some("load_media" | "view_image") => Some(Applet::LoadMedia),
         _ => None,
     }
 }
@@ -29,7 +29,7 @@ pub fn dispatch(applet: Applet) -> i32 {
     match applet {
         Applet::ApplyPatch => apply_patch::main(),
         Applet::Edit => edit::main(),
-        Applet::ViewImage => view_image::main(),
+        Applet::LoadMedia => load_media::main(),
     }
 }
 
@@ -2162,22 +2162,23 @@ mod edit {
     }
 }
 
-mod view_image {
+mod load_media {
     use std::io;
 
     use anyhow::Context;
     use clap::Parser;
 
-    use crate::attachment::read_image;
-    use crate::provider::{Attachment, ImageDetail};
+    use crate::attachment::read_media;
+    use crate::provider::{ImageDetail, ModelApi};
     use crate::store::{
-        ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV, stage_bash_attachment,
+        ATTACHMENT_API_ENV, ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV,
+        stage_bash_attachment,
     };
 
     #[derive(Debug, Parser)]
     #[command(
-        name = "view_image",
-        about = "Attach an image from stdin to the current Mu tool result"
+        name = "load_media",
+        about = "Attach an image or WAV/MP3 audio from stdin to the current Mu tool result"
     )]
     struct Args {
         #[arg(long, value_enum, default_value_t = ImageDetail::Auto)]
@@ -2195,27 +2196,22 @@ mod view_image {
         match run(args) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("view_image: {error:#}");
+                eprintln!("load_media: {error:#}");
                 1
             }
         }
     }
 
     fn run(args: Args) -> anyhow::Result<()> {
-        let attachment = read_image(io::stdin().lock())?;
-        write_image_attachment(&attachment, args.detail)?;
-        println!(
-            "Viewed image ({}, {} bytes, detail={})",
-            attachment.media_type,
-            attachment.data.len(),
-            args.detail
-        );
-        Ok(())
-    }
-
-    fn write_image_attachment(attachment: &Attachment, detail: ImageDetail) -> anyhow::Result<()> {
+        let attachment = read_media(io::stdin().lock())?;
         let manifest = std::env::var_os(ATTACHMENT_MANIFEST_ENV)
-            .context("view_image is only available inside a live Mu tool call")?;
+            .context("load_media is only available inside a live Mu tool call")?;
+        if attachment.is_audio()
+            && std::env::var(ATTACHMENT_API_ENV).as_deref()
+                == Ok(ModelApi::AnthropicMessages.name())
+        {
+            anyhow::bail!("Anthropic Messages does not support audio attachments");
+        }
         let bash_call_id = std::env::var(BASH_CALL_ID_ENV)
             .context("missing Mu Bash-call identity")?
             .parse::<i64>()
@@ -2226,8 +2222,19 @@ mod view_image {
             std::path::Path::new(&manifest),
             std::path::Path::new(&objects_dir),
             bash_call_id,
-            attachment,
-            detail,
-        )
+            &attachment,
+            args.detail,
+        )?;
+        let mime = &attachment.media_type;
+        let size = attachment.data.len();
+        if attachment.is_audio() {
+            println!("Loaded audio ({mime}, {size} bytes)");
+        } else {
+            println!(
+                "Loaded image ({mime}, {size} bytes, detail={})",
+                args.detail
+            );
+        }
+        Ok(())
     }
 }

@@ -45,20 +45,25 @@ fn load_attachment(path: &Path) -> Result<Attachment> {
     })
 }
 
-pub fn read_image(reader: impl Read) -> Result<Attachment> {
+pub fn read_media(reader: impl Read) -> Result<Attachment> {
     let mut data = Vec::new();
     reader
         .take(MAX_ATTACHMENT_BYTES + 1)
         .read_to_end(&mut data)
-        .context("reading image from stdin")?;
+        .context("reading media from stdin")?;
     if data.len() as u64 > MAX_ATTACHMENT_BYTES {
-        bail!("image exceeds 20 MiB limit");
+        bail!("attachment exceeds 20 MiB limit");
     }
-    let (extension, media_type) = detect_format(&data)
-        .filter(|(_, mime)| mime.starts_with("image/"))
-        .context("expected PNG, JPEG, WebP, or GIF bytes on stdin")?;
+    let (extension, media_type) = detect_format(&data).context(
+        "expected PNG, JPEG, WebP, GIF, WAV, or MP3 on stdin; convert other formats first",
+    )?;
+    let kind = if media_type.starts_with("audio/") {
+        "audio"
+    } else {
+        "image"
+    };
     Ok(Attachment {
-        filename: format!("image.{extension}"),
+        filename: format!("{kind}.{extension}"),
         media_type: media_type.to_string(),
         data,
     })
@@ -75,13 +80,24 @@ fn detect_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         Some(("gif", "image/gif"))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         Some(("wav", "audio/wav"))
-    } else if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
-    {
+    } else if is_mp3(bytes) {
         Some(("mp3", "audio/mpeg"))
     } else {
         None
     }
+}
+
+fn is_mp3(bytes: &[u8]) -> bool {
+    // ID3 is metadata, not a codec. Skip its synchsafe size before checking Layer III.
+    let frames = if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
+        let size = bytes[6..10]
+            .iter()
+            .fold(0usize, |n, &b| (n << 7) | usize::from(b & 0x7f));
+        bytes.get(10 + size..).unwrap_or_default()
+    } else {
+        bytes
+    };
+    matches!(frames, [0xff, b, c, _, ..] if b & 0xe6 == 0xe2 && b & 0x18 != 0x08 && c & 0xf0 != 0xf0 && c & 0x0c != 0x0c)
 }
 
 fn attachment_media_type(path: &Path, bytes: &[u8]) -> Result<&'static str> {
@@ -110,12 +126,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oversized_image_does_not_drain_input() {
+    fn oversized_media_does_not_drain_input() {
         let mut input = b"\x89PNG\r\n\x1a\n"
             .as_slice()
             .chain(std::io::repeat(0))
             .take(MAX_ATTACHMENT_BYTES + 2);
-        assert!(read_image(&mut input).is_err());
+        assert!(read_media(&mut input).is_err());
         assert_eq!(input.limit(), 1);
     }
 
@@ -126,9 +142,14 @@ mod tests {
             "image/png"
         );
         assert_eq!(
-            attachment_media_type(Path::new("sound.mp3"), b"ID3rest").unwrap(),
+            attachment_media_type(
+                Path::new("sound.mp3"),
+                b"ID3\x04\0\0\0\0\0\x02ab\xff\xfb\x90\0"
+            )
+            .unwrap(),
             "audio/mpeg"
         );
+        assert!(read_media(&b"\xff\xf1\x50\x80"[..]).is_err()); // AAC ADTS
         assert!(attachment_media_type(Path::new("wrong.jpg"), b"\x89PNG\r\n\x1a\nrest").is_err());
     }
 }

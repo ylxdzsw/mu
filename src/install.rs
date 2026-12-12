@@ -34,7 +34,7 @@ const BUILTINS: &[(&str, &str)] = &[
 ];
 
 #[cfg(feature = "portable")]
-const APPLET_NAMES: &[&str] = &["apply_patch", "edit", "view_image"];
+const APPLET_NAMES: &[&str] = &["apply_patch", "edit", "load_media", "view_image"];
 
 pub fn prepare() -> Result<()> {
     #[cfg(feature = "portable")]

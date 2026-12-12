@@ -22,6 +22,7 @@ use crate::provider::{
 };
 
 pub const BASH_CALL_ID_ENV: &str = "MU_BASH_CALL_ID";
+pub const ATTACHMENT_API_ENV: &str = "MU_ATTACHMENT_API";
 pub const ATTACHMENT_MANIFEST_ENV: &str = "MU_ATTACHMENT_MANIFEST";
 pub const OBJECTS_DIR_ENV: &str = "MU_OBJECTS_DIR";
 pub const INTERRUPTED_TOOL_RESULT: &str = "error: interrupted — this command may have started and not completed; its effects are unknown. Verify the resulting state before relying on it.";

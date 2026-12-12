@@ -8,9 +8,9 @@ description: Register a session-scoped executor wrapper and use it to run comman
 A mount routes a Bash call through a local wrapper. It is not a filesystem
 mount or a persistent shell: every call starts a new wrapper process, and the
 destination interprets the command. Local Bash helpers such as `apply_patch`
-and `view_image` are not installed on the destination by mounting it. To attach
-an image, the local wrapper can pipe the returned bytes into local
-`view_image`. Don't forward Mu's attachment
+and `load_media` are not installed on the destination by mounting it. To attach
+an image or audio recording, the local wrapper can pipe the returned bytes into
+local `load_media`. Don't forward Mu's attachment
 paths or the local process environment wholesale to the destination.
 
 A timeout stops the local wrapper; it doesn't prove the remote operation was

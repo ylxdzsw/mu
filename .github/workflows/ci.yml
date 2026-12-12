@@ -208,7 +208,7 @@ jobs:
           cp "$binary" "$smoke/mu"
           XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --help >/dev/null
           test -f "$smoke/cache/mu/builtins/config.md"
-          for applet in apply_patch edit view_image; do
+          for applet in apply_patch edit load_media view_image; do
             test -L "$smoke/cache/mu/applets/$applet"
             test "$(readlink "$smoke/cache/mu/applets/$applet")" = "$smoke/mu"
           done
@@ -228,6 +228,7 @@ jobs:
             '>>>>>>> REPLACE' \
             | (cd "$smoke" && "$smoke/cache/mu/applets/edit" edit.txt)
           grep -qx new "$smoke/edit.txt"
+          "$smoke/cache/mu/applets/load_media" --help >/dev/null
           "$smoke/cache/mu/applets/view_image" --help >/dev/null
           if readelf -l "$binary" | grep -F 'Requesting program interpreter'; then
             echo "portable Linux binary has a dynamic interpreter" >&2
@@ -295,7 +296,7 @@ jobs:
           cp target/release/mu "$smoke/mu"
           XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --help >/dev/null
           test -f "$smoke/cache/mu/builtins/config.md"
-          for applet in apply_patch edit view_image; do
+          for applet in apply_patch edit load_media view_image; do
             test -L "$smoke/cache/mu/applets/$applet"
             test "$(readlink "$smoke/cache/mu/applets/$applet")" = "$smoke/mu"
           done
@@ -315,6 +316,7 @@ jobs:
             '>>>>>>> REPLACE' \
             | (cd "$smoke" && "$smoke/cache/mu/applets/edit" edit.txt)
           grep -qx new "$smoke/edit.txt"
+          "$smoke/cache/mu/applets/load_media" --help >/dev/null
           "$smoke/cache/mu/applets/view_image" --help >/dev/null
           file target/release/mu | grep -F '${{ matrix.file_arch }}'
           if cargo tree --features portable -i aws-lc-rs >/dev/null 2>&1; then

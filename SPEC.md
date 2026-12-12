@@ -32,7 +32,7 @@ user-facing command and configuration references live in
 - **Visible behavior.** Committed terminal output is append-only. Mu may update
   one trailing progress line, but it never rewrites scrollback.
 - **Small model surface.** The model sees exactly one function tool, `bash`.
-  Skills and Mu's editing/image helpers are files or shell commands, not extra
+  Skills and Mu's editing/media helpers are files or shell commands, not extra
   function tools.
 - **General terminal assistance.** Coding is supported, but Mu is not limited
   to a coding workflow.
@@ -84,7 +84,7 @@ making Mu less scriptable.
 ### 2.3 One model-visible tool
 
 **Decision.** The only function tool is `bash`. Mu-owned `apply_patch`, `edit`,
-and `view_image` applets are commands available inside local Bash. Skills are
+and `load_media` applets are commands available inside local Bash. Skills are
 Markdown files loaded through Bash.
 
 One stable schema is easier for models to learn, works across providers, and
@@ -407,15 +407,18 @@ These are shell commands, not function tools:
   snapshot and overlapping matches are rejected. The write preserves the
   existing inode, permissions, hard links, and symlink target relationship,
   using an advisory lock and a recoverable sibling backup.
-- **`view_image [--detail auto|low|high|original]`** reads one image from stdin
-  (`view_image < FILE` or `producer | view_image`), detects PNG, JPEG, WebP, or
-  GIF by signature, and attaches it to the current Bash result. It works only inside a
-  live Mu tool call, snapshots immutable bytes into the session object store,
-  and permits at most eight staged images per claim.
+- **`load_media [--detail auto|low|high|original]`** reads one image or audio
+  recording from stdin (`load_media < FILE` or `producer | load_media`) and
+  attaches it to the current Bash result. Detail applies only to images and
+  defaults to `auto`. It works only inside a live Mu tool call and snapshots
+  immutable bytes into the session object store. Each claim permits at most
+  eight attachments across both modalities. `view_image` remains an
+  unadvertised compatibility alias.
 
-User attachments and `view_image` use the same 20 MiB per-attachment limit. Turn
-attachments additionally support WAV and MP3. Provider-specific media support
-is defined in §7.
+User attachments and `load_media` accept PNG, JPEG, WebP, GIF, WAV, and MP3
+by signature, up to 20 MiB each. User filenames must also match the format.
+Mu does not transcode media. Unsupported formats fail before staging.
+Provider-specific media support is defined in §7.
 
 ### 4.3 Session executor mounts
 
@@ -439,8 +442,8 @@ wrapper's output and exit status use the ordinary Bash result path. Existing
 trap and approval rules apply, and the trap preview shows `ID:path` as given.
 A mount is neither a filesystem mount nor a persistent shell. Killing the
 local wrapper does not establish that remote work stopped. Applets are not
-installed on the destination; a local wrapper can receive image bytes and
-call local `view_image` to attach them to its result.
+installed on the destination; a local wrapper can pipe image or audio bytes
+into local `load_media` to attach them to its result.
 
 `mu mount` with no operands lists registrations without contacting executors.
 Outside a tool call it uses `-s SESSION` or the active scope's `current-session`.
@@ -653,8 +656,13 @@ A model's effective replay key is its configured non-secret `replay_key`, or
 `provider/model` when omitted. Switching API or an incompatible key falls back
 to the semantic transcript without rewriting history.
 
-Images are supported by all adapters. Audio is supported only by Chat
-Completions; Responses and Anthropic reject it locally before network I/O.
+Images are supported by all adapters. Chat Completions sends audio as
+`input_audio` with raw Base64 and `wav` or `mp3` format. Bash media follow
+the consecutive tool replies as synthetic user messages. Responses sends
+`input_audio` with an `audio_url` data URL and includes Bash media directly
+in `function_call_output`. Anthropic Messages rejects audio locally before
+network I/O; `load_media` rejects it before staging on that adapter. Mu does
+not maintain per-model modality lists.
 
 ### 7.2 Provider failures, retry, and fallback
 

@@ -1063,6 +1063,7 @@ impl<'a> AgentLoop<'a> {
     fn bash_call_context(&self, bash_call_id: i64) -> Result<bash::CallContext> {
         let (manifest, objects_dir) = self.store.attachment_paths(self.session_id)?;
         Ok(bash::CallContext {
+            api: self.provider.api(),
             manifest,
             objects_dir,
             bash_call_id,

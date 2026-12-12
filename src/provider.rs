@@ -350,7 +350,6 @@ impl ModelApi {
             Self::AnthropicMessages => "anthropic.messages.v2",
         }
     }
-
 }
 
 #[derive(Debug)]
@@ -396,12 +395,10 @@ impl Request {
             }),
         }];
         let mut body = match api {
-            ModelApi::ChatCompletions => {
-                Ok(crate::chat_completions::build_request_body(self, &tools))
-            }
+            ModelApi::ChatCompletions => crate::chat_completions::build_request_body(self, &tools),
             ModelApi::Responses => crate::responses::build_request_body(self, &tools),
-            ModelApi::AnthropicMessages => crate::anthropic::build_request_body(self, &tools),
-        }?;
+            ModelApi::AnthropicMessages => crate::anthropic::build_request_body(self, &tools)?,
+        };
         if let Some(tier) = &self.model.processing {
             body["service_tier"] = Value::String(tier.clone());
         }
@@ -723,6 +720,20 @@ pub struct Attachment {
     pub filename: String,
     pub media_type: String,
     pub data: Vec<u8>,
+}
+
+impl Attachment {
+    pub fn is_audio(&self) -> bool {
+        self.media_type.starts_with("audio/")
+    }
+
+    pub fn data_url(&self) -> String {
+        format!(
+            "data:{};base64,{}",
+            self.media_type,
+            base64_encode(&self.data)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]

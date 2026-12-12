@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::provider::{
-    AssistantItem, ContentPart, FinishReason, HttpProvider, Message, NativeReplay,
-    NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent, StreamEvent,
-    StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage, UserContent,
-    base64_encode, classify_stream_error, validate_completed_tool_arguments,
+    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, ImageDetail, Message,
+    NativeReplay, NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent,
+    StreamEvent, StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage,
+    UserContent, classify_stream_error, validate_completed_tool_arguments,
 };
 
 pub(crate) async fn stream(
@@ -108,13 +108,10 @@ pub(crate) async fn stream(
     })
 }
 
-pub(crate) fn build_request_body(
-    request: &Request,
-    tools: &[Value],
-) -> Result<Value, ProviderError> {
+pub(crate) fn build_request_body(request: &Request, tools: &[Value]) -> Value {
     let mut input = Vec::new();
     for message in &request.messages {
-        responses_input_items(message, &mut input)?;
+        responses_input_items(message, &mut input);
     }
     let mut body = serde_json::json!({
         "model": request.model.model_id,
@@ -133,16 +130,16 @@ pub(crate) fn build_request_body(
         reasoning.insert("effort".into(), Value::String(effort.to_string()));
     }
     body["reasoning"] = Value::Object(reasoning);
-    Ok(body)
+    body
 }
 
-fn responses_input_items(message: &Message, input: &mut Vec<Value>) -> Result<(), ProviderError> {
+fn responses_input_items(message: &Message, input: &mut Vec<Value>) {
     match message {
         Message::System { content } => input.push(serde_json::json!({
             "role": "system", "content": content
         })),
         Message::User { content } => input.push(serde_json::json!({
-            "role": "user", "content": responses_user_content(content)?
+            "role": "user", "content": responses_user_content(content)
         })),
         Message::Assistant {
             items,
@@ -184,17 +181,11 @@ fn responses_input_items(message: &Message, input: &mut Vec<Value>) -> Result<()
                     "type": "input_text",
                     "text": content,
                 })];
-                parts.extend(attachments.iter().map(|attachment| {
-                    serde_json::json!({
-                        "type": "input_image",
-                        "image_url": format!(
-                            "data:{};base64,{}",
-                            attachment.attachment.media_type,
-                            base64_encode(&attachment.attachment.data)
-                        ),
-                        "detail": attachment.detail.to_string(),
-                    })
-                }));
+                parts.extend(
+                    attachments
+                        .iter()
+                        .map(|a| media_part(&a.attachment, Some(a.detail))),
+                );
                 Value::Array(parts)
             };
             input.push(serde_json::json!({
@@ -202,36 +193,34 @@ fn responses_input_items(message: &Message, input: &mut Vec<Value>) -> Result<()
             }));
         }
     }
-    Ok(())
 }
 
-fn responses_user_content(content: &UserContent) -> Result<Value, ProviderError> {
+fn responses_user_content(content: &UserContent) -> Value {
     match content {
-        UserContent::Text(text) => Ok(Value::String(text.clone())),
-        UserContent::Parts(parts) => parts
-            .iter()
-            .map(|part| match part {
-                ContentPart::Text { text } => Ok(serde_json::json!({
-                    "type": "input_text", "text": text
-                })),
-                ContentPart::Attachment { attachment }
-                    if attachment.media_type.starts_with("image/") =>
-                {
-                    Ok(serde_json::json!({
-                        "type": "input_image",
-                        "image_url": format!(
-                            "data:{};base64,{}", attachment.media_type, base64_encode(&attachment.data)
-                        )
-                    }))
-                }
-                ContentPart::Attachment { attachment } => Err(ProviderError::Protocol(format!(
-                    "Responses endpoints do not support audio attachment `{}` ({})",
-                    attachment.filename, attachment.media_type
-                ))),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
+        UserContent::Text(text) => Value::String(text.clone()),
+        UserContent::Parts(parts) => Value::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => {
+                        serde_json::json!({"type": "input_text", "text": text})
+                    }
+                    ContentPart::Attachment { attachment } => media_part(attachment, None),
+                })
+                .collect(),
+        ),
     }
+}
+
+fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
+    if attachment.is_audio() {
+        return serde_json::json!({"type": "input_audio", "audio_url": attachment.data_url()});
+    }
+    let mut image = serde_json::json!({"type": "input_image", "image_url": attachment.data_url()});
+    if let Some(detail) = detail {
+        image["detail"] = Value::String(detail.to_string());
+    }
+    image
 }
 
 #[derive(Default)]
@@ -557,17 +546,6 @@ mod tests {
     }
 
     #[test]
-    fn preserves_distinct_items_sharing_a_call_id() {
-        let mut state = ResponsesStreamState::default();
-        let response = serde_json::json!({"output": [
-            {"type": "clock_call", "id": "cc_1", "call_id": "call_1"},
-            {"type": "clock_call_output", "id": "cco_1", "call_id": "call_1"}
-        ]});
-        retain_native_response(&mut state, &response);
-        assert_eq!(state.native_response.as_ref(), Some(&response));
-    }
-
-    #[test]
     fn retains_streamed_encrypted_reasoning_missing_from_terminal_snapshot() {
         let mut state = ResponsesStreamState::default();
         let mut events = Vec::new();
@@ -585,6 +563,17 @@ mod tests {
             state.native_response.as_ref().unwrap()["output"][0]["encrypted_content"],
             "opaque-state"
         );
+    }
+
+    #[test]
+    fn preserves_distinct_items_sharing_a_call_id() {
+        let mut state = ResponsesStreamState::default();
+        let response = serde_json::json!({"output": [
+            {"type": "clock_call", "id": "cc_1", "call_id": "call_1"},
+            {"type": "clock_call_output", "id": "cco_1", "call_id": "call_1"}
+        ]});
+        retain_native_response(&mut state, &response);
+        assert_eq!(state.native_response.as_ref(), Some(&response));
     }
 
     #[test]

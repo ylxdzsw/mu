@@ -19,9 +19,9 @@ The difference is that we choose `bash`, a language with battle-tested composabi
 POSIX tools, the common denominator across agents that all models are born to master, instead of a custom tool set. Since POSIX
 commands need no teaching, the total system prompt of `mu` is < 1k tokens.
 
-**"Applets"**&emsp; `apply_patch`, `edit`, and `view_image` are provided as "applets" (symlinks to `mu` that dispatch based on `argv[0]`), as
+**"Applets"**&emsp; `apply_patch`, `edit`, and `load_media` are provided as "applets" (symlinks to `mu` that dispatch based on `argv[0]`), as
 a workaround for reliable file editing without escaping (with the `stdin` argument of the `bash` tool) and taking multi-modal inputs.
-To attach an image from a local Bash tool call, use `view_image < FILE` or pipe image bytes into it.
+To attach an image from a local Bash tool call, use `load_media < FILE` or pipe image bytes into it.
 
 **Executor Mounts**&emsp; Register a wrapper with `mu mount ID -- PROGRAM [ARG…]` to route Bash calls with `cwd` set to `ID:path`
 through that wrapper. Mounts are scoped to a session. See the [mount guide](builtins/mount.md) for SSH and container examples.

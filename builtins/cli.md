@@ -13,7 +13,15 @@ mu [turn options] <prompt-file-or-command>
 ```
 
 With no positional file or command, Mu reads the complete prompt from stdin.
-`-a|--attach` is repeatable and accepts supported image and audio files.
+`-a|--attach` is repeatable and accepts PNG, JPEG, WebP, GIF, WAV, and MP3
+files up to 20 MiB each. Audio requires a Chat Completions or Responses
+endpoint and a model that supports audio input.
+
+Inside a live Bash tool call, `load_media < FILE` or `producer | load_media`
+attaches one image or recording to the result, with the same formats and size
+limit. A call can attach up to eight items. `--detail auto|low|high|original`
+applies only to images and defaults to `auto`. Convert other formats before
+piping them in, for example `ffmpeg -v error -i clip.m4a -f wav - | load_media`.
 
 `--automated` leaves the scope's `current-session` pointer untouched and
 suppresses the completion bell. Sessions are still journaled and listed normally.
