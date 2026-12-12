@@ -641,7 +641,11 @@ additional rules:
   same API and effective `replay_key`. Empty and omitted fields remain distinct.
 - **Responses:** requests are stateless (`store:false`; no
   `previous_response_id`). Completed output items replay only under the same API
-  and effective `replay_key`.
+  and effective `replay_key`. When reconciling streamed items with the terminal
+  snapshot, match only within the same item type. Compare nonempty `id` values
+  when both are available, otherwise nonempty `call_id` values when both are
+  available. Fall back to position only when neither comparison is possible.
+  A call and its result remain distinct even when they share a `call_id`.
 - **Anthropic Messages:** completed content blocks replay only under the same
   API and effective `replay_key`.
 

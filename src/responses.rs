@@ -409,14 +409,14 @@ fn retain_native_response(state: &mut ResponsesStreamState, response: &Value) {
         .into_iter()
         .enumerate()
     {
-        let matching_index = output
-            .iter()
-            .find_map(|(index, existing)| same_output_item(existing, &item).then_some(*index));
+        let matching_index = output.iter().find_map(|(index, existing)| {
+            same_output_item(existing, &item, false).then_some(*index)
+        });
         let target = matching_index
             .or_else(|| {
                 output
                     .get(&index)
-                    .is_none_or(|existing| existing["type"] == item["type"])
+                    .is_none_or(|existing| same_output_item(existing, &item, true))
                     .then_some(index)
             })
             .unwrap_or_else(|| output.keys().next_back().map_or(0, |index| index + 1));
@@ -430,13 +430,20 @@ fn retain_native_response(state: &mut ResponsesStreamState, response: &Value) {
     state.native_response = Some(native_response);
 }
 
-fn same_output_item(left: &Value, right: &Value) -> bool {
-    ["id", "call_id"].into_iter().any(|key| {
-        left[key]
-            .as_str()
-            .zip(right[key].as_str())
-            .is_some_and(|(left, right)| !left.is_empty() && left == right)
-    })
+fn same_output_item(left: &Value, right: &Value, same_index: bool) -> bool {
+    // A hosted call and its result share a call_id, not an item identity.
+    if left["type"] != right["type"] {
+        return false;
+    }
+    for key in ["id", "call_id"] {
+        if let (Some(a), Some(b)) = (left[key].as_str(), right[key].as_str())
+            && !a.is_empty()
+            && !b.is_empty()
+        {
+            return a == b;
+        }
+    }
+    same_index
 }
 
 fn responses_usage(value: &Value) -> Option<Usage> {
@@ -547,6 +554,17 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.reasoning_output_tokens, 4);
         assert_eq!(usage.total_tokens, 17);
+    }
+
+    #[test]
+    fn preserves_distinct_items_sharing_a_call_id() {
+        let mut state = ResponsesStreamState::default();
+        let response = serde_json::json!({"output": [
+            {"type": "clock_call", "id": "cc_1", "call_id": "call_1"},
+            {"type": "clock_call_output", "id": "cco_1", "call_id": "call_1"}
+        ]});
+        retain_native_response(&mut state, &response);
+        assert_eq!(state.native_response.as_ref(), Some(&response));
     }
 
     #[test]
