@@ -2518,7 +2518,7 @@ fn render_inline_events<'a>(
 ) -> Option<String> {
     let mut out = String::new();
     let mut styles = base_styles.to_vec();
-    let mut links: Vec<String> = Vec::new();
+    let mut links = Vec::new();
 
     for event in events {
         match event {
@@ -2527,10 +2527,8 @@ fn render_inline_events<'a>(
                 Tag::Emphasis => push_styles(&mut out, &mut styles, emphasis_styles()),
                 Tag::Strong => push_styles(&mut out, &mut styles, strong_styles()),
                 Tag::Strikethrough => push_style(&mut out, &mut styles, MdStyle::Strike),
-                Tag::Link { dest_url, .. } => {
-                    links.push(dest_url.to_string());
-                    push_styles(&mut out, &mut styles, link_styles());
-                    out.push_str(&open_hyperlink(&dest_url));
+                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                    start_link(&mut out, &mut styles, &mut links, &dest_url);
                 }
                 _ => return None,
             },
@@ -2539,14 +2537,14 @@ fn render_inline_events<'a>(
                 TagEnd::Emphasis => pop_styles(&mut out, &mut styles, emphasis_styles().len()),
                 TagEnd::Strong => pop_styles(&mut out, &mut styles, strong_styles().len()),
                 TagEnd::Strikethrough => pop_style(&mut out, &mut styles),
-                TagEnd::Link => {
-                    out.push_str(OSC8_CLOSE);
-                    pop_styles(&mut out, &mut styles, link_styles().len());
-                    let url = links.pop()?;
-                    append_link_destination(&mut out, &url, format);
-                    for style in &styles {
-                        out.push_str(style.ansi());
-                    }
+                TagEnd::Link | TagEnd::Image => {
+                    end_link(
+                        &mut out,
+                        &mut styles,
+                        &mut links,
+                        tag == TagEnd::Image,
+                        format,
+                    );
                 }
                 _ => return None,
             },
@@ -2678,7 +2676,7 @@ impl InlineStream {
             return None;
         }
         match event {
-            Event::Start(Tag::Link { .. }) => {}
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {}
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) | Event::Code(_) => {
                 // Another delimiter in the next delta can extend this closing run.
                 if source[range.end..].trim_start_matches(first).is_empty() {
@@ -2796,7 +2794,7 @@ fn render_markdown(markdown: &str, max_width: Option<usize>, format: OutputForma
     let mut out = String::new();
     let mut styles: Vec<MdStyle> = Vec::new();
     let mut lists: Vec<ListState> = Vec::new();
-    let mut links: Vec<String> = Vec::new();
+    let mut links = Vec::new();
     let mut in_item = 0usize;
     let mut table_state: Option<TableState> = None;
 
@@ -2876,15 +2874,13 @@ fn render_markdown(markdown: &str, max_width: Option<usize>, format: OutputForma
                     &mut styles,
                     MdStyle::Strike,
                 ),
-                Tag::Link { dest_url, .. } => {
-                    links.push(dest_url.to_string());
-                    push_styles(
+                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                    start_link(
                         current_render_target(&mut out, &mut table_state),
                         &mut styles,
-                        link_styles(),
+                        &mut links,
+                        &dest_url,
                     );
-                    current_render_target(&mut out, &mut table_state)
-                        .push_str(&open_hyperlink(&dest_url));
                 }
                 _ => {}
             },
@@ -2965,21 +2961,14 @@ fn render_markdown(markdown: &str, max_width: Option<usize>, format: OutputForma
                     current_render_target(&mut out, &mut table_state),
                     &mut styles,
                 ),
-                TagEnd::Link => {
-                    current_render_target(&mut out, &mut table_state).push_str(OSC8_CLOSE);
-                    pop_styles(
+                TagEnd::Link | TagEnd::Image => {
+                    end_link(
                         current_render_target(&mut out, &mut table_state),
                         &mut styles,
-                        link_styles().len(),
+                        &mut links,
+                        tag == TagEnd::Image,
+                        format,
                     );
-                    if let Some(url) = links.pop() {
-                        let target = current_render_target(&mut out, &mut table_state);
-                        append_link_destination(target, &url, format);
-                        for style in &styles {
-                            current_render_target(&mut out, &mut table_state)
-                                .push_str(style.ansi());
-                        }
-                    }
                 }
                 _ => {}
             },
@@ -3538,17 +3527,74 @@ fn code_block_styles() -> &'static [MdStyle] {
     inline_code_styles()
 }
 
+fn file_target(url: &str) -> Option<reqwest::Url> {
+    use reqwest::Url;
+
+    if let Some(path) = url.strip_prefix("sandbox:/") {
+        return Url::parse(&format!("file:///{path}")).ok();
+    }
+    if url.is_empty() || url.starts_with(['#', '?']) || url.starts_with("//") {
+        return None;
+    }
+    if let Ok(parsed) = Url::parse(url) {
+        return (parsed.scheme() == "file").then_some(parsed);
+    }
+    let base = Url::from_directory_path(std::env::current_dir().ok()?).ok()?;
+    base.join(url).ok()
+}
+
 fn open_hyperlink(url: &str) -> String {
-    format!("{OSC8_OPEN}{url}{OSC8_ST}")
+    let target = file_target(url);
+    let uri = target.as_ref().map_or(url, reqwest::Url::as_str);
+    format!("{OSC8_OPEN}{uri}{OSC8_ST}")
 }
 
-fn hyperlink_text(url: &str, text: &str) -> String {
-    format!("{}{text}{OSC8_CLOSE}", open_hyperlink(url))
+struct MarkdownLink {
+    url: String,
+    label_start: usize,
 }
 
-fn append_link_destination(out: &mut String, url: &str, format: OutputFormat) {
+fn start_link(
+    out: &mut String,
+    styles: &mut Vec<MdStyle>,
+    links: &mut Vec<MarkdownLink>,
+    url: &str,
+) {
+    // OSC 8 links cannot nest. A linked image uses the enclosing link's target.
+    if links.is_empty() {
+        push_styles(out, styles, link_styles());
+        out.push_str(&open_hyperlink(url));
+    }
+    links.push(MarkdownLink {
+        url: url.to_owned(),
+        label_start: out.len(),
+    });
+}
+
+fn end_link(
+    out: &mut String,
+    styles: &mut Vec<MdStyle>,
+    links: &mut Vec<MarkdownLink>,
+    image: bool,
+    format: OutputFormat,
+) {
+    let MarkdownLink { url, label_start } = links.pop().unwrap();
+    if image && out.len() == label_start {
+        let path = url.split(['?', '#']).next().unwrap();
+        let name = path.rsplit('/').next().unwrap();
+        out.push_str(if name.is_empty() { &url } else { name });
+    }
+    if !links.is_empty() {
+        return;
+    }
+    out.push_str(OSC8_CLOSE);
+    pop_styles(out, styles, link_styles().len());
     if format != OutputFormat::Concise {
-        out.push_str(&format!("{DIM} ({}){RESET}", hyperlink_text(url, url)));
+        let open = open_hyperlink(&url);
+        out.push_str(&format!("{DIM} ({open}{url}{OSC8_CLOSE}){RESET}"));
+    }
+    for style in styles {
+        out.push_str(style.ansi());
     }
 }
 
@@ -4505,6 +4551,11 @@ mod tests {
         for (markdown, plain, styled) in [
             (link.as_str(), "See docs next.\n", styled_link.as_str()),
             (
+                "See ![**plot**](sandbox:/tmp/plot.png) next.\n",
+                "See plot next.\n",
+                "\x1b]8;;file:///tmp/plot.png\x1b\\",
+            ),
+            (
                 "Read *outer **inner** tail* now.\n",
                 "Read outer inner tail now.\n",
                 BOLD,
@@ -4539,6 +4590,34 @@ mod tests {
             actual.extend(stream.finish());
             assert_eq!(actual, whole, "{markdown:?}");
         }
+    }
+
+    #[test]
+    fn terminal_links_resolve_files_without_rewriting_visible_destinations() {
+        let detail = render_markdown(
+            "[report](sandbox:/tmp/report.pdf)",
+            None,
+            OutputFormat::Detail,
+        );
+        assert_eq!(detail.matches("file:///tmp/report.pdf").count(), 2);
+        assert_eq!(
+            strip_ansi(&detail).trim(),
+            "report (sandbox:/tmp/report.pdf)"
+        );
+        let table = render_markdown(
+            "| Image |\n| --- |\n| ![](./plot.png) |\n",
+            None,
+            OutputFormat::Concise,
+        );
+        let target =
+            reqwest::Url::from_file_path(std::env::current_dir().unwrap().join("plot.png"))
+                .unwrap();
+        assert!(table.contains(target.as_str()));
+        assert!(strip_ansi(&table).contains("plot.png"));
+        assert_eq!(
+            open_hyperlink("/tmp/a b.png"),
+            open_hyperlink("file:///tmp/a%20b.png")
+        );
     }
 
     #[test]
