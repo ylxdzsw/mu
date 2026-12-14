@@ -255,7 +255,8 @@ One normal turn follows this sequence:
    threshold, complete an out-of-turn compaction before materializing the
    queued prompt as a turn; otherwise materialize it immediately.
 8. Repeat the agent loop:
-   - persist a reconstructible provider request before network contact;
+   - persist the request recipe and verify it against the intended provider
+     request before network contact;
    - stream and assemble one provider response;
    - on failure, persist a classified failure while keeping partial content out
      of semantic history;
@@ -1075,10 +1076,10 @@ The durable event model is:
   copying its content.
 - **`compaction_started`** — binds one synthetic compaction turn to its prompt,
   trap level, trigger, mode, and before-context measurements.
-- **`provider_requested`** — resolved provider/model origin and a checksummed
-  recipe sufficient to reconstruct the native request, including its
-  canonical selection and requested processing tier. Its event sequence is
-  the request's context boundary.
+- **`provider_requested`** — resolved provider/model origin, request recipe,
+  and SHA-256 checksum of the canonical native request. The record includes
+  the canonical selection and requested processing tier. Its event sequence
+  is the request's context boundary.
 - **`provider_completed`** — completed native response and accepted semantic
   projection.
 - **`provider_failed` / `provider_interrupted`** — terminal audit outcome with
@@ -1104,13 +1105,15 @@ Assistant projections contain one ordered item array, optional resumable and
 non-final bits, and provider-native replay payload without copied provider
 origin. Turn state derives as continue for tool use, resume for preserved
 incomplete work, or complete. Array position is authoritative. Replay origin
-derives from the associated provider request after completion-time validation;
-the request recipe records the exact replay-origin selection so reconstruction
-remains stable across configuration changes.
+derives from the associated provider request after completion-time validation.
 
-Native request reconstruction reuses the saved envelope and regenerates only
-messages, system content, and tools from semantic history. The canonical
-checksum must match before the reconstructed request is returned.
+Before contacting the provider, Mu reconstructs the pending request from the
+journal using the saved envelope and replay-origin selection, the current
+adapter, and the current Bash schema. Its canonical checksum must match the
+intended request. Mu does not guarantee exact request reconstruction across
+versions. An older request format does not prevent transcript replay, recovery,
+or continuation of a supported journal; these use the recorded history, not
+the old request serializer.
 
 A refusal is recorded as a dedicated provider failure, with native refusal
 details and usage when available and no accepted assistant message or
@@ -1234,8 +1237,9 @@ the latest compatible accepted agent response's total, not a sum of every
 iteration. Turn input/output figures sum the exchanges in that turn and account
 for provider-reported cache reads/writes separately.
 
-Later semantic input adds an estimate to a compatible reported anchor. If API,
-model id, or effective replay key changes, Mu estimates the complete active
+Later semantic input adds an estimate to a compatible reported anchor. Only
+the current request format for the same API, model id, and effective replay
+key can supply that anchor. Otherwise Mu estimates the complete active
 projection. Text estimation uses a simple bytes/4 approximation; media has a
 bounded nonzero estimate. Mu does not ship a tokenizer.
 
@@ -1324,7 +1328,7 @@ reached or no eligible results remain. The protected message is never elided.
 Calls, arguments, stdin, journal data, and immutable attachment objects are
 unchanged. Each emergency request recipe records the protected message index
 in its context boundary and the elided occurrence-stable durable call IDs for
-exact reconstruction; a successful compaction application derives the elisions
+pre-send verification. A successful compaction application derives the elisions
 from its accepted request rather than copying them. If pruning is insufficient,
 Mu still makes one emergency request; a context-length or request-size error
 from that request is fatal. Mu does not drop the protected message's attachments

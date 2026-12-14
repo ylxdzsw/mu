@@ -452,7 +452,6 @@ fn chat_message_json(message: &Message) -> Vec<Value> {
                 "tool_call_id": tool_call_id,
             })];
             if !attachments.is_empty() {
-                // Preserve image-only wording for checksummed historical requests.
                 let label = if attachments.iter().any(|a| a.attachment.is_audio()) {
                     "Media"
                 } else {

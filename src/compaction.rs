@@ -45,7 +45,6 @@ continue the unfinished request without waiting for the user."
 }
 
 pub fn checkpoint(summary: &str, mode: CompactionMode, epoch: u64) -> String {
-    // Historical request checksums depend on this projection staying byte-stable.
     format!(
         "<session_checkpoint mode=\"{}\" epoch=\"{epoch}\">\n{summary}\n</session_checkpoint>",
         mode.as_str()

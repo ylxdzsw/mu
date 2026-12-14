@@ -328,6 +328,8 @@ pub enum ModelApi {
 impl ModelApi {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
+            #[cfg(test)]
+            "test" => Some(Self::ChatCompletions),
             "chat_completions" => Some(Self::ChatCompletions),
             "responses" => Some(Self::Responses),
             "anthropic_messages" => Some(Self::AnthropicMessages),
@@ -343,11 +345,12 @@ impl ModelApi {
         }
     }
 
+    // Bump when the wire format or tool schema changes so old token counts aren't reused.
     pub fn request_format(self) -> &'static str {
         match self {
-            Self::ChatCompletions => "openai.chat_completions.v3",
-            Self::Responses => "openai.responses.v2",
-            Self::AnthropicMessages => "anthropic.messages.v2",
+            Self::ChatCompletions => "openai.chat_completions.v4",
+            Self::Responses => "openai.responses.v3",
+            Self::AnthropicMessages => "anthropic.messages.v3",
         }
     }
 }
@@ -361,16 +364,8 @@ pub struct Request {
 
 impl Request {
     pub fn json(&self, api: ModelApi) -> Result<Value, ProviderError> {
-        self.json_with_parameters(api, crate::bash::parameters_schema())
-    }
-
-    pub(crate) fn json_with_parameters(
-        &self,
-        api: ModelApi,
-        parameters: Value,
-    ) -> Result<Value, ProviderError> {
         let description = crate::bash::description();
-        // Bump ModelApi request formats when this wire definition changes.
+        let parameters = crate::bash::parameters_schema();
         let tools = [match api {
             ModelApi::ChatCompletions => serde_json::json!({
                 "type": "function",

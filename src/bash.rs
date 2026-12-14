@@ -249,8 +249,34 @@ impl fmt::Display for BashRisk {
     }
 }
 
-pub fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T> {
-    serde_json::from_value(args.clone()).context("invalid tool arguments")
+const REQUIRED_FIELDS: [&str; 3] = ["title", "risk", "command"];
+
+pub fn parse_args(args: &Value) -> Result<BashArgs> {
+    BashArgs::deserialize(args)
+        .map_err(|_| anyhow::anyhow!("invalid tool arguments: {}", argument_error(args)))
+}
+
+// Serde diagnostics can quote arbitrary input. Only report known fields and expected values.
+fn argument_error(args: &Value) -> String {
+    let missing: Vec<_> = REQUIRED_FIELDS
+        .into_iter()
+        .filter(|field| args.get(*field).is_none())
+        .collect();
+    match missing.as_slice() {
+        [] => {}
+        [field] => return format!("missing field `{field}`"),
+        _ => return format!("missing fields `{}`", missing.join("`, `")),
+    }
+    for field in ["title", "command", "cwd", "stdin"] {
+        let value = &args[field];
+        if !value.is_string() && (!value.is_null() || REQUIRED_FIELDS.contains(&field)) {
+            return format!("`{field}` must be a string");
+        }
+    }
+    if !args["timeout"].is_null() && !args["timeout"].is_u64() {
+        return "`timeout` must be a positive integer in seconds".into();
+    }
+    "`risk` must be `readonly`, `reversible`, or `destructive`".into()
 }
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -275,18 +301,18 @@ pub fn parameters_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "title": { "type": "string", "description": "Short human-readable title for the action" },
+            "title": { "type": "string", "description": "Required. Short human-readable title for the action" },
             "risk": {
                 "type": "string",
                 "enum": ["readonly", "reversible", "destructive"],
-                "description": "Advisory risk label for UI and auditing. Choose by how reliably and easily the command's effects can be undone, using the highest risk of any part: readonly only when no persistent local or remote state changes; reversible for bounded changes with a known, practical way to restore the prior state; destructive when unique state could be lost, rollback is uncertain, or reversal would be unusually broad or costly. Judge intended material effects; incidental traces of ordinary reads, such as access logs and API usage, do not make them state-changing. Consider the actual target and context rather than the command name, and choose the higher risk when uncertain about recoverability."
+                "description": "Required. Risk label for UI and auditing. Choose by how reliably and easily the command's effects can be undone, using the highest risk of any part: readonly only when no persistent local or remote state changes; reversible for bounded changes with a known, practical way to restore the prior state; destructive when unique state could be lost, rollback is uncertain, or reversal would be unusually broad or costly. Judge intended material effects; incidental traces of ordinary reads, such as access logs and API usage, do not make them state-changing. Consider the actual target and context rather than the command name, and choose the higher risk when uncertain about recoverability."
             },
             "command": { "type": "string", "description": "Multiline command. Locally runs with bash -lc; on a mount, write the command directly for the destination shell. stdin is separate." },
             "cwd": { "type": "string", "description": "Local working directory (prefer an absolute path over cd), or ID:path on a session mount. ID: uses its default directory. Run mu mount locally to list mounts." },
             "timeout": { "type": "integer", "minimum": 1, "description": "Timeout in seconds (default 120)" },
             "stdin": { "type": "string", "description": "Literal stdin bytes to pipe to the command; omit unless the command needs non-empty piped input; prefer this argument over long heredoc" }
         },
-        "required": ["title", "risk", "command"],
+        "required": REQUIRED_FIELDS,
         "additionalProperties": false
     })
 }
@@ -1314,6 +1340,23 @@ mod tests {
         });
         assert!(stopped, "background sleep {pid} survived timeout");
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn bash_argument_errors_name_fields_without_echoing_values() {
+        let mut args = json!({"command": "private command"});
+        let error = |args: &serde_json::Value| super::parse_args(args).unwrap_err().to_string();
+        assert_eq!(
+            error(&args),
+            "invalid tool arguments: missing fields `title`, `risk`"
+        );
+        args["title"] = json!("inspect");
+        assert_eq!(error(&args), "invalid tool arguments: missing field `risk`");
+        args["risk"] = json!("private value");
+        assert_eq!(
+            error(&args),
+            "invalid tool arguments: `risk` must be `readonly`, `reversible`, or `destructive`"
+        );
     }
 
     #[test]

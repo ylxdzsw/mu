@@ -814,8 +814,7 @@ impl<'a> AgentLoop<'a> {
 
             let pending = &calls[cursor];
             let args = parse_tool_args(&pending.call)?;
-            let parsed = bash::parse_args::<bash::BashArgs>(&args);
-            let bash_args = match parsed {
+            let bash_args = match bash::parse_args(&args) {
                 Ok(args) => args,
                 Err(error) => {
                     finish_command_header(self.renderer, command_headers, cursor, &args)?;
@@ -854,7 +853,7 @@ impl<'a> AgentLoop<'a> {
                     // Invalid lookahead ends the batch; the ordinary path
                     // handles argument errors when it reaches this call.
                     if !parse_tool_args(&calls[end].call)
-                        .and_then(|args| bash::parse_args::<bash::BashArgs>(&args))
+                        .and_then(|args| bash::parse_args(&args))
                         .is_ok_and(|args| {
                             args.risk == BashRisk::Readonly
                                 && (!self.config.trap.traps(args.risk)
@@ -2977,8 +2976,10 @@ mod tests {
         assert_eq!(tool_messages[0].0, "call_valid");
         assert!(tool_messages[0].1.contains("valid"));
         assert_eq!(tool_messages[1].0, "call_invalid");
-        assert!(!tool_messages[1].1.is_empty());
-        assert!(!tool_messages[1].1.contains("must-not-run"));
+        assert_eq!(
+            tool_messages[1].1,
+            "error: invalid tool arguments: missing field `title`"
+        );
         let _ = std::fs::remove_dir_all(tmp);
     }
 

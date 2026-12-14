@@ -261,6 +261,12 @@ pub struct RequestRecipe {
     pub canonical_sha256: String,
 }
 
+impl RequestRecipe {
+    fn current_api(&self, origin: &ProviderOrigin) -> Option<ModelApi> {
+        ModelApi::from_name(&origin.api).filter(|api| api.request_format() == self.format)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectRef {
     #[serde(rename = "object")]
@@ -2139,8 +2145,8 @@ impl Store {
         recipe: &RequestRecipe,
         target: ReplayTarget<'_>,
     ) -> Result<Option<usize>> {
-        if !request_format_is_current(&origin.api, &recipe.format)
-            || !context_origin_compatible(target.config, origin, target.model, target.api)
+        if recipe.current_api(origin) != Some(target.api)
+            || !context_origin_compatible(target.config, origin, target.model)
         {
             return Ok(None);
         }
@@ -2502,14 +2508,9 @@ impl Store {
                 _ => None,
             })
             .with_context(|| format!("provider request not found: {exchange_id}"))?;
-        let api = match recipe.format.as_str() {
-            "openai.chat_completions.v1"
-            | "openai.chat_completions.v2"
-            | "openai.chat_completions.v3" => ModelApi::ChatCompletions,
-            "openai.responses.v1" | "openai.responses.v2" => ModelApi::Responses,
-            "anthropic.messages.v1" | "anthropic.messages.v2" => ModelApi::AnthropicMessages,
-            format => bail!("unsupported provider request format: {format}"),
-        };
+        let api = recipe
+            .current_api(origin)
+            .with_context(|| format!("unsupported provider request format: {}", recipe.format))?;
         let through_seq = request_seq.saturating_sub(1);
         let elided_call_ids = recipe
             .input
@@ -2531,12 +2532,6 @@ impl Store {
             serde_json::from_value(recipe.input["native_replay_origins"].clone())
                 .context("agent request recipe has no valid native replay origins")?;
         let messages = crate::provider::filter_native_replay_for_origins(&messages, api, &origins);
-        let mut parameters = crate::bash::parameters_schema();
-        if recipe.format.ends_with(".v1") {
-            parameters["properties"]["command"]["description"] =
-                "Command to run with bash -lc; can be multiline".into();
-            parameters["properties"]["cwd"]["description"] = "Working directory for this invocation; Prefer absolute path; Prefer this argument over `cd`".into();
-        }
         let body = Request {
             model: ResolvedModelRef {
                 canonical: origin.canonical_model_ref.clone(),
@@ -2548,9 +2543,8 @@ impl Store {
             cache_key: None,
             messages,
         }
-        .json_with_parameters(api, parameters)?;
-        // The saved envelope is authoritative, including historical provider options.
-        // Only messages, system, and tools are regenerated from semantic history.
+        .json(api)?;
+        // Keep the recorded provider options; regenerate only the fields omitted by request_recipe.
         let mut request = recipe
             .envelope
             .as_object()
@@ -3964,7 +3958,7 @@ fn reported_context_tokens_before(journal: &Journal, max_seq: i64) -> Option<u64
                 request_recipe,
                 ..
             } => {
-                let current = request_format_is_current(&origin.api, &request_recipe.format);
+                let current = request_recipe.current_api(origin).is_some();
                 request_formats.insert(exchange_id.as_str(), current);
             }
             Event::ProviderCompleted {
@@ -4032,17 +4026,8 @@ fn context_origin_compatible(
     config: &Config,
     origin: &ProviderOrigin,
     target: &ResolvedModelRef,
-    api: ModelApi,
 ) -> bool {
-    #[cfg(test)]
-    let same_api = if origin.api == "test" {
-        api == ModelApi::ChatCompletions
-    } else {
-        origin.api == api.name()
-    };
-    #[cfg(not(test))]
-    let same_api = origin.api == api.name();
-    if !same_api || origin.wire_model != target.model_id {
+    if origin.wire_model != target.model_id {
         return false;
     }
     if config
@@ -4054,14 +4039,6 @@ fn context_origin_compatible(
     } else {
         origin.provider_id == target.provider_id
     }
-}
-
-fn request_format_is_current(api: &str, format: &str) -> bool {
-    #[cfg(test)]
-    if api == "test" {
-        return format == ModelApi::ChatCompletions.request_format();
-    }
-    ModelApi::from_name(api).is_some_and(|api| format == api.request_format())
 }
 
 fn user_text(content: &PersistedUserContent) -> String {
@@ -5187,8 +5164,7 @@ mod tests {
                 messages: store.load_context_messages(&session.id).unwrap(),
             };
             let mut native = request.json(api).unwrap();
-            // Historical envelope fields need not be supported by today's adapter.
-            native["historical_option"] = serde_json::json!({"nested": [null, false, {}]});
+            native["extra_option"] = serde_json::json!({"nested": [null, false, {}]});
             native["stream"] = Value::Bool(false);
             let recipe = store
                 .request_recipe(
@@ -5225,7 +5201,7 @@ mod tests {
             else {
                 panic!("missing provider request")
             };
-            request_recipe.envelope["historical_option"] = Value::Null;
+            request_recipe.envelope["extra_option"] = Value::Null;
             assert!(
                 reopened
                     .reconstruct_provider_request_from(&journal, &exchange)
@@ -5403,16 +5379,7 @@ mod tests {
 
     #[test]
     fn recorded_replay_selection_reconstructs_exactly_after_model_change() {
-        for format in [
-            "openai.chat_completions.v1",
-            "openai.chat_completions.v2",
-            ModelApi::ChatCompletions.request_format(),
-        ] {
-            check_chat_reconstruction(format);
-        }
-    }
-
-    fn check_chat_reconstruction(format: &str) {
+        let api = ModelApi::ChatCompletions;
         let (store, session) = test_session();
         store
             .start_turn(&session.id, "/tmp", None, &"run".into())
@@ -5431,11 +5398,11 @@ mod tests {
                         provider_id: "test".into(),
                         endpoint: String::new(),
                         model: "model".into(),
-                        payload: if format == ModelApi::ChatCompletions.request_format() {
-                            serde_json::from_value(serde_json::json!({"api":"chat", "data":{"reasoning_text":"trace", "reasoning_opaque":"token"}})).unwrap()
-                        } else {
-                            NativeReplayPayload::ChatReasoning("trace".into())
-                        },
+                        payload: serde_json::from_value(serde_json::json!({
+                            "api": "chat",
+                            "data": {"reasoning_text": "trace", "reasoning_opaque": "token"}
+                        }))
+                        .unwrap(),
                     }),
                 ),
             )
@@ -5470,11 +5437,8 @@ mod tests {
         assert_eq!(replay.unwrap().provider_id, "test");
 
         let replay_origins = crate::provider::native_replay_origins(&messages);
-        let request_messages = crate::provider::filter_native_replay_for_origins(
-            &messages,
-            ModelApi::ChatCompletions,
-            &replay_origins,
-        );
+        let request_messages =
+            crate::provider::filter_native_replay_for_origins(&messages, api, &replay_origins);
         let request = Request {
             model: ResolvedModelRef {
                 canonical: "target/other-model".into(),
@@ -5487,28 +5451,18 @@ mod tests {
             messages: request_messages,
         };
         let endpoint = "https://target.test/v1/chat/completions";
-        let mut native = request.json(ModelApi::ChatCompletions).unwrap();
+        let native = request.json(api).unwrap();
         let assistant = native["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find(|m| m["role"] == "assistant")
             .unwrap();
-        if format == ModelApi::ChatCompletions.request_format() {
-            assert_eq!(assistant["reasoning_opaque"], "token");
-            assert_eq!(assistant["reasoning_text"], "trace");
-        } else {
-            assert_eq!(assistant["reasoning_content"], "trace");
-        }
-        if format == "openai.chat_completions.v1" {
-            let props = &mut native["tools"][0]["function"]["parameters"]["properties"];
-            props["command"]["description"] =
-                "Command to run with bash -lc; can be multiline".into();
-            props["cwd"]["description"] = "Working directory for this invocation; Prefer absolute path; Prefer this argument over `cd`".into();
-        }
+        assert_eq!(assistant["reasoning_opaque"], "token");
+        assert_eq!(assistant["reasoning_text"], "trace");
         let recipe = store
             .request_recipe(
-                format,
+                api.request_format(),
                 &native,
                 serde_json::json!({
                     "native_replay_origins": replay_origins,
@@ -5522,7 +5476,7 @@ mod tests {
                 ProviderOrigin {
                     canonical_model_ref: request.model.canonical.clone(),
                     provider_id: request.model.provider_id.clone(),
-                    api: "chat_completions".into(),
+                    api: api.name().into(),
                     endpoint: endpoint.into(),
                     wire_model: request.model.model_id.clone(),
                     effort: None,
@@ -5541,7 +5495,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_context_is_invalidated_when_the_request_format_is_not_current() {
+    fn old_request_format_invalidates_token_count_but_allows_continuation() {
         let (store, session) = test_session();
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"hello".into())
@@ -5558,14 +5512,13 @@ mod tests {
             messages: store.load_context_messages(&session.id).unwrap(),
         };
         let native = request.json(ModelApi::ChatCompletions).unwrap();
-        let mut recipe = store
+        let recipe = store
             .request_recipe(
-                ModelApi::ChatCompletions.request_format(),
+                "test.v0",
                 &native,
                 serde_json::json!({"native_replay_origins": []}),
             )
             .unwrap();
-        recipe.format = "test.v0".into();
         let exchange = "old-format".to_string();
         store
             .append(
@@ -5598,9 +5551,26 @@ mod tests {
             )
             .unwrap();
 
+        let reopened = Store::open(&store.root).unwrap();
         assert_eq!(
-            reported_context_tokens_before(&store.load(&session.id).unwrap(), i64::MAX),
+            reported_context_tokens_before(&reopened.load(&session.id).unwrap(), i64::MAX),
             None
+        );
+        let turn = reopened
+            .start_turn(&session.id, "/tmp", None, &"continue".into())
+            .unwrap();
+        let next = reopened
+            .start_test_provider_request(&session.id, &turn)
+            .unwrap();
+        let request = reopened
+            .reconstruct_provider_request(&session.id, &next)
+            .unwrap();
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| { message["role"] == "assistant" && message["content"] == "done" })
         );
     }
 
