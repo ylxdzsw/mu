@@ -2169,10 +2169,9 @@ mod load_media {
     use clap::Parser;
 
     use crate::attachment::read_media;
-    use crate::provider::{ImageDetail, ModelApi};
+    use crate::provider::ImageDetail;
     use crate::store::{
-        ATTACHMENT_API_ENV, ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV,
-        stage_bash_attachment,
+        ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV, stage_bash_attachment,
     };
 
     #[derive(Debug, Parser)]
@@ -2206,12 +2205,6 @@ mod load_media {
         let attachment = read_media(io::stdin().lock())?;
         let manifest = std::env::var_os(ATTACHMENT_MANIFEST_ENV)
             .context("load_media is only available inside a live Mu tool call")?;
-        if attachment.is_audio()
-            && std::env::var(ATTACHMENT_API_ENV).as_deref()
-                == Ok(ModelApi::AnthropicMessages.name())
-        {
-            anyhow::bail!("Anthropic Messages does not support audio attachments");
-        }
         let bash_call_id = std::env::var(BASH_CALL_ID_ENV)
             .context("missing Mu Bash-call identity")?
             .parse::<i64>()

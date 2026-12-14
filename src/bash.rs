@@ -463,7 +463,6 @@ pub fn start_bash_task(
 
 #[derive(Debug, Clone)]
 pub struct CallContext {
-    pub api: crate::provider::ModelApi,
     pub manifest: PathBuf,
     pub objects_dir: PathBuf,
     pub bash_call_id: i64,
@@ -592,7 +591,6 @@ fn run_bash(
     let handoff = if let Some(call) = call {
         let handoff = crate::mount::Handoff::create(session_id, &call.mounts)?;
         command
-            .env(crate::store::ATTACHMENT_API_ENV, call.api.name())
             .env(crate::store::ATTACHMENT_MANIFEST_ENV, &call.manifest)
             .env(
                 crate::store::BASH_CALL_ID_ENV,
@@ -1047,7 +1045,6 @@ mod tests {
             cwd: "/".into(),
         };
         let context = CallContext {
-            api: crate::provider::ModelApi::Responses,
             mounts: [("deck".into(), mount)].into(),
             manifest: "/unused/mount-test.jsonl".into(),
             objects_dir: "/unused/objects".into(),
@@ -1181,7 +1178,6 @@ mod tests {
     fn bash_attachment_context_exports_manifest_call_and_object_paths() {
         let mut renderer = Renderer::new();
         let context = CallContext {
-            api: crate::provider::ModelApi::Responses,
             mounts: Default::default(),
             manifest: PathBuf::from("/tmp/attachments.jsonl"),
             objects_dir: PathBuf::from("/tmp/objects"),

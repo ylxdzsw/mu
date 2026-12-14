@@ -661,9 +661,11 @@ Images are supported by all adapters. Chat Completions sends audio as
 `input_audio` with raw Base64 and `wav` or `mp3` format. Bash media follow
 the consecutive tool replies as synthetic user messages. Responses sends
 `input_audio` with an `audio_url` data URL and includes Bash media directly
-in `function_call_output`. Anthropic Messages rejects audio locally before
-network I/O; `load_media` rejects it before staging on that adapter. Mu does
-not maintain per-model modality lists.
+in `function_call_output`. `load_media` validates and stages attachments
+independently of provider selection. Anthropic Messages rejects audio during
+request assembly, before network I/O. Local and remote unsupported input
+errors share the recovery policy below. Mu does not maintain per-model
+modality lists.
 
 ### 7.2 Provider failures, retry, and fallback
 
@@ -672,6 +674,7 @@ Provider errors are classified by meaning rather than raw status text:
 | Class | Action |
 |---|---|
 | `context_length`, `request_too_large` | Apply emergency context recovery when enabled. |
+| `unsupported_input` | Omit audio and retry if eligible; otherwise advance a floating candidate. |
 | `unavailable`, `auth` | Advance a floating provider candidate immediately. |
 | `overloaded`, `rate_limit`, `transport` | Retry the candidate, then advance if floating. |
 | `refusal` | Fail without automatic retry or fallback; retain audit details for manual retry. |
@@ -682,6 +685,11 @@ heuristics. HTTP 413 and the structured `request_too_large` code/type explicitly
 identify request-size overflow and take precedence over other classifications,
 including generic gateway errors. Invalid or malformed successful responses are
 protocol failures, not accepted partial progress.
+
+If the effective request contains audio and the adapter rejects audio locally
+or the provider returns `subscription_sharing_unsupported_capability` for input,
+Mu spends one available retry to omit audio and rebuild the request without
+backoff. It does not rerun Bash. This is independent of emergency compaction.
 
 Every non-refusal stream must reach its API completion boundary: a Chat finish
 reason, a Responses terminal response event with an output array, or Anthropic
@@ -1084,6 +1092,12 @@ The durable event model is:
   projection.
 - **`provider_failed` / `provider_interrupted`** — terminal audit outcome with
   no semantic assistant message.
+- **`attachments_omitted`** — replaces prior audio in the active epoch's user
+  prompts and Bash results with filename and object hash markers, adding one
+  notice to the last affected message. Remote omissions reference the preceding
+  failed exchange; local omissions have no exchange. This projection survives
+  provider switches, does not alter earlier requests, and does not apply to
+  later results or prompts materialized after the event.
 - **`bash_started`** — write-ahead execution boundary for one Bash attempt.
   More than one start is valid only when explicitly retrying an unresolved
   readonly claim.

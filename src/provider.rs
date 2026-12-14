@@ -106,6 +106,16 @@ impl Message {
     pub fn approx_tokens(&self) -> u64 {
         message_approx_tokens(self, true)
     }
+
+    pub fn has_audio(&self) -> bool {
+        match self {
+            Self::User { content: UserContent::Parts(parts) } => parts.iter().any(|part| {
+                matches!(part, ContentPart::Attachment { attachment } if attachment.is_audio())
+            }),
+            Self::Tool { attachments, .. } => attachments.iter().any(|a| a.attachment.is_audio()),
+            _ => false,
+        }
+    }
 }
 
 fn message_approx_tokens(message: &Message, keep_native_replay: bool) -> u64 {
@@ -924,6 +934,11 @@ pub enum ProviderError {
         status: Option<u16>,
         detail: String,
     },
+    UnsupportedInput {
+        status: Option<u16>,
+        code: String,
+        detail: String,
+    },
     ModelUnavailable {
         detail: String,
     },
@@ -965,6 +980,7 @@ impl fmt::Display for ProviderError {
                 write!(formatter, "context length exceeded: {detail}")
             }
             Self::RequestTooLarge { status, detail }
+            | Self::UnsupportedInput { status, detail, .. }
             | Self::BadRequestPermanent { status, detail } => {
                 write_status_detail(formatter, *status, detail)
             }
@@ -1000,6 +1016,7 @@ impl ProviderError {
         match self {
             Self::ContextLength { .. } => "context_length",
             Self::RequestTooLarge { .. } => "request_too_large",
+            Self::UnsupportedInput { .. } => "unsupported_input",
             Self::ModelUnavailable { .. } => "unavailable",
             Self::AuthFailed { .. } => "auth",
             Self::Overloaded { .. } => "overloaded",
@@ -1016,7 +1033,9 @@ impl ProviderError {
             Self::ContextLength { .. } | Self::RequestTooLarge { .. } => {
                 ProviderDisposition::ContextRecovery
             }
-            Self::ModelUnavailable { .. } | Self::AuthFailed { .. } => ProviderDisposition::Advance,
+            Self::ModelUnavailable { .. }
+            | Self::AuthFailed { .. }
+            | Self::UnsupportedInput { .. } => ProviderDisposition::Advance,
             Self::Overloaded { .. } | Self::RateLimit { .. } | Self::Transport(_) => {
                 ProviderDisposition::Retry
             }
@@ -1036,7 +1055,12 @@ impl ProviderError {
     }
 
     pub fn diagnostic(&self) -> Value {
-        let mut diagnostic = serde_json::json!({"message": self.to_string()});
+        let mut diagnostic = match self {
+            Self::UnsupportedInput { code, detail, .. } => {
+                serde_json::json!({"code": code, "message": detail})
+            }
+            _ => serde_json::json!({"message": self.to_string()}),
+        };
         if let Some(status) = self.status() {
             diagnostic["status"] = Value::from(status);
         }
@@ -1050,6 +1074,7 @@ impl ProviderError {
     fn status(&self) -> Option<u16> {
         match self {
             Self::RequestTooLarge { status, .. }
+            | Self::UnsupportedInput { status, .. }
             | Self::Overloaded { status, .. }
             | Self::BadRequestPermanent { status, .. } => *status,
             Self::RateLimit { .. } => Some(429),
@@ -1221,6 +1246,19 @@ fn classify_provider_error(
 
     if code_is("context_length_exceeded") || code_is("string_above_max_length") {
         return ProviderError::ContextLength { detail };
+    }
+    // The provider's suggestion to use an API key is not an authentication failure.
+    if code == "subscription_sharing_unsupported_capability"
+        && error
+            .get("param")
+            .and_then(Value::as_str)
+            .is_none_or(|p| p == "input")
+    {
+        return ProviderError::UnsupportedInput {
+            status,
+            code: code.into(),
+            detail,
+        };
     }
     if code_is("model_not_found") || code_is("not_found_error") || code_is("Router.Unavailable") {
         return ProviderError::ModelUnavailable { detail };

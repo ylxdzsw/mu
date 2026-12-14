@@ -363,7 +363,28 @@ impl<'a> AgentLoop<'a> {
                         )),
                         messages: request_context,
                     };
-                    let native_request = request.json(self.provider.api())?;
+                    let native_request = match request.json(self.provider.api()) {
+                        Ok(body) => body,
+                        Err(error) => {
+                            if self.recover_unsupported_input(
+                                &request,
+                                &error,
+                                None,
+                                &mut live_provider_retries,
+                            )? {
+                                context = self.load_context()?;
+                                continue;
+                            }
+                            if error.disposition() == ProviderDisposition::Advance
+                                && self.advance_provider(&error.to_string())?
+                            {
+                                live_provider_retries = 0;
+                                context = self.load_context()?;
+                                continue 'request_gate;
+                            }
+                            return Err(error.into());
+                        }
+                    };
                     let mut recipe_input = serde_json::json!({
                         "native_replay_origins":
                             crate::provider::native_replay_origins(&request.messages),
@@ -492,6 +513,15 @@ impl<'a> AgentLoop<'a> {
                             .as_ref(),
                         current_usage.as_ref(),
                     )?;
+                    if self.recover_unsupported_input(
+                        &request,
+                        &error,
+                        Some(&exchange_id),
+                        &mut live_provider_retries,
+                    )? {
+                        context = self.load_context()?;
+                        continue;
+                    }
                     match error.disposition() {
                         ProviderDisposition::ContextRecovery => {
                             if !self.config.compaction.enabled && active_compaction.is_none() {
@@ -1045,6 +1075,41 @@ impl<'a> AgentLoop<'a> {
         Ok(())
     }
 
+    fn recover_unsupported_input(
+        &mut self,
+        request: &Request,
+        error: &ProviderError,
+        exchange_id: Option<&str>,
+        retries: &mut u32,
+    ) -> Result<bool> {
+        let ProviderError::UnsupportedInput { code, detail, .. } = error else {
+            return Ok(false);
+        };
+        // Check the effective request after emergency elision. A corrected
+        // request spends a retry but needs no transient backoff.
+        let limit = provider_retry_limit(&self.model);
+        if *retries >= limit || !request.messages.iter().any(Message::has_audio) {
+            return Ok(false);
+        }
+        *retries += 1;
+        let reason = match exchange_id {
+            Some(_) => format!(
+                "Provider error ({code}): {}",
+                &detail[..detail.floor_char_boundary(2048)]
+            ),
+            None => detail.clone(),
+        };
+        let notice = format!(
+            "[mu: Audio attachments omitted from context. This does not undo any commands already executed.]\n{reason}"
+        );
+        self.store
+            .omit_audio(self.session_id, exchange_id, notice)?;
+        self.renderer.notice(&format!(
+            "[mu] audio input unsupported; retrying without audio [{retries}/{limit}]"
+        ))?;
+        Ok(true)
+    }
+
     fn advance_provider(&mut self, reason: &str) -> Result<bool> {
         let previous = self.model.active_model().provider_id.clone();
         if !self.model.advance() {
@@ -1062,7 +1127,6 @@ impl<'a> AgentLoop<'a> {
     fn bash_call_context(&self, bash_call_id: i64) -> Result<bash::CallContext> {
         let (manifest, objects_dir) = self.store.attachment_paths(self.session_id)?;
         Ok(bash::CallContext {
-            api: self.provider.api(),
             manifest,
             objects_dir,
             bash_call_id,
@@ -1826,14 +1890,15 @@ mod tests {
         counts: Arc<Mutex<u32>>,
     }
 
-    struct SizeErrorProvider {
+    struct RejectThenStopProvider {
         api: crate::provider::ModelApi,
+        error: ProviderError,
         failures: usize,
         seen: Arc<Mutex<Vec<Value>>>,
     }
 
     #[async_trait(?Send)]
-    impl Provider for SizeErrorProvider {
+    impl Provider for RejectThenStopProvider {
         fn api(&self) -> crate::provider::ModelApi {
             self.api
         }
@@ -1846,10 +1911,7 @@ mod tests {
             let mut seen = self.seen.lock().unwrap();
             seen.push(request.json(self.api)?);
             if seen.len() <= self.failures {
-                return Err(ProviderError::RequestTooLarge {
-                    status: Some(413),
-                    detail: "test request size limit".into(),
-                });
+                return Err(self.error.clone());
             }
             Ok(StreamResult {
                 message: Message::assistant(Some("done".into()), None, None, None),
@@ -2630,6 +2692,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_omissions_are_bounded_by_request_and_do_not_rewrite_earlier_batches() {
+        use crate::provider::{Attachment, ContentPart, ModelApi, classify_http_error};
+
+        let store = Store::open_memory().unwrap();
+        let id = store.create_session_seeded("system").unwrap().id;
+        let config = test_config();
+        init_test_signals(&config);
+        let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
+        let prompt = UserContent::Parts(vec![ContentPart::Attachment {
+            attachment: Attachment {
+                filename: "recording.wav".into(),
+                media_type: "audio/wav".into(),
+                data: vec![1, 2, 3],
+            },
+        }]);
+        let mut renderer = Renderer::with_format(OutputFormat::Final);
+        // Reload the same object on each switch. Local assembly never reaches
+        // the provider with audio, even when the previous route allowed it.
+        for (batch, api, failures) in [
+            (1, ModelApi::Responses, 1),
+            (2, ModelApi::AnthropicMessages, 0),
+            (3, ModelApi::Responses, 2),
+        ] {
+            store.start_turn(&id, "/tmp", None, &prompt).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = AgentLoop {
+                config: &config,
+                system_prompt_source: SystemPromptSource::fixed("system"),
+                model: ResolvedModelChoice::fixed(model.clone()),
+                provider: Box::new(RejectThenStopProvider {
+                    api,
+                    error: classify_http_error(
+                        400,
+                        serde_json::json!({"error": {
+                            "code": "subscription_sharing_unsupported_capability",
+                            "param": "input", "message": format!("use an API key instead ({batch})")
+                        }})
+                        .to_string(),
+                        None,
+                    ),
+                    failures,
+                    seen: seen.clone(),
+                }),
+                store: &store,
+                session_id: &id,
+                renderer: &mut renderer,
+            };
+            // Even a second rejection without audio must not cause another retry.
+            assert_eq!(agent.run_turn().await.is_ok(), failures < 2);
+            let seen = seen.lock().unwrap();
+            let local = api == ModelApi::AnthropicMessages;
+            assert_eq!(seen.len(), if local { 1 } else { 2 });
+            if !local {
+                assert_eq!(seen[0].to_string().matches("input_audio").count(), 1);
+            }
+            let repaired = seen.last().unwrap().to_string();
+            assert!(!repaired.contains("input_audio"));
+            assert_eq!(repaired.matches("Audio attachment omitted").count(), batch);
+            assert_eq!(repaired.matches("use an API key instead (1)").count(), 1);
+            if batch >= 2 {
+                assert_eq!(
+                    repaired
+                        .matches("Anthropic Messages does not support audio")
+                        .count(),
+                    1
+                );
+            }
+        }
+        let events = store.audit_events(&id).unwrap();
+        let omissions: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "attachments_omitted")
+            .collect();
+        assert_eq!(omissions.len(), 3);
+        assert!(omissions[0]["exchange_id"].is_string());
+        assert!(omissions[1].get("exchange_id").is_none());
+        assert!(omissions[2]["exchange_id"].is_string());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "provider_requested")
+                .count(),
+            5
+        );
+        for event in events {
+            if event["type"] == "provider_requested" {
+                store
+                    .reconstruct_provider_request(&id, event["exchange_id"].as_str().unwrap())
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn request_size_emergency_recovery_preserves_input_and_reconstructs_requests() {
         use crate::provider::{Attachment, ContentPart, ModelApi, ToolAttachment};
 
@@ -2731,8 +2887,12 @@ mod tests {
                     config: &config,
                     system_prompt_source: SystemPromptSource::fixed("refreshed"),
                     model: ResolvedModelChoice::fixed(model),
-                    provider: Box::new(SizeErrorProvider {
+                    provider: Box::new(RejectThenStopProvider {
                         api,
+                        error: ProviderError::RequestTooLarge {
+                            status: Some(413),
+                            detail: "test request size limit".into(),
+                        },
                         failures,
                         seen: seen.clone(),
                     }),

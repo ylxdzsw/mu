@@ -23,6 +23,12 @@ limit. A call can attach up to eight items. `--detail auto|low|high|original`
 applies only to images and defaults to `auto`. Convert other formats before
 piping them in, for example `ffmpeg -v error -i clip.m4a -f wav - | load_media`.
 
+`load_media` success means Mu staged the attachment, not that the model
+received it. If Anthropic Messages or a recognized provider error rejects
+audio, Mu can retry without audio, leaving omission notices in the context.
+Switching back to an audio-capable model does not restore omitted recordings;
+attach them again if needed.
+
 `--automated` leaves the scope's `current-session` pointer untouched and
 suppresses the completion bell. Sessions are still journaled and listed normally.
 Session selection and model inheritance are unchanged: `-s` still attaches to

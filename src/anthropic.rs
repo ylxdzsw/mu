@@ -140,13 +140,7 @@ pub(crate) fn build_request_body(
                         "text": content,
                     })];
                     for attachment in attachments {
-                        if !attachment.attachment.media_type.starts_with("image/") {
-                            return Err(ProviderError::Protocol(format!(
-                                "Anthropic Messages does not support tool attachment `{}` ({})",
-                                attachment.attachment.filename, attachment.attachment.media_type
-                            )));
-                        }
-                        parts.push(image_block(&attachment.attachment));
+                        parts.push(attachment_block(&attachment.attachment)?);
                     }
                     Value::Array(parts)
                 };
@@ -223,29 +217,34 @@ fn user_blocks(content: &UserContent) -> Result<Vec<Value>, ProviderError> {
                     "type": "text",
                     "text": text,
                 })),
-                ContentPart::Attachment { attachment }
-                    if attachment.media_type.starts_with("image/") =>
-                {
-                    Ok(image_block(attachment))
-                }
-                ContentPart::Attachment { attachment } => Err(ProviderError::Protocol(format!(
-                    "Anthropic Messages does not support audio attachment `{}` ({})",
-                    attachment.filename, attachment.media_type
-                ))),
+                ContentPart::Attachment { attachment } => attachment_block(attachment),
             })
             .collect(),
     }
 }
 
-fn image_block(attachment: &Attachment) -> Value {
-    serde_json::json!({
+fn attachment_block(attachment: &Attachment) -> Result<Value, ProviderError> {
+    if attachment.is_audio() {
+        return Err(ProviderError::UnsupportedInput {
+            status: None,
+            code: "unsupported_audio".into(),
+            detail: "Anthropic Messages does not support audio attachments.".into(),
+        });
+    }
+    if !attachment.media_type.starts_with("image/") {
+        return Err(ProviderError::Protocol(format!(
+            "Anthropic Messages does not support attachment `{}` ({})",
+            attachment.filename, attachment.media_type
+        )));
+    }
+    Ok(serde_json::json!({
         "type": "image",
         "source": {
             "type": "base64",
             "media_type": attachment.media_type,
             "data": base64_encode(&attachment.data),
         },
-    })
+    }))
 }
 
 fn assistant_blocks(
@@ -821,11 +820,10 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("does not support audio attachment")
-        );
+        assert!(matches!(
+            error,
+            ProviderError::UnsupportedInput { status: None, .. }
+        ));
     }
 
     #[test]

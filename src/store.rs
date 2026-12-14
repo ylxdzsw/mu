@@ -22,7 +22,6 @@ use crate::provider::{
 };
 
 pub const BASH_CALL_ID_ENV: &str = "MU_BASH_CALL_ID";
-pub const ATTACHMENT_API_ENV: &str = "MU_ATTACHMENT_API";
 pub const ATTACHMENT_MANIFEST_ENV: &str = "MU_ATTACHMENT_MANIFEST";
 pub const OBJECTS_DIR_ENV: &str = "MU_OBJECTS_DIR";
 pub const INTERRUPTED_TOOL_RESULT: &str = "error: interrupted — this command may have started and not completed; its effects are unknown. Verify the resulting state before relying on it.";
@@ -299,6 +298,12 @@ struct EventLine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OmittedMedia {
+    Audio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
     SystemPrompt {
@@ -352,6 +357,13 @@ enum Event {
     },
     ProviderInterrupted {
         exchange_id: String,
+    },
+    AttachmentsOmitted {
+        /// Local request assembly can reject input before an exchange exists.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exchange_id: Option<String>,
+        media: OmittedMedia,
+        notice: String,
     },
     BashStarted {
         call_id: i64,
@@ -525,6 +537,21 @@ fn assistant_summary(
 enum PersistedUserContent {
     Text { text: String },
     Parts { parts: Vec<PersistedContentPart> },
+}
+
+impl PersistedUserContent {
+    fn has_audio(&self) -> bool {
+        matches!(self, Self::Parts { parts } if parts.iter().any(|part| {
+            matches!(part, PersistedContentPart::Attachment { media_type, .. } if media_type.starts_with("audio/"))
+        }))
+    }
+}
+
+fn omitted_audio(filename: &str, object: &ObjectRef) -> String {
+    format!(
+        "[Audio attachment omitted: {filename} (object sha256: {}).]",
+        object.sha256
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2130,7 +2157,7 @@ impl Store {
                         anchor = Some((input_message_count, usage.input_tokens));
                     }
                 }
-                Event::CompactionApplied { .. } => anchor = None,
+                Event::CompactionApplied { .. } | Event::AttachmentsOmitted { .. } => anchor = None,
                 _ => {}
             }
         }
@@ -2448,6 +2475,23 @@ impl Store {
         Ok(())
     }
 
+    pub fn omit_audio(
+        &self,
+        session_id: &str,
+        exchange_id: Option<&str>,
+        notice: String,
+    ) -> Result<()> {
+        self.append(
+            session_id,
+            Event::AttachmentsOmitted {
+                exchange_id: exchange_id.map(str::to_owned),
+                media: OmittedMedia::Audio,
+                notice,
+            },
+        )?;
+        Ok(())
+    }
+
     pub fn interrupt_provider_exchange(&self, session_id: &str, exchange_id: &str) -> Result<()> {
         self.append(
             session_id,
@@ -2636,6 +2680,21 @@ impl Store {
             line.seq <= max_seq && matches!(line.event, Event::CompactionApplied { .. })
         });
         let through_seq = applied.map(|line| line.seq);
+        // The latest boundary determines visibility. Each earlier boundary still
+        // owns its notice, on the last affected message of that batch only.
+        let audio_cutoff = journal
+            .events
+            .iter()
+            .rev()
+            .find_map(|line| match line.event {
+                Event::AttachmentsOmitted {
+                    media: OmittedMedia::Audio,
+                    ..
+                } if line.seq <= max_seq => Some(line.seq),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let mut last_audio = None;
         let mut messages = vec![Message::System { content: system }];
         let mut last_input = None;
         let mut result_call_ids = HashMap::new();
@@ -2687,8 +2746,13 @@ impl Store {
                     if matches!(event, Event::PromptMaterialized { .. }) {
                         last_input = Some(messages.len());
                     }
+                    // A queued prompt enters context at materialization, not queue time.
+                    let omit_audio = line.seq < audio_cutoff && turn.prompt.has_audio();
+                    if omit_audio {
+                        last_audio = Some(messages.len());
+                    }
                     messages.push(Message::User {
-                        content: self.hydrate_user_content(turn.prompt)?,
+                        content: self.hydrate_user_content(turn.prompt, omit_audio)?,
                     });
                 }
                 Event::ProviderCompleted {
@@ -2737,6 +2801,14 @@ impl Store {
                     last_input = Some(messages.len());
                     result_call_ids.insert(messages.len(), *call_id);
                     if elided_call_ids.contains(call_id) {
+                        // Full emergency elision hides the notice too; don't move it
+                        // to an earlier result when reconstructing this request.
+                        if attachments
+                            .iter()
+                            .any(|a| a.media_type.starts_with("audio/"))
+                        {
+                            last_audio = None;
+                        }
                         found_elisions.insert(*call_id);
                         messages.push(Message::Tool {
                             content: crate::compaction::EMERGENCY_OUTPUT_UNAVAILABLE.into(),
@@ -2745,14 +2817,44 @@ impl Store {
                         });
                         continue;
                     }
+                    let mut content = output.clone();
+                    let mut retained = Vec::new();
+                    for item in attachments {
+                        if line.seq < audio_cutoff && item.media_type.starts_with("audio/") {
+                            last_audio = Some(messages.len());
+                            content.push('\n');
+                            content.push_str(&omitted_audio(&item.filename, &item.object));
+                        } else {
+                            retained.push(self.hydrate_tool_attachment(item)?);
+                        }
+                    }
                     messages.push(Message::Tool {
-                        content: output.clone(),
-                        attachments: attachments
-                            .iter()
-                            .map(|attachment| self.hydrate_tool_attachment(attachment))
-                            .collect::<Result<_>>()?,
+                        content,
+                        attachments: retained,
                         tool_call_id: call.0.to_string(),
                     });
+                }
+                Event::AttachmentsOmitted {
+                    notice,
+                    media: OmittedMedia::Audio,
+                    ..
+                } => {
+                    if let Some(index) = last_audio.take() {
+                        match &mut messages[index] {
+                            Message::Tool { content, .. } => {
+                                content.push('\n');
+                                content.push_str(notice);
+                            }
+                            Message::User {
+                                content: UserContent::Parts(parts),
+                            } => {
+                                parts.push(ContentPart::Text {
+                                    text: notice.clone(),
+                                });
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                 }
                 Event::BashNotAttempted {
                     call_id, output, ..
@@ -2809,7 +2911,11 @@ impl Store {
         })
     }
 
-    fn hydrate_user_content(&self, content: &PersistedUserContent) -> Result<UserContent> {
+    fn hydrate_user_content(
+        &self,
+        content: &PersistedUserContent,
+        omit_audio: bool,
+    ) -> Result<UserContent> {
         Ok(match content {
             PersistedUserContent::Text { text } => text.clone().into(),
             PersistedUserContent::Parts { parts } => UserContent::Parts(
@@ -2818,6 +2924,15 @@ impl Store {
                     .map(|part| match part {
                         PersistedContentPart::Text { text } => {
                             Ok(ContentPart::Text { text: text.clone() })
+                        }
+                        PersistedContentPart::Attachment {
+                            object,
+                            filename,
+                            media_type,
+                        } if omit_audio && media_type.starts_with("audio/") => {
+                            Ok(ContentPart::Text {
+                                text: omitted_audio(filename, object),
+                            })
                         }
                         PersistedContentPart::Attachment {
                             object,
@@ -3315,9 +3430,11 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
     let mut results = HashSet::new();
     let mut queued_prompts = HashSet::new();
     let mut unresolved_prompt = None;
+    let mut queued_audio = false;
+    let mut visible_audio = false;
     let mut pending_compaction: Option<(String, CompactionMode, bool)> = None;
     let mut active_turn = None;
-    for line in events {
+    for (index, line) in events.iter().enumerate() {
         match &line.event {
             Event::SystemPrompt { .. } if line.seq != 1 => {
                 bail!("system prompt must be the first event")
@@ -3333,12 +3450,19 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                     bail!("turn references an unknown or consumed queued prompt")
                 }
                 unresolved_prompt = None;
+                visible_audio |= queued_audio;
                 if !turns.insert(turn_id.clone()) {
                     bail!("duplicate turn id: {turn_id}")
                 }
                 active_turn = Some(turn_id.clone());
             }
-            Event::CompactionStarted { turn_id, mode, .. } => {
+            Event::CompactionStarted {
+                turn_id,
+                mode,
+                prompt,
+                ..
+            } => {
+                visible_audio |= prompt.has_audio();
                 if calls.keys().any(|call_id| !results.contains(call_id)) {
                     bail!("new turn starts before prior Bash claims are resolved")
                 }
@@ -3351,7 +3475,9 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 pending_compaction = Some((turn_id.clone(), *mode, false));
                 active_turn = Some(turn_id.clone());
             }
-            Event::PromptQueued { prompt_id, .. } => {
+            Event::PromptQueued {
+                prompt_id, prompt, ..
+            } => {
                 if pending_compaction.is_some() {
                     bail!("prompt is queued while compaction is incomplete")
                 }
@@ -3362,6 +3488,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                     bail!("duplicate queued prompt id: {prompt_id}")
                 }
                 unresolved_prompt = Some(prompt_id.clone());
+                queued_audio = prompt.has_audio();
             }
             Event::ProviderRequested {
                 turn_id,
@@ -3468,6 +3595,23 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                     *accepted = false;
                 }
             }
+            Event::AttachmentsOmitted {
+                exchange_id,
+                media: OmittedMedia::Audio,
+                notice,
+            } => {
+                if let Some(exchange_id) = exchange_id
+                    && !matches!(&events[index - 1].event,
+                    Event::ProviderFailed { exchange_id: failed, error_class, .. }
+                    if failed == exchange_id && error_class == "unsupported_input")
+                {
+                    bail!("audio omission must follow its unsupported input failure")
+                }
+                if !visible_audio || notice.is_empty() {
+                    bail!("audio omission requires visible audio and a notice")
+                }
+                visible_audio = false;
+            }
             Event::BashStarted { call_id } => {
                 let Some(arguments) = calls.get(call_id) else {
                     bail!("Bash start references unknown call: {call_id}")
@@ -3484,8 +3628,12 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 call_id,
                 outcome,
                 exit_code,
+                attachments,
                 ..
             } => {
+                visible_audio |= attachments
+                    .iter()
+                    .any(|a| a.media_type.starts_with("audio/"));
                 if !calls.contains_key(call_id) {
                     bail!("Bash result references unknown call: {call_id}")
                 }
@@ -3513,6 +3661,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 }
             }
             Event::CompactionApplied { system_prompt, .. } => {
+                visible_audio = false;
                 let Some((_, mode, accepted)) = pending_compaction.take() else {
                     bail!("compaction application references no pending compaction")
                 };
@@ -3996,6 +4145,7 @@ fn reported_context_tokens_before(journal: &Journal, max_seq: i64) -> Option<u64
             Event::PromptMaterialized { .. }
             | Event::CompactionStarted { .. }
             | Event::CompactionApplied { .. }
+            | Event::AttachmentsOmitted { .. }
             | Event::BashCompleted { .. }
             | Event::BashNotAttempted { .. } => semantic_after = true,
             _ => {}
