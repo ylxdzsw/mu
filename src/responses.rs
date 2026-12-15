@@ -5,8 +5,8 @@ use serde_json::Value;
 use crate::provider::{
     AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, ImageDetail, Message,
     NativeReplay, NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent,
-    StreamEvent, StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage,
-    UserContent, classify_stream_error, validate_completed_tool_arguments,
+    StreamEvent, StreamResult, ToolCall, ToolCallDelta, Usage, UserContent, classify_stream_error,
+    validate_completed_tool_arguments,
 };
 
 pub(crate) async fn stream(
@@ -25,15 +25,16 @@ pub(crate) async fn stream(
     if state.refusal.is_none() {
         delivery?;
     }
-    if state.reasoning_active {
+    if state.reasoning_output_index.is_some() {
         on_event(StreamEvent::ReasoningEnd)?;
     }
-    if !state.terminal && state.refusal.is_none() {
+    if state.native_response.is_none() && state.refusal.is_none() {
         return Err(ProviderError::Transport(
             "Responses stream ended before response.completed".into(),
         ));
     }
 
+    let replayable = state.native_response.is_some() && state.finish_reason.is_none();
     let native_response = state.native_response.or_else(|| {
         state.refusal.as_ref().map(|refusal| {
             serde_json::json!({
@@ -55,12 +56,10 @@ pub(crate) async fn stream(
             return Err(error);
         }
     };
-    if let Some(refusal) = state.refusal.as_ref() {
+    if let Some(refusal) = state.refusal {
         items.retain(|item| !matches!(item, AssistantItem::Text { .. }));
-        state.finish_reason = Some(FinishReason::Refusal(refusal.clone()));
-    }
-    if state.refusal.is_none()
-        && !state.content.is_empty()
+        state.finish_reason = Some(FinishReason::Refusal(refusal));
+    } else if !state.content.is_empty()
         && !items
             .iter()
             .any(|item| matches!(item, AssistantItem::Text { .. }))
@@ -76,12 +75,11 @@ pub(crate) async fn stream(
             },
         );
     }
-    let tool_calls = items
-        .iter()
-        .filter(|item| matches!(item, AssistantItem::BashCall(_)))
-        .count();
-    let finish_reason = state.finish_reason.unwrap_or({
-        if tool_calls > 0 {
+    let finish_reason = state.finish_reason.unwrap_or_else(|| {
+        if items
+            .iter()
+            .any(|item| matches!(item, AssistantItem::BashCall(_)))
+        {
             FinishReason::ToolCalls
         } else if items
             .iter()
@@ -95,7 +93,7 @@ pub(crate) async fn stream(
     Ok(StreamResult {
         message: Message::Assistant {
             items,
-            native_replay: state.replayable.then(|| NativeReplay {
+            native_replay: replayable.then(|| NativeReplay {
                 provider_id: request.model.provider_id.clone(),
                 endpoint: provider.endpoint.clone(),
                 model: request.model.model_id.clone(),
@@ -119,17 +117,12 @@ pub(crate) fn build_request_body(request: &Request, tools: &[Value]) -> Value {
         "tools": tools,
         "stream": true,
         "store": false,
-        "include": ["reasoning.encrypted_content"]
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": {"summary":"auto"}
     });
-    if let Some(cache_key) = request.cache_key.as_deref() {
-        body["prompt_cache_key"] = Value::String(cache_key.to_string());
+    if let Some(effort) = &request.model.effort {
+        body["reasoning"]["effort"] = effort.clone().into();
     }
-    let mut reasoning = serde_json::Map::new();
-    reasoning.insert("summary".into(), Value::String("auto".into()));
-    if let Some(effort) = request.model.effort.as_deref() {
-        reasoning.insert("effort".into(), Value::String(effort.to_string()));
-    }
-    body["reasoning"] = Value::Object(reasoning);
     body
 }
 
@@ -142,31 +135,24 @@ fn responses_input_items(message: &Message, input: &mut Vec<Value>) {
             "role": "user", "content": responses_user_content(content)
         })),
         Message::Assistant {
-            items,
-            native_replay,
-        } => {
-            if let Some(NativeReplay {
-                payload: NativeReplayPayload::ResponsesOutput(items),
-                ..
-            }) = native_replay.as_ref()
-            {
-                input.extend(items.iter().cloned());
-            } else {
-                if let Some(content) = message.assistant_text() {
-                    input.push(serde_json::json!({ "role": "assistant", "content": content }));
+            native_replay:
+                Some(NativeReplay {
+                    payload: NativeReplayPayload::ResponsesOutput(items),
+                    ..
+                }),
+            ..
+        } => input.extend_from_slice(items),
+        Message::Assistant { items, .. } => {
+            if let Some(content) = message.assistant_text() {
+                input.push(serde_json::json!({"role":"assistant", "content":content}));
+            }
+            for item in items {
+                if let AssistantItem::BashCall(call) = item {
+                    input.push(serde_json::json!({
+                        "type": "function_call", "call_id": call.id,
+                        "name": "bash", "arguments": call.arguments
+                    }));
                 }
-                input.extend(items.iter().filter_map(|item| {
-                    if let AssistantItem::BashCall(call) = item {
-                        Some(serde_json::json!({
-                            "type": "function_call",
-                            "call_id": call.id,
-                            "name": "bash",
-                            "arguments": call.arguments
-                        }))
-                    } else {
-                        None
-                    }
-                }));
             }
         }
         Message::Tool {
@@ -224,22 +210,19 @@ fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
 }
 
 #[derive(Default)]
-pub(crate) struct ResponsesStreamState {
-    pub(crate) content: String,
-    pub(crate) refusal: Option<String>,
-    pub(crate) output: Vec<Value>,
-    pub(crate) streamed_output: BTreeMap<usize, Value>,
-    pub(crate) usage: Option<Usage>,
-    pub(crate) native_response: Option<Value>,
-    pub(crate) terminal: bool,
-    pub(crate) replayable: bool,
-    pub(crate) finish_reason: Option<FinishReason>,
-    pub(crate) reasoning_active: bool,
-    pub(crate) reasoning_output_index: Option<usize>,
-    pub(crate) tool_indexes: BTreeMap<usize, usize>,
+struct ResponsesStreamState {
+    content: String,
+    refusal: Option<String>,
+    output: Vec<Value>,
+    streamed_output: BTreeMap<usize, Value>,
+    usage: Option<Usage>,
+    native_response: Option<Value>,
+    finish_reason: Option<FinishReason>,
+    reasoning_output_index: Option<usize>,
+    tool_indexes: BTreeMap<usize, usize>,
 }
 
-pub(crate) fn consume_event(
+fn consume_event(
     data: &str,
     state: &mut ResponsesStreamState,
     on_event: &mut dyn FnMut(StreamEvent) -> Result<(), ProviderError>,
@@ -249,33 +232,29 @@ pub(crate) fn consume_event(
     }
     let value: Value =
         serde_json::from_str(data).map_err(|error| ProviderError::Protocol(error.to_string()))?;
-    let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let event_type = value["type"].as_str().unwrap_or("");
+    let output_index = value["output_index"].as_u64().unwrap_or(0) as usize;
     match event_type {
         "response.output_item.added" => {
             let item = &value["item"];
-            let output_index = value["output_index"].as_u64().unwrap_or(0) as usize;
             merge_output_item(&mut state.streamed_output, output_index, item);
-            if item["type"] == "reasoning" && !state.reasoning_active {
-                state.reasoning_active = true;
+            if item["type"] == "reasoning" && state.reasoning_output_index.is_none() {
                 state.reasoning_output_index = Some(output_index);
                 on_event(StreamEvent::ReasoningStart(ReasoningVisibility::Opaque))?;
             } else if item["type"] == "function_call" {
                 let tool_index = state.tool_indexes.len();
                 state.tool_indexes.insert(output_index, tool_index);
-                on_event(StreamEvent::ToolCallDelta(ProviderToolCallDelta {
+                on_event(StreamEvent::ToolCallDelta(ToolCallDelta {
                     index: tool_index,
                     arguments_delta: item["arguments"].as_str().unwrap_or("").to_string(),
                 }))?;
             }
         }
         "response.output_item.done" => {
-            let output_index = value["output_index"].as_u64().unwrap_or(0) as usize;
             merge_output_item(&mut state.streamed_output, output_index, &value["item"]);
             if value["item"]["type"] == "reasoning"
-                && state.reasoning_active
                 && state.reasoning_output_index == Some(output_index)
             {
-                state.reasoning_active = false;
                 state.reasoning_output_index = None;
                 on_event(StreamEvent::ReasoningEnd)?;
             }
@@ -283,8 +262,7 @@ pub(crate) fn consume_event(
         "response.reasoning_summary_text.delta" => {
             let output_index = value["output_index"].as_u64().unwrap_or(u64::MAX) as usize;
             let summary_index = value["summary_index"].as_u64().unwrap_or(u64::MAX) as usize;
-            if state.reasoning_active
-                && state.reasoning_output_index == Some(output_index)
+            if state.reasoning_output_index == Some(output_index)
                 && let Some(delta) = value["delta"].as_str()
             {
                 on_event(StreamEvent::ReasoningSummaryDelta {
@@ -310,35 +288,35 @@ pub(crate) fn consume_event(
             }
         }
         "response.function_call_arguments.delta" => {
-            let output_index = value["output_index"].as_u64().unwrap_or(0) as usize;
             let index = state
                 .tool_indexes
                 .get(&output_index)
                 .copied()
                 .unwrap_or(output_index);
             let delta = value["delta"].as_str().unwrap_or("").to_string();
-            on_event(StreamEvent::ToolCallDelta(ProviderToolCallDelta {
+            on_event(StreamEvent::ToolCallDelta(ToolCallDelta {
                 index,
                 arguments_delta: delta,
             }))?;
         }
         "response.completed" | "response.incomplete" => {
-            if !value["response"]["output"].is_array() {
+            let mut response = value["response"].clone();
+            let Some(snapshot) = response["output"].as_array() else {
                 return Err(ProviderError::Protocol(format!(
                     "Responses {event_type} is missing an output array"
                 )));
-            }
-            state.terminal = true;
-            state.replayable = event_type == "response.completed";
-            retain_native_response(state, &value["response"]);
-            state.usage = responses_usage(&value["response"]["usage"]);
-            collect_refusals(&state.output, &mut state.refusal);
-            if !state.replayable {
-                let reason = value["response"]["incomplete_details"]["reason"]
+            };
+            state.output = merge_snapshot(state.streamed_output.clone(), snapshot)?;
+            if event_type == "response.incomplete" {
+                let reason = response["incomplete_details"]["reason"]
                     .as_str()
                     .unwrap_or("incomplete");
                 state.finish_reason = Some(FinishReason::Other(reason.to_string()));
             }
+            state.usage = responses_usage(&response["usage"]);
+            collect_refusals(&state.output, &mut state.refusal);
+            response["output"] = Value::Array(state.output.clone());
+            state.native_response = Some(response);
         }
         "response.failed" => return Err(classify_stream_error(&value["response"]["error"])),
         "error" => return Err(classify_stream_error(&value)),
@@ -365,58 +343,43 @@ fn collect_refusals(output: &[Value], refusal: &mut Option<String>) {
 }
 
 fn merge_output_item(output: &mut BTreeMap<usize, Value>, index: usize, item: &Value) {
-    match output.get_mut(&index) {
-        Some(existing) => merge_json(existing, item),
-        None => {
-            output.insert(index, item.clone());
-        }
-    }
+    merge_json(output.entry(index).or_default(), item);
 }
 
 fn merge_json(target: &mut Value, source: &Value) {
     match (target, source) {
         (Value::Object(target), Value::Object(source)) => {
             for (key, value) in source {
-                match target.get_mut(key) {
-                    Some(existing) => merge_json(existing, value),
-                    None => {
-                        target.insert(key.clone(), value.clone());
-                    }
-                }
+                merge_json(target.entry(key).or_insert(Value::Null), value);
             }
         }
         (target, source) => *target = source.clone(),
     }
 }
 
-fn retain_native_response(state: &mut ResponsesStreamState, response: &Value) {
-    let mut output = state.streamed_output.clone();
-    for (index, item) in response["output"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
+fn merge_snapshot(
+    mut output: BTreeMap<usize, Value>,
+    snapshot: &[Value],
+) -> Result<Vec<Value>, ProviderError> {
+    for (index, item) in snapshot.iter().enumerate() {
         let matching_index = output.iter().find_map(|(index, existing)| {
-            same_output_item(existing, &item, false).then_some(*index)
+            same_output_item(existing, item, false).then_some(*index)
         });
-        let target = matching_index
-            .or_else(|| {
-                output
-                    .get(&index)
-                    .is_none_or(|existing| same_output_item(existing, &item, true))
-                    .then_some(index)
-            })
-            .unwrap_or_else(|| output.keys().next_back().map_or(0, |index| index + 1));
-        merge_output_item(&mut output, target, &item);
+        let target = if let Some(found) = matching_index {
+            found
+        } else if output
+            .get(&index)
+            .is_none_or(|existing| same_output_item(existing, item, true))
+        {
+            index
+        } else {
+            let last = output.last_key_value().unwrap().0;
+            last.checked_add(1)
+                .ok_or_else(|| ProviderError::Protocol("Responses output index overflow".into()))?
+        };
+        merge_output_item(&mut output, target, item);
     }
-    state.output = output.into_values().collect();
-    let mut native_response = response.clone();
-    if let Some(object) = native_response.as_object_mut() {
-        object.insert("output".into(), Value::Array(state.output.clone()));
-    }
-    state.native_response = Some(native_response);
+    Ok(output.into_values().collect())
 }
 
 fn same_output_item(left: &Value, right: &Value, same_index: bool) -> bool {
@@ -452,19 +415,6 @@ fn responses_usage(value: &Value) -> Option<Usage> {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn responses_tool_calls(output: &[Value]) -> Result<Vec<ToolCall>, ProviderError> {
-    responses_items(output).map(|items| {
-        items
-            .into_iter()
-            .filter_map(|item| match item {
-                AssistantItem::BashCall(call) => Some(call),
-                _ => None,
-            })
-            .collect()
-    })
-}
-
 fn responses_items(output: &[Value]) -> Result<Vec<AssistantItem>, ProviderError> {
     let mut items = Vec::new();
     for item in output {
@@ -472,11 +422,9 @@ fn responses_items(output: &[Value]) -> Result<Vec<AssistantItem>, ProviderError
             Some("reasoning") => items.push(AssistantItem::Reasoning { text: None }),
             Some("message") => {
                 for part in item["content"].as_array().into_iter().flatten() {
-                    let text = match part["type"].as_str() {
-                        Some("output_text") => part["text"].as_str(),
-                        _ => None,
-                    };
-                    if let Some(text) = text {
+                    if part["type"] == "output_text"
+                        && let Some(text) = part["text"].as_str()
+                    {
                         items.push(AssistantItem::Text {
                             text: text.to_string(),
                         });
@@ -507,35 +455,34 @@ fn responses_items(output: &[Value]) -> Result<Vec<AssistantItem>, ProviderError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::ProviderDisposition;
+    use crate::provider::{ModelApi, ProviderDisposition, test_request};
+    use serde_json::json;
 
-    fn consume(
-        state: &mut ResponsesStreamState,
-        events: &mut Vec<StreamEvent>,
-        data: &str,
-    ) -> Result<(), ProviderError> {
-        consume_event(data, state, &mut |event| {
-            events.push(event);
-            Ok(())
-        })
+    fn frames(data: &[&str]) -> (ResponsesStreamState, Vec<StreamEvent>) {
+        let mut state = ResponsesStreamState::default();
+        let mut events = Vec::new();
+        for chunk in data {
+            consume_event(chunk, &mut state, &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .unwrap();
+        }
+        (state, events)
     }
 
     #[test]
     fn accumulates_text_refusal_and_usage() {
-        let mut state = ResponsesStreamState::default();
-        let mut events = Vec::new();
-        for data in [
-            "{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}",
-            "{\"type\":\"response.refusal.delta\",\"delta\":\" no\"}",
-            "{\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":3,\"cache_creation_tokens\":2},\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":4},\"total_tokens\":17}}}",
-        ] {
-            consume(&mut state, &mut events, data).unwrap();
-        }
-
+        let (state, _) = frames(&[
+            r#"{"type":"response.output_text.delta","delta":"hello"}"#,
+            r#"{"type":"response.refusal.delta","delta":" no"}"#,
+            r#"{"type":"response.completed","response":{"output":[],"usage":{
+                "input_tokens":12,"input_tokens_details":{"cached_tokens":3,"cache_creation_tokens":2},
+                "output_tokens":5,"output_tokens_details":{"reasoning_tokens":4},"total_tokens":17}}}"#,
+        ]);
         assert_eq!(state.content, "hello");
         assert_eq!(state.refusal.as_deref(), Some(" no"));
-        assert!(state.terminal);
-        assert!(state.replayable);
+        assert!(state.native_response.is_some());
         let usage = state.usage.unwrap();
         assert_eq!(usage.input_tokens, 12);
         assert_eq!(usage.cache_read_input_tokens, 3);
@@ -546,80 +493,83 @@ mod tests {
     }
 
     #[test]
-    fn retains_streamed_encrypted_reasoning_missing_from_terminal_snapshot() {
-        let mut state = ResponsesStreamState::default();
-        let mut events = Vec::new();
-        for data in [
-            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"summary\":[]}}",
-            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque-state\"}}",
-            "{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}]}],\"usage\":{}}}",
-        ] {
-            consume(&mut state, &mut events, data).unwrap();
-        }
-
-        assert_eq!(state.output[0]["encrypted_content"], "opaque-state");
+    fn streams_only_active_summary_parts_and_keeps_encrypted_state() {
+        let (state, events) = frames(&[
+            r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"reasoning","id":"rs_1"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":1,"summary_index":0,"delta":"ignored"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":2,"summary_index":1,"delta":"second"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":2,"summary_index":0,"delta":"**Inspecting"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":2,"summary_index":0,"delta":" renderer**\n"}"#,
+            r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","encrypted_content":"opaque"}}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_1",
+                "summary":[{"type":"summary_text","text":"visible"}]}]}}"#,
+        ]);
+        assert!(matches!(events.as_slice(), [
+            StreamEvent::ReasoningStart(ReasoningVisibility::Opaque),
+            StreamEvent::ReasoningSummaryDelta { part_index: 1, text: second },
+            StreamEvent::ReasoningSummaryDelta { part_index: 0, text: a },
+            StreamEvent::ReasoningSummaryDelta { part_index: 0, text: b },
+            StreamEvent::ReasoningEnd,
+        ] if second == "second" && a == "**Inspecting" && b == " renderer**\n"));
+        assert_eq!(state.output[0]["encrypted_content"], "opaque");
         assert_eq!(state.output[0]["summary"][0]["text"], "visible");
         assert_eq!(
-            state.native_response.as_ref().unwrap()["output"][0]["encrypted_content"],
-            "opaque-state"
+            state.native_response.unwrap()["output"],
+            Value::Array(state.output)
         );
     }
 
     #[test]
-    fn preserves_distinct_items_sharing_a_call_id() {
-        let mut state = ResponsesStreamState::default();
-        let response = serde_json::json!({"output": [
-            {"type": "clock_call", "id": "cc_1", "call_id": "call_1"},
-            {"type": "clock_call_output", "id": "cco_1", "call_id": "call_1"}
-        ]});
-        retain_native_response(&mut state, &response);
-        assert_eq!(state.native_response.as_ref(), Some(&response));
-    }
-
-    #[test]
-    fn terminal_subset_merges_with_streamed_output_by_item_identity() {
-        let mut state = ResponsesStreamState::default();
-        let mut events = Vec::new();
-        for data in [
-            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}",
-            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}",
-            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"command\\\":\\\"pwd\\\"}\"}",
-            "{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}]}}",
+    fn snapshot_respects_item_type_ids_then_position() {
+        let call = json!({"type":"clock_call", "id":"cc_1", "call_id":"call_1"});
+        for other in [
+            json!({"type":"clock_call_output", "call_id":"call_1"}),
+            json!({"type":"clock_call", "id":"cc_2", "call_id":"call_1"}),
+            json!({"type":"clock_call", "call_id":"call_2"}),
         ] {
-            consume(&mut state, &mut events, data).unwrap();
+            let output = merge_snapshot(BTreeMap::new(), &[call.clone(), other.clone()]).unwrap();
+            assert_eq!(output, [call.clone(), other]);
         }
-
-        assert_eq!(responses_tool_calls(&state.output).unwrap().len(), 1);
-        assert!(state.output.iter().any(|item| item["id"] == "rs_1"));
+        let streamed = BTreeMap::from([
+            (0, json!({"type":"reasoning","encrypted_content":"opaque"})),
+            (2, call),
+        ]);
+        let merged = merge_snapshot(
+            streamed,
+            &[
+                json!({"type":"reasoning","summary":[]}),
+                json!({"type":"clock_call","call_id":"call_1","status":"done"}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["encrypted_content"], "opaque");
+        assert_eq!(merged[0]["summary"], json!([]));
+        assert_eq!(merged[1]["id"], "cc_1");
+        assert_eq!(merged[1]["status"], "done");
     }
 
     #[test]
     fn keeps_dense_indexes_for_interleaved_tool_calls() {
-        let mut state = ResponsesStreamState::default();
-        let mut events = Vec::new();
-        for data in [
-            "{\"type\":\"response.output_item.added\",\"output_index\":5,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"bash\",\"arguments\":\"\"}}",
-            "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_b\",\"name\":\"bash\",\"arguments\":\"\"}}",
-            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"second\"}",
-            "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":5,\"delta\":\"first\"}",
-        ] {
-            consume(&mut state, &mut events, data).unwrap();
-        }
-
-        let deltas = events
+        let (state, events) = frames(&[
+            r#"{"type":"response.output_item.added","output_index":5,"item":{"type":"function_call","id":"fc_a","name":"bash"}}"#,
+            r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_b","name":"bash"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"second"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":5,"delta":"first"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_a","arguments":"{}"}]}}"#,
+        ]);
+        let deltas: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                StreamEvent::ToolCallDelta(delta) => Some(delta),
+                StreamEvent::ToolCallDelta(delta) => {
+                    Some((delta.index, delta.arguments_delta.as_str()))
+                }
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        assert_eq!(deltas.len(), 4);
-        assert_eq!(deltas[0].index, 0);
-        assert_eq!(deltas[1].index, 1);
-        assert_eq!(deltas[2].index, 1);
-        assert_eq!(deltas[2].arguments_delta, "second");
-        assert_eq!(deltas[3].index, 0);
-        assert_eq!(deltas[3].arguments_delta, "first");
+            .collect();
+        assert_eq!(deltas, [(0, ""), (1, ""), (1, "second"), (0, "first")]);
+        assert_eq!(responses_items(&state.output).unwrap().len(), 2);
+        assert_eq!(state.output[1]["arguments"], "{}");
     }
 
     #[test]
@@ -657,51 +607,77 @@ mod tests {
 
     #[test]
     fn classifies_response_error_envelopes() {
-        for (data, class, disposition) in [
+        for (code, class, disposition) in [
+            ("server_error", "overloaded", ProviderDisposition::Retry),
+            ("stream_read_error", "transport", ProviderDisposition::Retry),
             (
-                "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"}}}",
-                "overloaded",
-                ProviderDisposition::Retry,
-            ),
-            (
-                "{\"type\":\"error\",\"error\":{\"code\":\"stream_read_error\",\"message\":\"upstream disconnected\",\"type\":\"upstream_error\"}}",
-                "transport",
-                ProviderDisposition::Retry,
-            ),
-            (
-                "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"stream_read_error\",\"message\":\"upstream disconnected\",\"type\":\"upstream_error\"}}}",
-                "transport",
-                ProviderDisposition::Retry,
-            ),
-            (
-                "{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}",
+                "rate_limit_exceeded",
                 "rate_limit",
                 ProviderDisposition::Retry,
             ),
-            (
-                "{\"type\":\"error\",\"code\":\"invalid_prompt\",\"message\":\"unsupported input\"}",
-                "bad_request",
-                ProviderDisposition::Fail,
-            ),
+            ("invalid_prompt", "bad_request", ProviderDisposition::Fail),
         ] {
-            let error =
-                consume(&mut ResponsesStreamState::default(), &mut Vec::new(), data).unwrap_err();
-            assert_eq!(error.class(), class);
-            assert_eq!(error.disposition(), disposition);
+            for frame in [
+                json!({"type":"response.failed","response":{"error":{"code":code}}}),
+                json!({"type":"error","error":{"code":code}}),
+                json!({"type":"error","code":code}),
+            ] {
+                let error = consume_event(
+                    &frame.to_string(),
+                    &mut ResponsesStreamState::default(),
+                    &mut |_| Ok(()),
+                )
+                .unwrap_err();
+                assert_eq!(error.class(), class);
+                assert_eq!(error.disposition(), disposition);
+            }
         }
     }
 
     #[test]
     fn malformed_json_is_a_parse_error_without_partial_state() {
         let mut state = ResponsesStreamState::default();
-        let mut events = Vec::new();
-        let data = "{\"type\":\"response.output_text.delta\",\"delta\":}";
-
-        let error = consume(&mut state, &mut events, data).unwrap_err();
-
+        let data = r#"{"type":"response.output_text.delta","delta":}"#;
+        let error =
+            consume_event(data, &mut state, &mut |_| panic!("unexpected event")).unwrap_err();
         assert!(matches!(error, ProviderError::Protocol(_)));
         assert!(state.content.is_empty());
-        assert!(!state.terminal);
-        assert!(events.is_empty());
+        assert!(state.native_response.is_none());
+    }
+
+    #[test]
+    fn responses_replays_native_items_exactly() {
+        let native_items = vec![
+            serde_json::json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+            serde_json::json!({"type":"function_call","call_id":"call_1","name":"bash","arguments":"{}"}),
+        ];
+        let assistant = Message::assistant(
+            None,
+            None,
+            Some(vec![ToolCall {
+                id: "call_1".into(),
+                arguments: "{}".into(),
+            }]),
+            Some(NativeReplay {
+                provider_id: "test".into(),
+                endpoint: "https://api.test/v1/responses".into(),
+                model: "gpt-test".into(),
+                payload: NativeReplayPayload::ResponsesOutput(native_items.clone()),
+            }),
+        );
+        let messages = vec![
+            assistant,
+            Message::Tool {
+                content: "ok".into(),
+                attachments: Vec::new(),
+                tool_call_id: "call_1".into(),
+            },
+        ];
+        let matching = test_request(None, messages)
+            .json(ModelApi::Responses)
+            .unwrap();
+        assert_eq!(matching["input"][0], native_items[0]);
+        assert_eq!(matching["input"][1], native_items[1]);
+        assert_eq!(matching["input"][2]["type"], "function_call_output");
     }
 }

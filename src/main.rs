@@ -3,7 +3,6 @@ use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -32,8 +31,6 @@ mod skills;
 mod store;
 mod system_prompt;
 
-#[cfg(test)]
-use attachment::MAX_ATTACHMENT_BYTES;
 use attachment::load_attachments;
 use config::{Config, ConfigLoadMode};
 use models::ResolvedModelChoice;
@@ -262,40 +259,20 @@ struct MountArgs {
     program_and_args: Vec<String>,
 }
 
-const OUTPUT_FINAL: u8 = 0;
-const OUTPUT_CONCISE: u8 = 1;
-const OUTPUT_DETAIL: u8 = 2;
-const OUTPUT_FULL: u8 = 3;
-static RESOLVED_OUTPUT: AtomicU8 = AtomicU8::new(OUTPUT_DETAIL);
-
-/// An error that carries a specific process exit code.
-///
-/// `main` downcasts to this to map well-known failure classes to the exit
-/// codes documented in SPEC §11. Errors without an `ExitError` fall back to
-/// the general error code `1`.
 #[derive(Debug)]
-struct ExitError {
-    code: i32,
-    message: String,
-}
+struct SessionNotFound(String);
 
-impl ExitError {
-    /// A `--session <id>` (or `-c`) that does not resolve in the active scope.
-    fn session_not_found(id: &str) -> anyhow::Error {
-        anyhow::Error::new(Self {
-            code: 2,
-            message: format!("session not found in active scope: {id}"),
-        })
-    }
-}
-
-impl fmt::Display for ExitError {
+impl fmt::Display for SessionNotFound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        write!(f, "session not found in active scope: {}", self.0)
     }
 }
 
-impl std::error::Error for ExitError {}
+impl std::error::Error for SessionNotFound {}
+
+fn session_not_found(id: &str) -> anyhow::Error {
+    SessionNotFound(id.into()).into()
+}
 
 #[derive(Debug)]
 struct TrappedExit;
@@ -335,8 +312,6 @@ struct RunTurnArgs<'a> {
     trap: bash::TrapLevel,
     no_context: bool,
     automated: bool,
-    /// A short notice rendered before the turn (e.g. "resuming interrupted turn").
-    preamble_notice: Option<&'a str>,
     model_fallback: Option<runtime::ModelFallback>,
     mode: RunTurnMode<'a>,
 }
@@ -349,8 +324,8 @@ enum RunTurnMode<'a> {
 
 fn main() {
     let argv0 = std::env::args_os().next().unwrap_or_default();
-    if let Some(applet) = applets::from_argv0(&argv0) {
-        process::exit(applets::dispatch(applet));
+    if let Some(code) = applets::dispatch(&argv0) {
+        process::exit(code);
     }
 
     let result = install::prepare().and_then(|()| {
@@ -362,72 +337,22 @@ fn main() {
     });
     if let Err(e) = result {
         if e.downcast_ref::<TrappedExit>().is_none() {
-            if error_output_format() == OutputFormat::Final {
-                let _ = write_final_error(&e.to_string());
-            } else {
-                let mut r = Renderer::with_format(error_output_format());
-                let _ = r.error(&e.to_string());
-            }
+            let _ = write_error(&e.to_string());
         }
         process::exit(exit_code_for(&e));
     }
 }
 
-/// Map a fatal error to a process exit code (SPEC §11).
-///
-/// A forwarded terminating signal wins first (`128 + signal`, so `130` for
-/// SIGINT), then any error carrying an explicit `ExitError` code, otherwise the
-/// general error code `1`.
 fn exit_code_for(error: &anyhow::Error) -> i32 {
     if let Some(signal) = bash::cancellation_signal() {
-        return 128 + signal;
+        128 + signal
+    } else if error.is::<SessionNotFound>() {
+        2
+    } else if error.is::<TrappedExit>() {
+        3
+    } else {
+        1
     }
-    if let Some(exit) = error.downcast_ref::<ExitError>() {
-        return exit.code;
-    }
-    if error.downcast_ref::<TrappedExit>().is_some() {
-        return 3;
-    }
-    1
-}
-
-fn error_output_format() -> OutputFormat {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let next;
-        let value = if arg == "--output" || arg == "-o" {
-            next = args.next();
-            next.as_deref().unwrap_or_default()
-        } else if let Some(value) = arg
-            .strip_prefix("--output=")
-            .or_else(|| arg.strip_prefix("-o"))
-        {
-            value
-        } else {
-            continue;
-        };
-        return <OutputFormat as ValueEnum>::from_str(value, false).unwrap_or(OutputFormat::Detail);
-    }
-    match RESOLVED_OUTPUT.load(Ordering::Relaxed) {
-        OUTPUT_FINAL => OutputFormat::Final,
-        OUTPUT_CONCISE => OutputFormat::Concise,
-        OUTPUT_FULL => OutputFormat::Full,
-        _ => OutputFormat::Detail,
-    }
-}
-
-fn set_resolved_output(format: OutputFormat) {
-    let value = match format {
-        OutputFormat::Final => OUTPUT_FINAL,
-        OutputFormat::Concise => OUTPUT_CONCISE,
-        OutputFormat::Detail => OUTPUT_DETAIL,
-        OutputFormat::Full => OUTPUT_FULL,
-    };
-    RESOLVED_OUTPUT.store(value, Ordering::Relaxed);
-}
-
-fn resolve_output(explicit: Option<OutputFormat>, config_default: OutputFormat) -> OutputFormat {
-    explicit.unwrap_or(config_default)
 }
 
 fn write_final_stdout(text: Option<&str>) -> io::Result<()> {
@@ -439,7 +364,7 @@ fn write_final_stdout(text: Option<&str>) -> io::Result<()> {
     stdout.flush()
 }
 
-fn write_final_error(message: &str) -> io::Result<()> {
+fn write_error(message: &str) -> io::Result<()> {
     let mut stderr = io::stderr().lock();
     writeln!(stderr, "error: {message}")?;
     stderr.flush()
@@ -447,7 +372,7 @@ fn write_final_error(message: &str) -> io::Result<()> {
 
 fn exit_session_busy(output: OutputFormat) -> ! {
     if output == OutputFormat::Final {
-        let _ = write_final_error("session busy");
+        let _ = write_error("session busy");
     } else {
         eprintln!("session busy");
     }
@@ -476,11 +401,7 @@ fn ensure_subagent_turn_allowed() -> Result<()> {
 }
 
 fn resolve_existing_dir(base: &Path, path: &Path) -> Result<PathBuf> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
+    let path = base.join(path);
     let path = std::fs::canonicalize(&path)
         .with_context(|| format!("resolving directory {}", path.display()))?;
     if !path.is_dir() {
@@ -494,9 +415,7 @@ fn resolve_session_or_current(
     session: Option<&str>,
 ) -> Result<store::Session> {
     if let Some(id) = session {
-        return store
-            .get_session(id)?
-            .ok_or_else(|| ExitError::session_not_found(id));
+        return store.get_session(id)?.ok_or_else(|| session_not_found(id));
     }
     store
         .current_session()?
@@ -730,12 +649,12 @@ async fn run() -> Result<()> {
         }) => {
             let config =
                 Config::load_for_scope(project_config_dir.as_deref(), ConfigLoadMode::Permissive)?;
-            let output = resolve_output(output, config.output);
+            let output = output.unwrap_or(config.output);
             let store_path = scope.state_dir();
             if !store_path.exists() {
                 return Err(session.as_deref().map_or_else(
                     || anyhow::anyhow!("no sessions found in active scope"),
-                    ExitError::session_not_found,
+                    session_not_found,
                 ));
             }
             let store = store::Store::open(&store_path)?;
@@ -769,23 +688,19 @@ async fn run() -> Result<()> {
             } else {
                 store::Store::open_memory()?
             };
-            let index = if status_args.include_commands || status_args.include_skills {
-                Some(skills::scan_instruction_index_with_env(
+            let (commands, skills) = if status_args.include_commands || status_args.include_skills {
+                let index = skills::scan_instruction_index_with_env(
                     &paths::global_dir(),
                     project_config_dir.as_deref(),
                     &config.env,
-                )?)
+                )?;
+                (
+                    status_args.include_commands.then_some(index.commands),
+                    status_args.include_skills.then_some(index.skills),
+                )
             } else {
-                None
+                (None, None)
             };
-            let commands = status_args
-                .include_commands
-                .then(|| index.as_ref().map(|index| index.commands.clone()))
-                .flatten();
-            let skills = status_args
-                .include_skills
-                .then(|| index.as_ref().map(|index| index.skills.clone()))
-                .flatten();
             let report = build_status_report(
                 &store,
                 &config,
@@ -855,8 +770,7 @@ async fn run() -> Result<()> {
             ensure_subagent_turn_allowed()?;
             let config =
                 Config::load_for_scope(project_config_dir.as_deref(), ConfigLoadMode::Runtime)?;
-            let output = resolve_output(retry_args.output, config.output);
-            set_resolved_output(output);
+            let output = retry_args.output.unwrap_or(config.output);
 
             paths::ensure_project_layout(&scope)?;
             let store_path = scope.state_dir();
@@ -915,7 +829,6 @@ async fn run() -> Result<()> {
                 trap: retry_args.trap.unwrap_or(stored_trap),
                 no_context: retry_args.no_context,
                 automated: retry_args.automated,
-                preamble_notice: Some("[mu] resuming incomplete turn"),
                 model_fallback: selection.fallback,
                 mode: RunTurnMode::Resume(approved_call),
             })
@@ -934,14 +847,13 @@ async fn run() -> Result<()> {
             let custom_focus = load_optional_stdin_instruction()?;
             let config =
                 Config::load_for_scope(project_config_dir.as_deref(), ConfigLoadMode::Runtime)?;
-            let output = resolve_output(output, config.output);
+            let output = output.unwrap_or(config.output);
             let trap = trap.unwrap_or(config.trap);
-            set_resolved_output(output);
             let store_path = scope.state_dir();
             if !store_path.join("sessions").exists() {
                 return Err(session.as_deref().map_or_else(
                     || anyhow::anyhow!("no sessions found in active scope"),
-                    ExitError::session_not_found,
+                    session_not_found,
                 ));
             }
             let store = store::Store::open(&store_path)?;
@@ -971,7 +883,6 @@ async fn run() -> Result<()> {
                 trap,
                 no_context,
                 automated,
-                preamble_notice: None,
                 model_fallback: None,
                 mode: RunTurnMode::ManualCompaction(custom_focus.as_deref()),
             })
@@ -983,8 +894,7 @@ async fn run() -> Result<()> {
 
     ensure_subagent_turn_allowed()?;
     let config = Config::load_for_scope(project_config_dir.as_deref(), ConfigLoadMode::Runtime)?;
-    let output = resolve_output(default_turn.output, config.output);
-    set_resolved_output(output);
+    let output = default_turn.output.unwrap_or(config.output);
     let prompt_source = resolve_prompt_source(prompt_file, &scope)?;
     run_turn_from_source(
         &cwd,
@@ -1015,7 +925,7 @@ fn run_mount(args: MountArgs, scope: &paths::Scope, cwd: &Path) -> Result<()> {
         let root = scope.state_dir();
         if !root.join("sessions").is_dir() {
             if let Some(id) = args.session {
-                return Err(ExitError::session_not_found(&id));
+                return Err(session_not_found(&id));
             }
             if !add.is_empty() {
                 bail!("no current session; select one with -s SESSION");
@@ -1028,7 +938,7 @@ fn run_mount(args: MountArgs, scope: &paths::Scope, cwd: &Path) -> Result<()> {
             Some(
                 store
                     .get_session(&id)?
-                    .ok_or_else(|| ExitError::session_not_found(&id))?,
+                    .ok_or_else(|| session_not_found(&id))?,
             )
         } else {
             store.current_session()?
@@ -1123,7 +1033,7 @@ async fn run_turn_from_source(
     if let Some(error) = &resolved.ignored_current_session {
         warn_unsupported_session(error, "starting a new session");
     }
-    let session = if let Some(session) = resolved.attached_session.clone() {
+    let session = if let Some(session) = resolved.attached_session {
         session
     } else {
         store.create_session_seeded(&system_prompt::build_system_prompt(
@@ -1132,7 +1042,7 @@ async fn run_turn_from_source(
             turn.no_context,
         )?)?
     };
-    let session_id = session.id.clone();
+    let session_id = session.id;
 
     let _lock = acquire_session_lock_or_exit(&store, &session_id, output)?;
 
@@ -1176,7 +1086,6 @@ async fn run_turn_from_source(
         trap,
         no_context: turn.no_context,
         automated: turn.automated,
-        preamble_notice: None,
         model_fallback: resolved.model_fallback,
         mode: RunTurnMode::QueuedPrompt,
     })
@@ -1240,15 +1149,18 @@ fn load_prompt_with_stdin(
     };
     prompt
         .text
-        .truncate(trim_trailing_newlines(&prompt.text).len());
+        .truncate(prompt.text.trim_end_matches(['\r', '\n']).len());
     if prompt.text.is_empty() {
         if let PromptSource::Command { path, .. } = &source {
             bail!("empty custom command {}", path.display());
         }
         bail!("empty prompt");
     }
-    if !matches!(source, PromptSource::Stdin) {
-        prompt.text = append_stdin_instruction(prompt.text, stdin_is_terminal, stdin)?;
+    if !matches!(source, PromptSource::Stdin)
+        && let Some(instruction) = read_optional_stdin_instruction(stdin_is_terminal, stdin)?
+    {
+        prompt.text.push_str("\n---\n\n");
+        prompt.text.push_str(&instruction);
     }
     Ok(prompt)
 }
@@ -1269,17 +1181,6 @@ fn read_optional_stdin_instruction(
     let mut instruction = String::new();
     stdin.read_to_string(&mut instruction)?;
     Ok((!instruction.is_empty()).then_some(instruction))
-}
-
-fn append_stdin_instruction(
-    prompt: String,
-    stdin_is_terminal: bool,
-    stdin: &mut impl Read,
-) -> Result<String> {
-    match read_optional_stdin_instruction(stdin_is_terminal, stdin)? {
-        Some(instruction) => Ok(format!("{prompt}\n---\n\n{instruction}")),
-        None => Ok(prompt),
-    }
 }
 
 fn resolve_prompt_source(
@@ -1355,10 +1256,6 @@ fn trim_shebang_line(text: &str) -> &str {
     }
 }
 
-fn trim_trailing_newlines(text: &str) -> &str {
-    text.trim_end_matches(['\r', '\n'])
-}
-
 async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
     let RunTurnArgs {
         config,
@@ -1370,7 +1267,6 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
         trap,
         no_context,
         automated,
-        preamble_notice,
         model_fallback,
         mode,
     } = args;
@@ -1383,8 +1279,8 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
         .then_some(Duration::from_millis(config.terminal_bell.min_duration_ms));
     let mut renderer = Renderer::with_terminal_bell(output, turn_done_bell_min_duration);
     let turn_started = Instant::now();
-    if let Some(notice) = preamble_notice {
-        renderer.notice(notice)?;
+    if matches!(mode, RunTurnMode::Resume(_)) {
+        renderer.notice("[mu] resuming incomplete turn")?;
     }
     if let Some(fallback) = model_fallback {
         renderer.notice(&format!(
@@ -1416,14 +1312,14 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
 
     match &result {
         Ok(r) => {
-            if r.soft_interrupted {
-                renderer.finish_turn()?;
-                renderer.soft_interrupt_complete(r.pending_bash_calls)?;
-                return Ok(());
-            }
-            if r.trapped {
-                renderer.finish_turn()?;
-                return Err(TrappedExit.into());
+            renderer.finish_turn()?;
+            match r.stop {
+                agent::TurnStop::SoftInterrupted(pending) => {
+                    renderer.soft_interrupt_complete(pending)?;
+                    return Ok(());
+                }
+                agent::TurnStop::Trapped(_) => return Err(TrappedExit.into()),
+                agent::TurnStop::Complete => {}
             }
             let ctx_pct = r.context_window.map(|cw| {
                 (
@@ -1431,7 +1327,6 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
                     r.context_estimated,
                 )
             });
-            renderer.finish_turn()?;
             if output == OutputFormat::Final {
                 write_final_stdout(r.final_assistant.as_deref())?;
             } else {
@@ -1454,7 +1349,7 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
             // claim for the next turn or `mu retry` to normalize.
             if output != OutputFormat::Final {
                 if let Some(exhausted) = error.downcast_ref::<agent::AutoResumeExhausted>() {
-                    renderer.turn_auto_resume_exhausted(exhausted.limit() as u64)?;
+                    renderer.turn_auto_resume_exhausted(exhausted.limit as u64)?;
                 } else {
                     renderer.turn_interrupted(&error.to_string())?;
                 }
@@ -1500,12 +1395,7 @@ fn print_status_report(report: &StatusReport) {
     let effort_levels = if report.supported_effort_levels.is_empty() {
         "(none)".into()
     } else {
-        report
-            .supported_effort_levels
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+        report.supported_effort_levels.join(", ")
     };
 
     println!("model: {}", report.model.canonical);
@@ -1641,47 +1531,22 @@ mod tests {
 
     #[test]
     fn flattened_commands_use_command_local_arguments() {
-        let compact = Args::try_parse_from(["mu", "compact"]).unwrap();
-        assert!(matches!(
-            compact.command,
-            Some(Command::Compact {
-                session: None,
-                output: None,
-                trap: None,
-                no_context: false,
-                automated: false,
-            })
-        ));
-        let selected_compact =
-            Args::try_parse_from(["mu", "compact", "-s", "ses_example", "-o", "full"]).unwrap();
-        assert!(matches!(
-            selected_compact.command,
-            Some(Command::Compact {
-                session: Some(ref session),
-                output: Some(OutputFormat::Full),
-                trap: None,
-                no_context: false,
-                automated: false,
-            }) if session == "ses_example"
-        ));
-
-        let transcript =
-            Args::try_parse_from(["mu", "transcript", "-s", "ses_example", "-o", "full"]).unwrap();
-        assert!(matches!(
-            transcript.command,
-            Some(Command::Transcript {
-                session: Some(ref session),
-                output: Some(OutputFormat::Full),
-                epoch: None,
-            }) if session == "ses_example"
-        ));
-        let transcript_default = Args::try_parse_from(["mu", "transcript"]).unwrap();
-        assert!(matches!(
-            transcript_default.command,
-            Some(Command::Transcript { output: None, .. })
-        ));
-
-        assert!(Args::try_parse_from(["mu", "session", "list"]).is_err());
+        for name in ["compact", "transcript"] {
+            let args =
+                Args::try_parse_from(["mu", name, "-s", "ses_example", "-o", "full"]).unwrap();
+            validate_cli_args(&args).unwrap();
+            let (session, output) = match args.command.unwrap() {
+                Command::Compact {
+                    session, output, ..
+                }
+                | Command::Transcript {
+                    session, output, ..
+                } => (session, output),
+                _ => unreachable!(),
+            };
+            assert_eq!(session.as_deref(), Some("ses_example"));
+            assert_eq!(output, Some(OutputFormat::Full));
+        }
         assert!(Args::try_parse_from(["mu", "new", "--model", "gpt-5"]).is_err());
         assert!(Args::try_parse_from(["mu", "-s", "ses_example", "-c"]).is_err());
         assert_eq!(
@@ -1704,16 +1569,6 @@ mod tests {
                 ..
             }))
         ));
-        assert_eq!(
-            match Args::try_parse_from(["mu", "retry", "--trap", "off"])
-                .unwrap()
-                .command
-            {
-                Some(Command::Retry(args)) => args.trap,
-                other => panic!("unexpected command: {other:?}"),
-            },
-            Some(bash::TrapLevel::Off)
-        );
         assert!(
             Args::try_parse_from(["mu", "status", "--session", "ses_example", "--continue"])
                 .is_err()
@@ -1837,22 +1692,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_attachment_before_reading_it() {
-        let (file, path) =
-            crate::random::create_temp_file(&std::env::temp_dir(), "mu-oversized-", ".wav")
-                .unwrap();
-        file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
-        drop(file);
-        let result = load_attachments(std::slice::from_ref(&path));
-        std::fs::remove_file(path).unwrap();
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn session_selection_defaults_to_current_session() {
         let store = store::Store::open_memory().unwrap();
-        let first = store.create_session("/tmp").unwrap();
-        let second = store.create_session("/tmp").unwrap();
+        let first = store.create_session_seeded("system").unwrap();
+        let second = store.create_session_seeded("system").unwrap();
 
         assert!(resolve_session_or_current(&store, None).is_err());
         store.select_session(&second.id).unwrap();

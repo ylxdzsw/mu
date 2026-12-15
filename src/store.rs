@@ -57,7 +57,7 @@ pub(crate) struct ContextProjection {
     pub result_call_ids: HashMap<usize, i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SessionSummary {
     pub id: String,
     pub created_at: String,
@@ -261,6 +261,12 @@ pub struct RequestRecipe {
 }
 
 impl RequestRecipe {
+    const REGENERATED_FIELDS: [&'static str; 4] = ["input", "messages", "system", "tools"];
+
+    fn is_emergency(&self) -> bool {
+        self.input["compaction_attempt"] == "emergency"
+    }
+
     fn current_api(&self, origin: &ProviderOrigin) -> Option<ModelApi> {
         ModelApi::from_name(&origin.api).filter(|api| api.request_format() == self.format)
     }
@@ -399,22 +405,6 @@ enum Event {
     },
 }
 
-fn agent_compaction_attempt(event: &Event) -> Option<(&str, &str, Option<&str>)> {
-    match event {
-        Event::ProviderRequested {
-            turn_id,
-            exchange_id,
-            request_recipe,
-            ..
-        } => Some((
-            turn_id,
-            exchange_id,
-            request_recipe.input["compaction_attempt"].as_str(),
-        )),
-        _ => None,
-    }
-}
-
 fn true_value() -> bool {
     true
 }
@@ -437,6 +427,22 @@ enum Projection {
         native_replay: Option<NativeReplayPayload>,
         items: Vec<PersistedAssistantItem>,
     },
+}
+
+impl Projection {
+    fn has_complete_output(&self) -> bool {
+        let Self::Assistant {
+            context_output_complete,
+            native_replay,
+            items,
+            ..
+        } = self;
+        *context_output_complete
+            && (native_replay.is_some()
+                || !items
+                    .iter()
+                    .any(|item| matches!(item, PersistedAssistantItem::Reasoning { .. })))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,13 +592,65 @@ struct ManifestEntry {
 
 #[derive(Clone)]
 struct Journal {
-    meta: Meta,
+    session_id: String,
     events: Arc<Vec<EventLine>>,
+}
+
+struct BashClaim<'a> {
+    arguments: &'a str,
+    started: bool,
+    resolved: bool,
 }
 
 impl Journal {
     fn next_seq(&self) -> i64 {
         self.events.last().map_or(1, |line| line.seq + 1)
+    }
+
+    fn provider_request(&self, id: &str) -> Option<(i64, &ProviderOrigin, &RequestRecipe)> {
+        self.events.iter().rev().find_map(|line| match &line.event {
+            Event::ProviderRequested {
+                exchange_id,
+                origin,
+                request_recipe,
+                ..
+            } if exchange_id == id => Some((line.seq, origin, request_recipe)),
+            _ => None,
+        })
+    }
+
+    fn bash_calls(&self) -> impl Iterator<Item = (i64, &str, &str)> {
+        self.events
+            .iter()
+            .flat_map(|line| match &line.event {
+                Event::ProviderCompleted {
+                    projection: Projection::Assistant { items, .. },
+                    ..
+                } => items.as_slice(),
+                _ => &[],
+            })
+            .filter_map(PersistedAssistantItem::bash_call)
+    }
+
+    fn bash_claim(&self, id: i64) -> Option<BashClaim<'_>> {
+        let (_, _, arguments) = self.bash_calls().find(|call| call.0 == id)?;
+        let mut claim = BashClaim {
+            arguments,
+            started: false,
+            resolved: false,
+        };
+        for line in self.events.iter() {
+            match line.event {
+                Event::BashStarted { call_id } if call_id == id => claim.started = true,
+                Event::BashCompleted { call_id, .. } | Event::BashNotAttempted { call_id, .. }
+                    if call_id == id =>
+                {
+                    claim.resolved = true
+                }
+                _ => {}
+            }
+        }
+        Some(claim)
     }
 }
 
@@ -628,19 +686,15 @@ pub struct UnsupportedSessionVersion {
 
 impl std::fmt::Display for UnsupportedSessionVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(session_id) = &self.session_id {
-            write!(
-                f,
-                "session {session_id} uses journal version {}; this Mu supports version {}",
-                self.found, self.supported
-            )
-        } else {
-            write!(
-                f,
-                "session uses journal version {}; this Mu supports version {}",
-                self.found, self.supported
-            )
+        f.write_str("session")?;
+        if let Some(id) = &self.session_id {
+            write!(f, " {id}")?;
         }
+        write!(
+            f,
+            " uses journal version {}; this Mu supports version {}",
+            self.found, self.supported
+        )
     }
 }
 
@@ -653,7 +707,7 @@ impl Store {
         ensure_private_dir(&root.join("sessions"))?;
         ensure_private_dir(&root.join("objects"))?;
         let canonical = root.canonicalize()?;
-        let scope_key = hex(Sha256::digest(canonical.as_os_str().as_bytes()));
+        let scope_key = sha256_hex(canonical.as_os_str().as_bytes());
         let attachment_scope = crate::paths::runtime_dir()?.join(scope_key);
         ensure_private_dir(&attachment_scope)?;
         Ok(Self {
@@ -665,21 +719,10 @@ impl Store {
     }
 
     pub fn open_memory() -> Result<Self> {
-        let base = std::env::temp_dir();
-        for _ in 0..16 {
-            let suffix = hex(crate::random::random_bytes::<12>()?);
-            let root = base.join(format!("mu-store-{suffix}"));
-            match std::fs::create_dir(&root) {
-                Ok(()) => {
-                    let mut store = Self::open(&root)?;
-                    store.ephemeral = true;
-                    return Ok(store);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        bail!("could not create temporary session store")
+        let root = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-store-")?;
+        let mut store = Self::open(&root)?;
+        store.ephemeral = true;
+        Ok(store)
     }
 
     pub fn objects_dir(&self) -> PathBuf {
@@ -699,35 +742,18 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn create_session(&self, _cwd: &str) -> Result<Session> {
-        self.create_session_seeded("system prompt")
-    }
-
-    pub fn create_session_seeded(&self, system_prompt: &str) -> Result<Session> {
-        self.create_session_with(system_prompt, crate::random::session_id)
-    }
-
-    #[cfg(test)]
     pub fn set_session_version_for_test(&self, session_id: &str, version: u32) {
         let path = self.session_path(session_id);
         let text = std::fs::read_to_string(&path).unwrap();
         let (meta, events) = text.split_once('\n').unwrap();
         let mut meta: Value = serde_json::from_str(meta).unwrap();
         meta["version"] = version.into();
-        std::fs::write(
-            path,
-            format!("{}\n{events}", serde_json::to_string(&meta).unwrap()),
-        )
-        .unwrap();
+        std::fs::write(path, format!("{meta}\n{events}")).unwrap();
     }
 
-    fn create_session_with(
-        &self,
-        system_prompt: &str,
-        mut next_id: impl FnMut() -> Result<String>,
-    ) -> Result<Session> {
+    pub fn create_session_seeded(&self, system_prompt: &str) -> Result<Session> {
         for _ in 0..SESSION_ID_RETRIES {
-            let id = next_id()?;
+            let id = crate::random::session_id()?;
             let path = self.session_path(&id);
             let mut options = OpenOptions::new();
             options.read(true).write(true).create_new(true).mode(0o600);
@@ -737,7 +763,6 @@ impl Store {
                 Err(error) => return Err(error.into()),
             };
             file.lock()?;
-            let created_at = now();
             let meta = Meta {
                 kind: "meta".into(),
                 format: "mu-session".into(),
@@ -749,7 +774,7 @@ impl Store {
                 &mut file,
                 &EventLine {
                     seq: 1,
-                    at: created_at.clone(),
+                    at: now(),
                     event: Event::SystemPrompt {
                         content: system_prompt.to_string(),
                     },
@@ -769,14 +794,11 @@ impl Store {
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
-        let Some(journal) = self.load_optional(id)? else {
-            return Ok(None);
-        };
-        Ok(Some(self.project_session(&journal)?))
+        Ok(self.load_optional(id)?.as_ref().map(project_session))
     }
 
     pub fn mounts(&self, session_id: &str) -> Result<crate::mount::Mounts> {
-        self.with_journal(session_id, mounts_from_journal)
+        mounts_from_journal(&self.load(session_id)?)
     }
 
     pub fn register_mounts(&self, session_id: &str, mounts: &crate::mount::Mounts) -> Result<()> {
@@ -825,7 +847,7 @@ impl Store {
                     None => return Err(error),
                 },
             };
-            let session = self.project_session(&journal)?;
+            let session = project_session(&journal);
             let updated = activity_at(&journal).to_string();
             sessions.push((session, updated));
         }
@@ -838,7 +860,7 @@ impl Store {
         let Some(journal) = self.load_optional(id)? else {
             return Ok(None);
         };
-        let session = self.project_session(&journal)?;
+        let session = project_session(&journal);
         Ok(Some(SessionSummary {
             id: id.to_string(),
             created_at: journal
@@ -882,65 +904,50 @@ impl Store {
     }
 
     pub fn last_provider_tier(&self, session_id: &str) -> Result<Option<ProviderTier>> {
-        self.with_journal(session_id, |journal| {
-            let Some((exchange, response)) =
-                journal
-                    .events
-                    .iter()
-                    .rev()
-                    .find_map(|line| match &line.event {
-                        Event::ProviderCompleted {
-                            exchange_id,
-                            response_json,
-                            ..
-                        } => Some((exchange_id, response_json)),
-                        _ => None,
-                    })
-            else {
-                return Ok(None);
-            };
-            let (origin, recipe) = journal
+        let journal = self.load(session_id)?;
+        let Some((exchange, response)) =
+            journal
                 .events
                 .iter()
+                .rev()
                 .find_map(|line| match &line.event {
-                    Event::ProviderRequested {
+                    Event::ProviderCompleted {
                         exchange_id,
-                        origin,
-                        request_recipe,
+                        response_json,
                         ..
-                    } if exchange_id == exchange => Some((origin, request_recipe)),
+                    } => Some((exchange_id, response_json)),
                     _ => None,
                 })
-                .context("provider completion has no request")?;
-            let response: Option<Value> = response
-                .as_ref()
-                .map(|object| {
-                    serde_json::from_slice(&self.read_object(object)?)
-                        .context("reading provider response tier")
-                })
-                .transpose()?;
-            Ok(Some(ProviderTier {
-                model: origin.canonical_model_ref.clone(),
-                requested: recipe
-                    .envelope
-                    .get("service_tier")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                actual: crate::provider::reported_service_tier(response.as_ref())
-                    .map(str::to_owned),
-            }))
-        })
+        else {
+            return Ok(None);
+        };
+        let (_, origin, recipe) = journal
+            .provider_request(exchange)
+            .context("provider completion has no request")?;
+        let response: Option<Value> = response
+            .as_ref()
+            .map(|object| {
+                serde_json::from_slice(&self.read_object(object)?)
+                    .context("reading provider response tier")
+            })
+            .transpose()?;
+        Ok(Some(ProviderTier {
+            model: origin.canonical_model_ref.clone(),
+            requested: recipe
+                .envelope
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            actual: crate::provider::reported_service_tier(response.as_ref()).map(str::to_owned),
+        }))
     }
 
     pub fn select_session(&self, session_id: &str) -> Result<()> {
-        if !valid_session_id(session_id) {
-            bail!("session not found: {session_id}")
-        }
-        if !self.session_path(session_id).is_file() {
+        if !valid_session_id(session_id) || !self.session_path(session_id).is_file() {
             bail!("session not found: {session_id}")
         }
         for _ in 0..SESSION_ID_RETRIES {
-            let suffix = hex(crate::random::random_bytes::<8>()?);
+            let suffix = crate::random::random_hex::<8>()?;
             let temporary = self.root.join(format!(".current-session.{suffix}"));
             match std::os::unix::fs::symlink(
                 Path::new("sessions").join(format!("{session_id}.jsonl")),
@@ -966,22 +973,69 @@ impl Store {
         model_id: &str,
         mut provider_has_model: impl FnMut(&str) -> bool,
     ) -> Result<Option<String>> {
-        self.with_journal(session_id, |journal| {
-            Ok(journal.events.iter().rev().find_map(|line| {
-                let Event::ProviderRequested { origin, .. } = &line.event else {
-                    return None;
-                };
-                let floating_provider = origin
-                    .canonical_model_ref
-                    .strip_prefix('(')
-                    .and_then(|reference| reference.split_once(")/"))
-                    .map(|(provider_id, _)| provider_id);
-                (floating_provider == Some(origin.provider_id.as_str())
-                    && origin.wire_model == model_id
-                    && provider_has_model(&origin.provider_id))
-                .then(|| origin.provider_id.clone())
-            }))
+        let journal = self.load(session_id)?;
+        Ok(journal.events.iter().rev().find_map(|line| {
+            let Event::ProviderRequested { origin, .. } = &line.event else {
+                return None;
+            };
+            let floating_provider = origin
+                .canonical_model_ref
+                .strip_prefix('(')
+                .and_then(|reference| reference.split_once(")/"))
+                .map(|(provider_id, _)| provider_id);
+            (floating_provider == Some(origin.provider_id.as_str())
+                && origin.wire_model == model_id
+                && provider_has_model(&origin.provider_id))
+            .then(|| origin.provider_id.clone())
+        }))
+    }
+
+    #[cfg(test)]
+    fn test_request(&self, session_id: &str, model: &str) -> Result<Request> {
+        let (provider_id, wire_model) = model.split_once('/').unwrap_or(("test", model));
+        let provider_id = provider_id
+            .strip_prefix('(')
+            .and_then(|provider_id| provider_id.strip_suffix(')'))
+            .unwrap_or(provider_id);
+        let (wire_model, processing) = crate::models::split_processing(wire_model)?;
+        let (wire_model, effort) = wire_model
+            .split_once(':')
+            .map_or((wire_model, None), |(model, effort)| (model, Some(effort)));
+        Ok(Request {
+            model: ResolvedModelRef {
+                canonical: model.to_string(),
+                provider_id: provider_id.to_string(),
+                model_id: wire_model.to_string(),
+                effort: effort.map(str::to_string),
+                processing: processing.map(str::to_owned),
+            },
+            cache_key: None,
+            messages: self.load_context_messages(session_id)?,
         })
+    }
+
+    #[cfg(test)]
+    fn record_request(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        api: ModelApi,
+        request: &Request,
+        native: &Value,
+    ) -> Result<String> {
+        let recipe = self.request_recipe(
+            api.request_format(),
+            native,
+            serde_json::json!({
+                "native_replay_origins": native_replay_origins(&request.messages),
+            }),
+        )?;
+        self.start_provider_request(
+            session_id,
+            turn_id,
+            test_origin(&request.model, api),
+            recipe,
+        )
     }
 
     #[cfg(test)]
@@ -996,45 +1050,14 @@ impl Store {
             Ok(turn_id) => turn_id,
             Err(_) => self.start_turn(session_id, "/tmp", None, &"test".into())?,
         };
-        let (provider_id, wire_model) = model.split_once('/').unwrap_or(("test", model));
-        let provider_id = provider_id
-            .strip_prefix('(')
-            .and_then(|provider_id| provider_id.strip_suffix(')'))
-            .unwrap_or(provider_id);
-        let (wire_model, processing) = crate::models::split_processing(wire_model)?;
-        let (wire_model, effort) = wire_model
-            .split_once(':')
-            .map_or((wire_model, None), |(model, effort)| (model, Some(effort)));
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: model.to_string(),
-                provider_id: provider_id.to_string(),
-                model_id: wire_model.to_string(),
-                effort: effort.map(str::to_string),
-                processing: processing.map(str::to_owned),
-            },
-            cache_key: None,
-            messages: self.load_context_messages(session_id)?,
-        };
+        let request = self.test_request(session_id, model)?;
         let native = request.json(ModelApi::ChatCompletions)?;
-        let exchange_id = self.start_provider_request(
+        let exchange_id = self.record_request(
             session_id,
             &turn_id,
-            ProviderOrigin {
-                canonical_model_ref: model.to_string(),
-                provider_id: provider_id.to_string(),
-                api: ModelApi::ChatCompletions.name().into(),
-                endpoint: "http://localhost/chat/completions".into(),
-                wire_model: wire_model.to_string(),
-                effort: effort.map(str::to_string),
-            },
-            self.request_recipe(
-                ModelApi::ChatCompletions.request_format(),
-                &native,
-                serde_json::json!({
-                    "native_replay_origins": native_replay_origins(&request.messages),
-                }),
-            )?,
+            ModelApi::ChatCompletions,
+            &request,
+            &native,
         )?;
         if outcome == "completed" {
             self.complete_assistant_exchange(
@@ -1066,35 +1089,26 @@ impl Store {
     // Recovery and read-only projections.
     pub fn is_session_clean(&self, session_id: &str) -> Result<bool> {
         let journal = self.load(session_id)?;
-        if self.pending_compaction(session_id)?.is_some() {
-            return Ok(false);
-        }
-        let Some((turn_seq, initially_complete)) =
-            journal
-                .events
-                .iter()
-                .rev()
-                .find_map(|line| match &line.event {
-                    Event::PromptMaterialized { .. } | Event::CompactionStarted { .. } => {
-                        Some((line.seq, false))
-                    }
-                    Event::CompactionApplied { .. } => Some((
-                        line.seq,
-                        compaction_start_before(&journal, line.seq.saturating_sub(1)).is_some_and(
-                            |(_, _, compaction)| compaction.mode == CompactionMode::AwaitUser,
-                        ),
-                    )),
-                    _ => None,
-                })
-        else {
+        let Some(boundary) = journal.events.iter().rfind(|line| {
+            matches!(
+                line.event,
+                Event::PromptMaterialized { .. }
+                    | Event::CompactionStarted { .. }
+                    | Event::CompactionApplied { .. }
+            )
+        }) else {
             return Ok(true);
         };
+        let mut complete = match boundary.event {
+            Event::CompactionStarted { .. } => return Ok(false),
+            Event::CompactionApplied { .. } => {
+                continuation_turn_id(&journal, boundary.seq).is_none()
+            }
+            _ => false,
+        };
         let mut calls = HashSet::new();
-        let mut results = HashSet::new();
         let mut requested = HashSet::new();
-        let mut terminal = HashSet::new();
-        let mut complete = initially_complete;
-        for line in journal.events.iter().filter(|line| line.seq > turn_seq) {
+        for line in &journal.events[boundary.seq as usize..] {
             match &line.event {
                 Event::ProviderRequested { exchange_id, .. } => {
                     requested.insert(exchange_id.as_str());
@@ -1107,7 +1121,7 @@ impl Store {
                         },
                     ..
                 } => {
-                    terminal.insert(exchange_id.as_str());
+                    requested.remove(exchange_id.as_str());
                     calls.extend(
                         items
                             .iter()
@@ -1116,16 +1130,16 @@ impl Store {
                     complete = assistant_turn_state(*resumable, items) == "complete";
                 }
                 Event::BashCompleted { call_id, .. } | Event::BashNotAttempted { call_id, .. } => {
-                    results.insert(*call_id);
+                    calls.remove(call_id);
                 }
                 Event::ProviderFailed { exchange_id, .. }
                 | Event::ProviderInterrupted { exchange_id } => {
-                    terminal.insert(exchange_id.as_str());
+                    requested.remove(exchange_id.as_str());
                 }
                 _ => {}
             }
         }
-        Ok(complete && calls.is_subset(&results) && requested.is_subset(&terminal))
+        Ok(complete && calls.is_empty() && requested.is_empty())
     }
 
     pub fn resume_reminder_needed(&self, session_id: &str) -> Result<bool> {
@@ -1133,23 +1147,27 @@ impl Store {
         let Some(turn_id) = latest_active_turn_id(&journal) else {
             return Ok(false);
         };
-        let exchange_turns = provider_exchange_turns(&journal);
-        let resumable = journal
-            .events
-            .iter()
-            .rev()
-            .find_map(|line| match &line.event {
+        let mut requests = HashSet::new();
+        let mut reminder = false;
+        for line in journal.events.iter() {
+            match &line.event {
+                Event::ProviderRequested {
+                    exchange_id,
+                    turn_id: id,
+                    ..
+                } if id == &turn_id => {
+                    requests.insert(exchange_id);
+                    reminder = false;
+                }
                 Event::ProviderCompleted {
                     exchange_id,
                     projection: Projection::Assistant { resumable, .. },
                     ..
-                } if exchange_turns.get(exchange_id.as_str()) == Some(&turn_id) => {
-                    Some((line.seq, *resumable))
-                }
-                _ => None,
-            });
-        Ok(resumable
-            .is_some_and(|(seq, resume)| resume && !resume_was_requested(&journal, &turn_id, seq)))
+                } if requests.contains(exchange_id) => reminder = *resumable,
+                _ => {}
+            }
+        }
+        Ok(reminder)
     }
 
     pub fn recover_interrupted_tail_for_retry(&self, session_id: &str) -> Result<usize> {
@@ -1175,8 +1193,7 @@ impl Store {
     ) -> Result<usize> {
         self.recover_unmatched_provider_requests(session_id)?;
         let pending = self.pending_bash_calls(session_id)?;
-        let mut resolved = 0;
-        for call in pending {
+        for call in &pending {
             if call.attempts == 0 {
                 let output = match reason {
                     BashNotAttemptedReason::Superseded => SUPERSEDED_TOOL_RESULT,
@@ -1189,56 +1206,50 @@ impl Store {
             } else {
                 self.append_interrupted_bash_result(session_id, call.call_id)?;
             }
-            resolved += 1;
         }
-        Ok(resolved)
+        Ok(pending.len())
     }
 
-    fn recover_unmatched_provider_requests(&self, session_id: &str) -> Result<usize> {
-        let journal = self.load(session_id)?;
-        let mut terminal = HashSet::new();
-        let mut requested = Vec::new();
-        for line in journal.events.iter() {
-            match &line.event {
-                Event::ProviderRequested { exchange_id, .. } => {
-                    requested.push(exchange_id.clone());
+    fn recover_unmatched_provider_requests(&self, session_id: &str) -> Result<()> {
+        self.with_writer(session_id, |locked| {
+            let mut terminal = HashSet::new();
+            let mut pending = Vec::new();
+            for line in locked.journal.events.iter().rev() {
+                match &line.event {
+                    Event::ProviderCompleted { exchange_id, .. }
+                    | Event::ProviderFailed { exchange_id, .. }
+                    | Event::ProviderInterrupted { exchange_id } => {
+                        terminal.insert(exchange_id);
+                    }
+                    Event::ProviderRequested { exchange_id, .. }
+                        if !terminal.contains(exchange_id) =>
+                    {
+                        pending.push(exchange_id.clone());
+                    }
+                    _ => {}
                 }
-                Event::ProviderCompleted { exchange_id, .. }
-                | Event::ProviderFailed { exchange_id, .. }
-                | Event::ProviderInterrupted { exchange_id } => {
-                    terminal.insert(exchange_id.clone());
-                }
-                _ => {}
             }
-        }
-        let mut normalized = 0;
-        for exchange_id in requested
-            .into_iter()
-            .filter(|exchange_id| !terminal.contains(exchange_id))
-        {
-            self.append(session_id, Event::ProviderInterrupted { exchange_id })?;
-            normalized += 1;
-        }
-        Ok(normalized)
+            for exchange_id in pending.into_iter().rev() {
+                Self::append_locked(locked, Event::ProviderInterrupted { exchange_id })?;
+            }
+            Ok(())
+        })
     }
 
-    fn append_interrupted_bash_result(&self, session_id: &str, call_id: i64) -> Result<i64> {
-        let seq = self.append(
+    fn append_interrupted_bash_result(&self, session_id: &str, call_id: i64) -> Result<()> {
+        self.persist_bash_result(
             session_id,
-            Event::BashCompleted {
-                call_id,
-                outcome: "interrupted".into(),
-                output: INTERRUPTED_TOOL_RESULT.to_string(),
+            BashResultRecord {
+                bash_call_id: call_id,
+                outcome: "interrupted",
                 exit_code: None,
                 duration_ms: None,
-                attachments: Vec::new(),
-                mounts: Default::default(),
+                mounts: &Default::default(),
             },
+            INTERRUPTED_TOOL_RESULT,
+            &[],
         )?;
-        if let Ok((manifest, _)) = self.attachment_paths(session_id) {
-            let _ = cleanup_bash_attachments(&manifest, call_id);
-        }
-        Ok(seq)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1255,37 +1266,6 @@ impl Store {
         let prompts = queued_prompt_records(&journal);
         let mut results = HashMap::new();
         let mut turn_models = HashMap::new();
-        let turn_epochs = journal
-            .events
-            .iter()
-            .filter_map(|line| match &line.event {
-                Event::CompactionApplied { .. } => continuation_turn_id(&journal, line.seq)
-                    .map(|turn_id| (turn_id, context_epoch(&journal, line.seq))),
-                event => project_turn(event, &prompts).map(|turn| {
-                    (
-                        turn.turn_id.to_string(),
-                        context_epoch(&journal, line.seq.saturating_sub(1)),
-                    )
-                }),
-            })
-            .collect::<HashMap<_, _>>();
-        let compaction_metadata = journal
-            .events
-            .iter()
-            .filter_map(|line| {
-                let turn = project_turn(&line.event, &prompts)?;
-                turn.compaction.map(|compaction| (turn.turn_id, compaction))
-            })
-            .collect::<HashMap<_, _>>();
-        let exchange_turns = provider_exchange_turns(&journal);
-        let exchange_attempts = journal
-            .events
-            .iter()
-            .filter_map(|line| {
-                agent_compaction_attempt(&line.event)
-                    .map(|(_, exchange_id, attempt)| (exchange_id, attempt))
-            })
-            .collect::<HashMap<_, _>>();
         for line in journal.events.iter() {
             match &line.event {
                 Event::BashCompleted {
@@ -1324,13 +1304,16 @@ impl Store {
                 } => {
                     turn_models
                         .entry(turn_id.as_str())
-                        .or_insert_with(|| origin.canonical_model_ref.clone());
+                        .or_insert(&origin.canonical_model_ref);
                 }
                 _ => {}
             }
         }
 
         let mut events = Vec::new();
+        let mut epoch = 0;
+        let mut pending = None;
+        let mut exchanges = HashMap::new();
         let mut remembered_model = None;
         let mut seen_turn = false;
         for line in journal.events.iter() {
@@ -1338,7 +1321,7 @@ impl Store {
                 event @ (Event::PromptMaterialized { .. } | Event::CompactionStarted { .. }) => {
                     let turn = project_turn(event, &prompts)
                         .context("turn references an unknown queued prompt")?;
-                    let epoch = context_epoch(&journal, line.seq.saturating_sub(1));
+                    pending = turn.compaction.map(|compaction| (line, compaction));
                     if selected_epoch.is_some_and(|selected| selected != epoch) {
                         continue;
                     }
@@ -1373,15 +1356,28 @@ impl Store {
                         cwd: turn.cwd.to_string(),
                         model: turn_models
                             .get(turn.turn_id)
-                            .cloned()
-                            .or_else(|| remembered_model.clone()),
+                            .copied()
+                            .or(remembered_model)
+                            .cloned(),
                         context,
                         internal: turn.compaction.is_some(),
                     });
                     seen_turn = true;
                 }
-                Event::ProviderRequested { origin, .. } => {
-                    remembered_model = Some(origin.canonical_model_ref.clone());
+                Event::ProviderRequested {
+                    exchange_id,
+                    origin,
+                    request_recipe,
+                    ..
+                } => {
+                    remembered_model = Some(&origin.canonical_model_ref);
+                    // A terminal event belongs to the epoch and compaction of its request.
+                    if selected_epoch.is_none_or(|selected| selected == epoch) {
+                        exchanges.insert(
+                            exchange_id,
+                            (pending.map(|(_, c)| c), request_recipe.is_emergency()),
+                        );
+                    }
                 }
                 Event::ProviderCompleted {
                     exchange_id,
@@ -1391,11 +1387,9 @@ impl Store {
                         },
                     ..
                 } => {
-                    let turn_id = exchange_turns.get(exchange_id.as_str()).map(String::as_str);
-                    let epoch = turn_id.and_then(|turn_id| turn_epochs.get(turn_id).copied());
-                    if selected_epoch.is_some_and(|selected| epoch != Some(selected)) {
+                    let Some((compaction, _)) = exchanges.get(exchange_id) else {
                         continue;
-                    }
+                    };
                     events.push(TranscriptEvent::Assistant {
                         turn_state: assistant_turn_state(*resumable, items).into(),
                         items: items
@@ -1411,12 +1405,11 @@ impl Store {
                                     call_id, arguments, ..
                                 } => TranscriptAssistantItem::BashCall {
                                     arguments: arguments.clone(),
-                                    result: results.get(call_id).cloned(),
+                                    result: results.remove(call_id),
                                 },
                             })
                             .collect(),
-                        internal: turn_id
-                            .is_some_and(|turn_id| compaction_metadata.contains_key(turn_id)),
+                        internal: compaction.is_some(),
                     });
                 }
                 Event::ProviderFailed {
@@ -1424,47 +1417,38 @@ impl Store {
                     error_class,
                     ..
                 } if matches!(error_class.as_str(), "context_length" | "request_too_large")
-                    && exchange_attempts.get(exchange_id.as_str()).copied()
-                        != Some(Some("emergency")) =>
+                    && let Some((Some(compaction), false)) = exchanges.get(exchange_id) =>
                 {
-                    let turn_id = exchange_turns.get(exchange_id.as_str()).map(String::as_str);
-                    let epoch = turn_id.and_then(|turn_id| turn_epochs.get(turn_id).copied());
-                    if selected_epoch.is_some_and(|selected| epoch != Some(selected)) {
-                        continue;
-                    }
-                    if let Some(compaction) =
-                        turn_id.and_then(|turn_id| compaction_metadata.get(turn_id).copied())
-                    {
-                        events.push(TranscriptEvent::CompactionTriggered {
-                            trigger: CompactionTrigger::Emergency,
-                            context_tokens: compaction.before_context_tokens,
-                            context_window: compaction.before_context_window,
-                            reason: Some(format!(
-                                "compaction request exceeded provider limit ({error_class})"
-                            )),
-                        });
-                    }
+                    events.push(TranscriptEvent::CompactionTriggered {
+                        trigger: CompactionTrigger::Emergency,
+                        context_tokens: compaction.before_context_tokens,
+                        context_window: compaction.before_context_window,
+                        reason: Some(format!(
+                            "compaction request exceeded provider limit ({error_class})"
+                        )),
+                    });
                 }
                 Event::CompactionApplied {
                     after_context_tokens_estimate,
                     after_context_window,
                     ..
                 } => {
-                    let (start, _, compaction) =
-                        compaction_start_before(&journal, line.seq.saturating_sub(1))
-                            .context("compaction application has no start")?;
-                    let from_epoch = context_epoch(&journal, line.seq.saturating_sub(1));
+                    let (start, compaction) = pending
+                        .take()
+                        .context("compaction application has no start")?;
+                    let from_epoch = epoch;
+                    epoch += 1;
                     if selected_epoch.is_some_and(|selected| selected != from_epoch) {
                         continue;
                     }
                     events.push(TranscriptEvent::CompactionApplied {
                         from_epoch,
-                        to_epoch: from_epoch.saturating_add(1),
+                        to_epoch: epoch,
                         before_context_tokens: compaction.before_context_tokens,
                         before_context_window: compaction.before_context_window,
                         after_context_tokens_estimate: *after_context_tokens_estimate,
                         after_context_window: *after_context_window,
-                        elapsed_ms: elapsed_ms_between(&journal, start.seq, line.seq),
+                        elapsed_ms: elapsed_ms_between(start, line),
                     });
                 }
                 _ => {}
@@ -1517,22 +1501,24 @@ impl Store {
         session_id: &str,
         start: CompactionStart<'_>,
     ) -> Result<String> {
-        let turn_id = format!("t{}", self.next_seq(session_id)?);
-        let prompt = self.persist_user_content(start.prompt)?;
-        self.append(
-            session_id,
-            Event::CompactionStarted {
-                turn_id: turn_id.clone(),
-                cwd: start.cwd.to_string(),
-                prompt,
-                trap: start.trap,
-                trigger: start.trigger,
-                mode: start.mode,
-                before_context_tokens: start.before_context_tokens,
-                before_context_window: start.before_context_window,
-            },
-        )?;
-        Ok(turn_id)
+        self.with_writer(session_id, |locked| {
+            let turn_id = format!("t{}", locked.journal.next_seq());
+            let prompt = self.persist_user_content(start.prompt)?;
+            Self::append_locked(
+                locked,
+                Event::CompactionStarted {
+                    turn_id: turn_id.clone(),
+                    cwd: start.cwd.to_string(),
+                    prompt,
+                    trap: start.trap,
+                    trigger: start.trigger,
+                    mode: start.mode,
+                    before_context_tokens: start.before_context_tokens,
+                    before_context_window: start.before_context_window,
+                },
+            )?;
+            Ok(turn_id)
+        })
     }
 
     pub fn queue_prompt(
@@ -1543,49 +1529,48 @@ impl Store {
         prompt: &UserContent,
         trap: crate::bash::TrapLevel,
     ) -> Result<String> {
-        let prompt_id = self.with_journal(session_id, |journal| {
+        self.with_writer(session_id, |locked| {
+            let journal = &locked.journal;
             if compaction_start_before(journal, i64::MAX).is_some() {
                 bail!("session compaction is incomplete; run `mu retry -s {session_id}`")
             }
             if queued_prompt(journal).is_some() {
                 bail!("session already has a queued prompt; run `mu retry -s {session_id}`")
             }
-            Ok(format!("q{}", journal.next_seq()))
-        })?;
-        self.append(
-            session_id,
-            Event::PromptQueued {
-                prompt_id: prompt_id.clone(),
-                cwd: cwd.to_string(),
-                trap,
-                git_worktree_root: git_worktree_root.map(str::to_string),
-                prompt: self.persist_user_content(prompt)?,
-            },
-        )?;
-        Ok(prompt_id)
+            let prompt_id = format!("q{}", journal.next_seq());
+            Self::append_locked(
+                locked,
+                Event::PromptQueued {
+                    prompt_id: prompt_id.clone(),
+                    cwd: cwd.to_string(),
+                    trap,
+                    git_worktree_root: git_worktree_root.map(str::to_string),
+                    prompt: self.persist_user_content(prompt)?,
+                },
+            )?;
+            Ok(prompt_id)
+        })
     }
 
     pub fn queued_prompt(&self, session_id: &str) -> Result<Option<QueuedPrompt>> {
         let journal = self.load(session_id)?;
-        Ok(queued_prompt(&journal).map(|(line, _, _)| QueuedPrompt {
+        Ok(queued_prompt(&journal).map(|(line, _)| QueuedPrompt {
             epoch: context_epoch(&journal, line.seq.saturating_sub(1)),
         }))
     }
 
     pub fn pending_trap_level(&self, session_id: &str) -> Result<crate::bash::TrapLevel> {
         let journal = self.load(session_id)?;
-        let prompts = queued_prompt_records(&journal);
+        let mut queued = None;
         let mut active = None;
         let mut compaction_mode = None;
         for line in journal.events.iter() {
-            match &line.event {
-                Event::PromptMaterialized { .. } => {
-                    active = project_turn(&line.event, &prompts).map(|turn| turn.trap);
-                    compaction_mode = None;
-                }
-                Event::CompactionStarted { mode, .. } => {
-                    active = project_turn(&line.event, &prompts).map(|turn| turn.trap);
-                    compaction_mode = Some(mode.to_owned());
+            match line.event {
+                Event::PromptQueued { trap, .. } => queued = Some(trap),
+                Event::PromptMaterialized { .. } => active = queued.take(),
+                Event::CompactionStarted { trap, mode, .. } => {
+                    active = Some(trap);
+                    compaction_mode = Some(mode);
                 }
                 Event::CompactionApplied { .. } => {
                     if compaction_mode == Some(CompactionMode::AwaitUser) {
@@ -1599,97 +1584,88 @@ impl Store {
         if compaction_mode.is_some() {
             return active.context("pending compaction has no turn policy");
         }
-        if let Some((_, _, trap)) = queued_prompt(&journal) {
-            return Ok(trap);
-        }
-        active.context("session has no pending turn policy")
+        queued
+            .or(active)
+            .context("session has no pending turn policy")
     }
 
     pub fn materialize_queued_prompt(&self, session_id: &str) -> Result<Option<String>> {
-        let queued = self.with_journal(session_id, |journal| {
-            Ok(queued_prompt(journal).map(|(_, prompt_id, _)| {
-                (prompt_id.to_string(), format!("t{}", journal.next_seq()))
-            }))
-        })?;
-        let Some((prompt_id, turn_id)) = queued else {
-            return Ok(None);
-        };
-        self.append(
-            session_id,
-            Event::PromptMaterialized {
-                prompt_id,
-                turn_id: turn_id.clone(),
-            },
-        )?;
-        Ok(Some(turn_id))
+        self.with_writer(session_id, |locked| {
+            let Some((_, prompt_id)) = queued_prompt(&locked.journal) else {
+                return Ok(None);
+            };
+            let turn_id = format!("t{}", locked.journal.next_seq());
+            Self::append_locked(
+                locked,
+                Event::PromptMaterialized {
+                    prompt_id: prompt_id.to_string(),
+                    turn_id: turn_id.clone(),
+                },
+            )?;
+            Ok(Some(turn_id))
+        })
     }
 
     pub fn context_epoch(&self, session_id: &str) -> Result<u64> {
-        self.with_journal(session_id, |journal| Ok(context_epoch(journal, i64::MAX)))
+        Ok(context_epoch(&self.load(session_id)?, i64::MAX))
     }
 
     pub fn has_user_turn(&self, session_id: &str) -> Result<bool> {
-        self.with_journal(session_id, |journal| {
-            Ok(journal
-                .events
-                .iter()
-                .any(|line| matches!(&line.event, Event::PromptMaterialized { .. })))
-        })
+        let journal = self.load(session_id)?;
+        Ok(journal
+            .events
+            .iter()
+            .any(|line| matches!(&line.event, Event::PromptMaterialized { .. })))
     }
 
     pub fn pending_compaction(&self, session_id: &str) -> Result<Option<PendingCompaction>> {
-        self.with_journal(session_id, |journal| {
-            Ok(
-                compaction_start_before(journal, i64::MAX).map(|(line, turn_id, compaction)| {
-                    PendingCompaction {
-                        turn_id: turn_id.to_string(),
-                        trigger: compaction.trigger,
-                        mode: compaction.mode,
-                        from_epoch: context_epoch(journal, line.seq.saturating_sub(1)),
-                        started_at: line.at.clone(),
-                        before_context_tokens: compaction.before_context_tokens,
-                        before_context_window: compaction.before_context_window,
-                    }
-                }),
-            )
-        })
+        let journal = self.load(session_id)?;
+        Ok(
+            compaction_start_before(&journal, i64::MAX).map(|(line, turn_id, compaction)| {
+                PendingCompaction {
+                    turn_id: turn_id.to_string(),
+                    trigger: compaction.trigger,
+                    mode: compaction.mode,
+                    from_epoch: context_epoch(&journal, line.seq.saturating_sub(1)),
+                    started_at: line.at.clone(),
+                    before_context_tokens: compaction.before_context_tokens,
+                    before_context_window: compaction.before_context_window,
+                }
+            }),
+        )
     }
 
     pub fn pending_compaction_is_emergency(&self, session_id: &str, turn_id: &str) -> Result<bool> {
-        self.with_journal(session_id, |journal| {
-            let exchanges = journal
-                .events
-                .iter()
-                .filter_map(|line| {
-                    agent_compaction_attempt(&line.event).and_then(
-                        |(request_turn, exchange_id, attempt)| {
-                            (request_turn == turn_id).then_some((exchange_id, attempt))
-                        },
-                    )
-                })
-                .collect::<HashMap<_, _>>();
-            Ok(journal
-                .events
-                .iter()
-                .rev()
-                .find_map(|line| match &line.event {
-                    Event::ProviderFailed {
-                        exchange_id,
-                        error_class,
-                        ..
-                    } if exchanges.contains_key(exchange_id.as_str()) => Some(
-                        matches!(error_class.as_str(), "context_length" | "request_too_large")
-                            || exchanges[exchange_id.as_str()] == Some("emergency"),
-                    ),
-                    Event::ProviderCompleted { exchange_id, .. }
-                        if exchanges.contains_key(exchange_id.as_str()) =>
-                    {
-                        Some(exchanges[exchange_id.as_str()] == Some("emergency"))
-                    }
-                    _ => None,
-                })
-                .unwrap_or(false))
-        })
+        let journal = self.load(session_id)?;
+        let mut requests = HashMap::new();
+        let mut emergency = false;
+        for line in journal.events.iter() {
+            match &line.event {
+                Event::ProviderRequested {
+                    exchange_id,
+                    turn_id: id,
+                    request_recipe,
+                    ..
+                } if id == turn_id => {
+                    requests.insert(exchange_id, request_recipe.is_emergency());
+                }
+                Event::ProviderFailed {
+                    exchange_id,
+                    error_class,
+                    ..
+                } if let Some(attempt) = requests.get(exchange_id) => {
+                    emergency = *attempt
+                        || matches!(error_class.as_str(), "context_length" | "request_too_large");
+                }
+                Event::ProviderCompleted { exchange_id, .. }
+                    if let Some(attempt) = requests.get(exchange_id) =>
+                {
+                    emergency = *attempt;
+                }
+                _ => {}
+            }
+        }
+        Ok(emergency)
     }
 
     pub fn pending_compaction_summary(
@@ -1697,9 +1673,8 @@ impl Store {
         session_id: &str,
         turn_id: &str,
     ) -> Result<Option<String>> {
-        self.with_journal(session_id, |journal| {
-            Ok(compaction_summary_before(journal, turn_id, i64::MAX))
-        })
+        let journal = self.load(session_id)?;
+        Ok(compaction_summary_before(&journal, turn_id, i64::MAX))
     }
 
     pub fn apply_compaction(
@@ -1751,19 +1726,8 @@ impl Store {
                 } else {
                     &session.cwd
                 };
-                let turn_id = self.start_turn(session_id, cwd, None, content)?;
-                let seq = self.with_journal(session_id, |journal| {
-                    journal
-                        .events
-                        .iter()
-                        .find_map(|line| match &line.event {
-                            Event::PromptMaterialized { turn_id: id, .. } if id == &turn_id => {
-                                Some(line.seq)
-                            }
-                            _ => None,
-                        })
-                        .context("test turn event missing after append")
-                })?;
+                self.start_turn(session_id, cwd, None, content)?;
+                let seq = self.load(session_id)?.events.last().unwrap().seq;
                 Ok((seq, Vec::new()))
             }
             Message::Assistant { .. } => {
@@ -1778,23 +1742,12 @@ impl Store {
 
     #[cfg(test)]
     fn start_test_provider_request(&self, session_id: &str, turn_id: &str) -> Result<String> {
-        let mut messages = self.load_context_messages(session_id)?;
+        let mut request = self.test_request(session_id, "test/model")?;
         if self.resume_reminder_needed(session_id)? {
-            messages.push(Message::User {
+            request.messages.push(Message::User {
                 content: RESUME_PROMPT.into(),
             });
         }
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: "test/model".into(),
-                provider_id: "test".into(),
-                model_id: "model".into(),
-                effort: None,
-                processing: None,
-            },
-            cache_key: None,
-            messages,
-        };
         let native_request = request.json(ModelApi::ChatCompletions)?;
         let recipe = self.request_recipe(
             ModelApi::ChatCompletions.request_format(),
@@ -1819,85 +1772,53 @@ impl Store {
     }
 
     pub fn pending_bash_calls(&self, session_id: &str) -> Result<Vec<PendingBashCall>> {
-        self.with_journal(session_id, |journal| {
-            let mut attempts = HashMap::<i64, usize>::new();
-            let mut resolved = HashSet::new();
-            for line in journal.events.iter() {
-                match &line.event {
-                    Event::BashStarted { call_id } => {
-                        *attempts.entry(*call_id).or_default() += 1;
-                    }
-                    Event::BashCompleted { call_id, .. }
-                    | Event::BashNotAttempted { call_id, .. } => {
-                        resolved.insert(*call_id);
-                    }
-                    _ => {}
+        let journal = self.load(session_id)?;
+        let mut attempts = HashMap::<i64, usize>::new();
+        let mut resolved = HashSet::new();
+        for line in journal.events.iter() {
+            match &line.event {
+                Event::BashStarted { call_id } => {
+                    *attempts.entry(*call_id).or_default() += 1;
                 }
+                Event::BashCompleted { call_id, .. } | Event::BashNotAttempted { call_id, .. } => {
+                    resolved.insert(*call_id);
+                }
+                _ => {}
             }
-            Ok(journal
-                .events
-                .iter()
-                .flat_map(|line| match &line.event {
-                    Event::ProviderCompleted {
-                        projection: Projection::Assistant { items, .. },
-                        ..
-                    } => items.as_slice(),
-                    _ => &[],
-                })
-                .filter_map(PersistedAssistantItem::bash_call)
-                .filter(|(call_id, _, _)| !resolved.contains(call_id))
-                .map(|(call_id, provider_call_id, arguments)| PendingBashCall {
-                    call_id,
-                    call: ToolCall {
-                        id: provider_call_id.to_string(),
-                        arguments: arguments.to_string(),
-                    },
-                    attempts: attempts.get(&call_id).copied().unwrap_or_default(),
-                })
-                .collect())
-        })
+        }
+        Ok(journal
+            .bash_calls()
+            .filter(|(call_id, _, _)| !resolved.contains(call_id))
+            .map(|(call_id, provider_call_id, arguments)| PendingBashCall {
+                call_id,
+                call: ToolCall {
+                    id: provider_call_id.to_string(),
+                    arguments: arguments.to_string(),
+                },
+                attempts: attempts.get(&call_id).copied().unwrap_or_default(),
+            })
+            .collect())
     }
 
     pub fn start_bash_attempt(&self, session_id: &str, call_id: i64, retry: bool) -> Result<i64> {
-        self.with_journal(session_id, |journal| {
-            let (_, arguments) =
-                find_call(journal, call_id).context("locating Bash claim for start persistence")?;
-            if journal.events.iter().any(|line| {
-                matches!(
-                    line.event,
-                    Event::BashCompleted {
-                        call_id: completed,
-                        ..
-                    } | Event::BashNotAttempted {
-                        call_id: completed,
-                        ..
-                    } if completed == call_id
-                )
-            }) {
+        self.with_writer(session_id, |locked| {
+            let claim = locked
+                .journal
+                .bash_claim(call_id)
+                .context("locating Bash claim for start persistence")?;
+            if claim.resolved {
                 bail!("Bash claim is already resolved")
             }
-            let attempts = journal
-                .events
-                .iter()
-                .filter(|line| {
-                    matches!(
-                        line.event,
-                        Event::BashStarted {
-                            call_id: started
-                        } if started == call_id
-                    )
-                })
-                .count();
-            if attempts > 0 && (!retry || bash_risk(arguments)? != crate::bash::BashRisk::Readonly)
+            if claim.started
+                && (!retry || bash_risk(claim.arguments)? != crate::bash::BashRisk::Readonly)
             {
                 bail!("Bash claim has already started")
             }
-            Ok(())
-        })?;
-        if retry && let Ok((manifest, _)) = self.attachment_paths(session_id) {
-            let _ = cleanup_bash_attachments(&manifest, call_id);
-        }
-        self.append(session_id, Event::BashStarted { call_id })
+            if retry && let Ok((manifest, _)) = self.attachment_paths(session_id) {
+                let _ = cleanup_bash_attachments(&manifest, call_id);
+            }
+            Self::append_locked(locked, Event::BashStarted { call_id })
+        })
     }
 
     pub fn persist_bash_not_attempted(
@@ -1907,35 +1828,23 @@ impl Store {
         reason: BashNotAttemptedReason,
         output: &str,
     ) -> Result<i64> {
-        self.with_journal(session_id, |journal| {
-            find_call(journal, call_id)
+        self.with_writer(session_id, |locked| {
+            let claim = locked
+                .journal
+                .bash_claim(call_id)
                 .context("locating Bash claim for not-attempted persistence")?;
-            if journal.events.iter().any(|line| {
-                matches!(
-                    line.event,
-                    Event::BashStarted {
-                        call_id: started
-                    } | Event::BashCompleted {
-                        call_id: started,
-                        ..
-                    } | Event::BashNotAttempted {
-                        call_id: started,
-                        ..
-                    } if started == call_id
-                )
-            }) {
+            if claim.started || claim.resolved {
                 bail!("Bash claim was already started or resolved")
             }
-            Ok(())
-        })?;
-        self.append(
-            session_id,
-            Event::BashNotAttempted {
-                call_id,
-                reason,
-                output: output.to_string(),
-            },
-        )
+            Self::append_locked(
+                locked,
+                Event::BashNotAttempted {
+                    call_id,
+                    reason,
+                    output: output.to_string(),
+                },
+            )
+        })
     }
 
     pub fn persist_bash_result(
@@ -1947,24 +1856,13 @@ impl Store {
     ) -> Result<(i64, Vec<ToolAttachment>)> {
         let (seq, attachments) = self.with_writer(session_id, |locked| {
             let journal = &locked.journal;
-            find_call(journal, record.bash_call_id)
+            let claim = journal
+                .bash_claim(record.bash_call_id)
                 .context("locating Bash claim for result persistence")?;
-            if !journal.events.iter().any(|line| {
-                matches!(
-                    line.event,
-                    Event::BashStarted { call_id } if call_id == record.bash_call_id
-                )
-            }) {
+            if !claim.started {
                 bail!("Bash result has no start event")
             }
-            if journal.events.iter().any(|line| {
-                matches!(
-                    line.event,
-                    Event::BashCompleted { call_id, .. }
-                        | Event::BashNotAttempted { call_id, .. }
-                        if call_id == record.bash_call_id
-                )
-            }) {
+            if claim.resolved {
                 bail!("Bash result already exists")
             }
             if !record.mounts.is_empty() {
@@ -2115,13 +2013,7 @@ impl Store {
                 Event::ProviderCompleted {
                     exchange_id,
                     usage: Some(usage),
-                    projection:
-                        Projection::Assistant {
-                            context_output_complete,
-                            native_replay,
-                            items,
-                            ..
-                        },
+                    projection,
                     ..
                 } => {
                     let Some((request_seq, origin, recipe)) = requests.get(exchange_id.as_str())
@@ -2138,11 +2030,8 @@ impl Store {
                     else {
                         continue;
                     };
-                    let output_complete = *context_output_complete
-                        && (native_replay.is_some()
-                            || !items.iter().any(|item| {
-                                matches!(item, PersistedAssistantItem::Reasoning { .. })
-                            }))
+                    let Projection::Assistant { native_replay, .. } = projection;
+                    let output_complete = projection.has_complete_output()
                         && native_replay.as_ref().is_none_or(|native| {
                             native_replay_compatible_for_config(
                                 &hydrate_native_replay(native, origin),
@@ -2249,22 +2138,22 @@ impl Store {
         origin: ProviderOrigin,
         recipe: RequestRecipe,
     ) -> Result<String> {
-        self.with_journal(session_id, |journal| {
-            if latest_active_turn_id(journal).as_deref() != Some(turn_id) {
+        let exchange_id = self.with_writer(session_id, |locked| {
+            if latest_active_turn_id(&locked.journal).as_deref() != Some(turn_id) {
                 bail!("provider request does not reference the active turn")
             }
-            Ok(())
+            let exchange_id = format!("e{}", locked.journal.next_seq());
+            Self::append_locked(
+                locked,
+                Event::ProviderRequested {
+                    turn_id: turn_id.to_string(),
+                    exchange_id: exchange_id.clone(),
+                    origin,
+                    request_recipe: recipe,
+                },
+            )?;
+            Ok(exchange_id)
         })?;
-        let exchange_id = format!("e{}", self.next_seq(session_id)?);
-        self.append(
-            session_id,
-            Event::ProviderRequested {
-                turn_id: turn_id.to_string(),
-                exchange_id: exchange_id.clone(),
-                origin,
-                request_recipe: recipe,
-            },
-        )?;
         self.reconstruct_provider_request(session_id, &exchange_id)
             .with_context(|| {
                 format!("verifying persisted provider request recipe {exchange_id}")
@@ -2273,28 +2162,8 @@ impl Store {
     }
 
     pub fn current_turn_id(&self, session_id: &str) -> Result<String> {
-        self.with_journal(session_id, |journal| {
-            latest_active_turn_id(journal).context("session has no submitted turn")
-        })
-    }
-
-    fn complete_provider_exchange(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        native_response: Option<&Value>,
-        usage: Option<&Usage>,
-        projection: Projection,
-    ) -> Result<i64> {
-        self.append(
-            session_id,
-            Event::ProviderCompleted {
-                exchange_id: exchange_id.to_string(),
-                response_json: self.persist_json(native_response)?,
-                usage: usage.cloned(),
-                projection,
-            },
-        )
+        let journal = self.load(session_id)?;
+        latest_active_turn_id(&journal).context("session has no submitted turn")
     }
 
     #[cfg(test)]
@@ -2357,99 +2226,67 @@ impl Store {
             response_complete,
             context_output_complete,
         } = completion;
-        if !matches!(message, Message::Assistant { .. }) {
+        let invalid = |reason: String| {
             self.fail_provider_exchange(
                 session_id,
                 exchange_id,
                 "invalid_response",
-                serde_json::json!({"message":"provider completion is not an assistant message"}),
+                serde_json::json!({"message": reason}),
                 native_response,
                 usage,
             )?;
-            bail!("provider completion is not an assistant message")
-        }
+            bail!("{reason}")
+        };
         let Message::Assistant {
             items,
             native_replay,
         } = message
         else {
-            unreachable!()
+            return invalid("provider completion is not an assistant message".into());
         };
-        let request_origin = self.with_journal(session_id, |journal| {
-            journal
-                .events
-                .iter()
-                .find_map(|line| match &line.event {
-                    Event::ProviderRequested {
-                        exchange_id: requested_exchange,
-                        origin,
-                        ..
-                    } if requested_exchange == exchange_id => Some(origin.clone()),
-                    _ => None,
-                })
-                .context("assistant completion has no agent request")
-        })?;
+        let (origin, first_call) = {
+            let journal = self.load(session_id)?;
+            let (_, origin, _) = journal
+                .provider_request(exchange_id)
+                .context("assistant completion has no agent request")?;
+            let next_call = journal.bash_calls().map(|call| call.0).max().unwrap_or(0) + 1;
+            (origin.clone(), next_call)
+        };
         if let Some(native) = native_replay
-            && (native.provider_id != request_origin.provider_id
-                || native.model != request_origin.wire_model
-                || request_origin.api != "test"
-                    && (native.endpoint != request_origin.endpoint
-                        || native.api().name() != request_origin.api))
+            && (native.provider_id != origin.provider_id
+                || native.model != origin.wire_model
+                || origin.api != "test"
+                    && (native.endpoint != origin.endpoint || native.api().name() != origin.api))
         {
-            self.fail_provider_exchange(
-                session_id,
-                exchange_id,
-                "invalid_response",
-                serde_json::json!({"message":"native replay origin does not match provider request"}),
-                native_response,
-                usage,
-            )?;
-            bail!("native replay origin does not match provider request")
+            return invalid("native replay origin does not match provider request".into());
         }
         let mut provider_call_ids = HashSet::new();
-        if let Some(call) = items
-            .iter()
-            .filter_map(|item| match item {
-                AssistantItem::BashCall(call) => Some(call),
-                _ => None,
-            })
-            .find(|call| !provider_call_ids.insert(call.id.as_str()))
-        {
-            self.fail_provider_exchange(
-                session_id,
-                exchange_id,
-                "invalid_response",
-                serde_json::json!({
-                    "message": format!("duplicate provider tool call id: {}", call.id)
-                }),
-                native_response,
-                usage,
-            )?;
-            bail!("duplicate provider tool call id: {}", call.id)
+        let mut next_call = first_call;
+        let mut persisted = Vec::with_capacity(items.len());
+        for item in items {
+            if let AssistantItem::BashCall(call) = item
+                && !provider_call_ids.insert(&call.id)
+            {
+                return invalid(format!("duplicate provider tool call id: {}", call.id));
+            }
+            persisted.push(PersistedAssistantItem::from_assistant(item, &mut next_call));
         }
-        let mut next_call = self.with_journal(session_id, |journal| Ok(next_call_id(journal)))?;
-        let items = items
-            .iter()
-            .map(|item| PersistedAssistantItem::from_assistant(item, &mut next_call))
-            .collect::<Vec<_>>();
-        let ids: Vec<i64> = items
-            .iter()
-            .filter_map(|item| item.bash_call().map(|call| call.0))
-            .collect();
-        let seq = self.complete_provider_exchange(
+        let seq = self.append(
             session_id,
-            exchange_id,
-            native_response,
-            usage,
-            Projection::Assistant {
-                resumable: ids.is_empty() && resumable,
-                incomplete: !response_complete,
-                context_output_complete,
-                native_replay: native_replay.as_ref().map(|native| native.payload.clone()),
-                items,
+            Event::ProviderCompleted {
+                exchange_id: exchange_id.to_string(),
+                response_json: self.persist_json(native_response)?,
+                usage: usage.cloned(),
+                projection: Projection::Assistant {
+                    resumable: first_call == next_call && resumable,
+                    incomplete: !response_complete,
+                    context_output_complete,
+                    native_replay: native_replay.as_ref().map(|native| native.payload.clone()),
+                    items: persisted,
+                },
             },
         )?;
-        Ok((seq, ids))
+        Ok((seq, (first_call..next_call).collect()))
     }
 
     pub fn fail_provider_exchange(
@@ -2514,14 +2351,14 @@ impl Store {
         let object = envelope
             .as_object_mut()
             .context("provider request is not an object")?;
-        for key in ["input", "messages", "system", "tools"] {
+        for key in RequestRecipe::REGENERATED_FIELDS {
             object.remove(key);
         }
         Ok(RequestRecipe {
             format: format.to_string(),
             input,
             envelope,
-            canonical_sha256: hex(Sha256::digest(canonical_json(native_request))),
+            canonical_sha256: sha256_hex(canonical_json(native_request)),
         })
     }
 
@@ -2540,17 +2377,7 @@ impl Store {
         exchange_id: &str,
     ) -> Result<Value> {
         let (request_seq, origin, recipe) = journal
-            .events
-            .iter()
-            .find_map(|line| match &line.event {
-                Event::ProviderRequested {
-                    exchange_id: id,
-                    origin,
-                    request_recipe,
-                    ..
-                } if id == exchange_id => Some((line.seq, origin, request_recipe)),
-                _ => None,
-            })
+            .provider_request(exchange_id)
             .with_context(|| format!("provider request not found: {exchange_id}"))?;
         let api = recipe
             .current_api(origin)
@@ -2594,52 +2421,19 @@ impl Store {
             .as_object()
             .context("provider request envelope is not an object")?
             .clone();
-        for key in ["input", "messages", "system", "tools"] {
+        for key in RequestRecipe::REGENERATED_FIELDS {
             if let Some(value) = body.get(key) {
                 request.insert(key.into(), value.clone());
             }
         }
         let request = Value::Object(request);
-        if hex(Sha256::digest(canonical_json(&request))) != recipe.canonical_sha256 {
+        if sha256_hex(canonical_json(&request)) != recipe.canonical_sha256 {
             bail!("reconstructed provider request checksum mismatch")
         }
         Ok(request)
     }
 
     // Semantic projections over the durable event stream.
-    fn project_session(&self, journal: &Journal) -> Result<Session> {
-        let prompts = queued_prompt_records(journal);
-        let cwd = journal
-            .events
-            .iter()
-            .rev()
-            .find_map(|line| {
-                project_turn(&line.event, &prompts)
-                    .filter(|turn| turn.compaction.is_none())
-                    .map(|turn| turn.cwd.to_string())
-            })
-            .unwrap_or_default();
-        let title = journal.events.iter().find_map(|line| {
-            project_turn(&line.event, &prompts)
-                .filter(|turn| turn.compaction.is_none())
-                .map(|turn| user_text(turn.prompt).chars().take(60).collect::<String>())
-        });
-        let last_model = journal
-            .events
-            .iter()
-            .rev()
-            .find_map(|line| match &line.event {
-                Event::ProviderRequested { origin, .. } => Some(origin.canonical_model_ref.clone()),
-                _ => None,
-            });
-        Ok(Session {
-            id: journal.meta.session_id.clone(),
-            cwd,
-            last_model,
-            title,
-        })
-    }
-
     fn context(&self, journal: &Journal) -> Result<Vec<Message>> {
         self.context_until(journal, i64::MAX)
     }
@@ -2699,26 +2493,15 @@ impl Store {
         let mut last_input = None;
         let mut result_call_ids = HashMap::new();
         let prompts = queued_prompt_records(journal);
-        let exchange_origins = journal
-            .events
-            .iter()
-            .filter_map(|line| match &line.event {
-                Event::ProviderRequested {
-                    exchange_id,
-                    origin,
-                    ..
-                } => Some((exchange_id.as_str(), origin)),
-                _ => None,
-            })
-            .collect::<HashMap<_, _>>();
-        let exchange_turns = provider_exchange_turns(journal);
+        let mut requests = HashMap::new();
+        let mut calls = HashMap::new();
         let mut found_elisions = HashSet::new();
         if let Some(line) = applied {
             messages.push(Message::User {
                 content: compaction_checkpoint_for_application(journal, line.seq)?.into(),
             });
         }
-        let mut previous_location: Option<(String, Option<String>)> = None;
+        let mut previous_location = None;
         for line in journal.events.iter() {
             if line.seq > max_seq {
                 break;
@@ -2730,19 +2513,14 @@ impl Store {
                 event @ (Event::PromptMaterialized { .. } | Event::CompactionStarted { .. }) => {
                     let turn = project_turn(event, &prompts)
                         .context("turn references an unknown queued prompt")?;
-                    if let Some(location) = location_context(
-                        previous_location.as_ref(),
-                        turn.cwd,
-                        turn.git_worktree_root,
-                    ) {
+                    if let Some(location) =
+                        location_context(previous_location, turn.cwd, turn.git_worktree_root)
+                    {
                         messages.push(Message::User {
                             content: location.into(),
                         });
                     }
-                    previous_location = Some((
-                        turn.cwd.to_string(),
-                        turn.git_worktree_root.map(str::to_string),
-                    ));
+                    previous_location = Some((turn.cwd, turn.git_worktree_root));
                     if matches!(event, Event::PromptMaterialized { .. }) {
                         last_input = Some(messages.len());
                     }
@@ -2755,6 +2533,14 @@ impl Store {
                         content: self.hydrate_user_content(turn.prompt, omit_audio)?,
                     });
                 }
+                Event::ProviderRequested {
+                    exchange_id,
+                    turn_id,
+                    origin,
+                    ..
+                } => {
+                    requests.insert(exchange_id, (turn_id, origin));
+                }
                 Event::ProviderCompleted {
                     exchange_id,
                     projection:
@@ -2766,15 +2552,17 @@ impl Store {
                         },
                     ..
                 } => {
+                    let &(turn_id, origin) = requests
+                        .get(exchange_id)
+                        .context("assistant completion has no request origin")?;
                     let native_replay = native_replay
                         .as_ref()
-                        .map(|payload| {
-                            exchange_origins
-                                .get(exchange_id.as_str())
-                                .map(|origin| hydrate_native_replay(payload, origin))
-                                .context("assistant completion has no request origin")
-                        })
-                        .transpose()?;
+                        .map(|payload| hydrate_native_replay(payload, origin));
+                    for (id, provider_id, _) in
+                        items.iter().filter_map(PersistedAssistantItem::bash_call)
+                    {
+                        calls.insert(id, provider_id);
+                    }
                     messages.push(Message::Assistant {
                         items: items
                             .iter()
@@ -2782,22 +2570,26 @@ impl Store {
                             .collect(),
                         native_replay,
                     });
-                    if *resumable
-                        && let Some(turn_id) = exchange_turns.get(exchange_id.as_str())
-                        && resume_was_requested(journal, turn_id, line.seq)
-                    {
+                    if *resumable && resume_was_requested(journal, turn_id, line.seq) {
                         messages.push(Message::User {
                             content: RESUME_PROMPT.into(),
                         });
                     }
                 }
-                Event::BashCompleted {
-                    call_id,
-                    output,
-                    attachments,
-                    ..
-                } => {
-                    let call = find_call(journal, *call_id).context("Bash result claim missing")?;
+                event @ (Event::BashCompleted {
+                    call_id, output, ..
+                }
+                | Event::BashNotAttempted {
+                    call_id, output, ..
+                }) => {
+                    let tool_call_id = calls
+                        .remove(call_id)
+                        .context("Bash result claim missing")?
+                        .to_string();
+                    let attachments = match event {
+                        Event::BashCompleted { attachments, .. } => attachments.as_slice(),
+                        _ => &[],
+                    };
                     last_input = Some(messages.len());
                     result_call_ids.insert(messages.len(), *call_id);
                     if elided_call_ids.contains(call_id) {
@@ -2813,7 +2605,7 @@ impl Store {
                         messages.push(Message::Tool {
                             content: crate::compaction::EMERGENCY_OUTPUT_UNAVAILABLE.into(),
                             attachments: Vec::new(),
-                            tool_call_id: call.0.to_string(),
+                            tool_call_id,
                         });
                         continue;
                     }
@@ -2831,7 +2623,7 @@ impl Store {
                     messages.push(Message::Tool {
                         content,
                         attachments: retained,
-                        tool_call_id: call.0.to_string(),
+                        tool_call_id,
                     });
                 }
                 Event::AttachmentsOmitted {
@@ -2855,24 +2647,6 @@ impl Store {
                             _ => unreachable!(),
                         }
                     }
-                }
-                Event::BashNotAttempted {
-                    call_id, output, ..
-                } => {
-                    let call = find_call(journal, *call_id)
-                        .context("not-attempted Bash result claim missing")?;
-                    last_input = Some(messages.len());
-                    result_call_ids.insert(messages.len(), *call_id);
-                    messages.push(Message::Tool {
-                        content: if elided_call_ids.contains(call_id) {
-                            found_elisions.insert(*call_id);
-                            crate::compaction::EMERGENCY_OUTPUT_UNAVAILABLE.into()
-                        } else {
-                            output.clone()
-                        },
-                        attachments: Vec::new(),
-                        tool_call_id: call.0.to_string(),
-                    });
                 }
                 _ => {}
             }
@@ -3011,20 +2785,15 @@ impl Store {
             at: now(),
             event,
         };
-        Arc::make_mut(&mut locked.journal.events).push(line.clone());
         let offset = locked.file.seek(SeekFrom::End(0))?;
         if let Err(error) = write_json_line(&mut locked.file, &line)
             .and_then(|()| locked.file.sync_data().map_err(Into::into))
         {
             let _ = locked.file.set_len(offset);
-            Arc::make_mut(&mut locked.journal.events).pop();
             return Err(error);
         }
+        Arc::make_mut(&mut locked.journal.events).push(line);
         Ok(seq)
-    }
-
-    fn next_seq(&self, session_id: &str) -> Result<i64> {
-        self.with_journal(session_id, |journal| Ok(journal.next_seq()))
     }
 
     fn with_writer<T>(
@@ -3062,25 +2831,6 @@ impl Store {
         self.load_path(&path).map(Some)
     }
 
-    fn with_journal<T>(
-        &self,
-        session_id: &str,
-        operation: impl FnOnce(&Journal) -> Result<T>,
-    ) -> Result<T> {
-        if !valid_session_id(session_id) {
-            bail!("session not found: {session_id}")
-        }
-        let locks = self.locks.lock().expect("session lock map poisoned");
-        if let Some(locked) = locks.get(session_id) {
-            return operation(&locked.journal);
-        }
-        drop(locks);
-        let journal = self
-            .load_optional(session_id)?
-            .with_context(|| format!("session not found: {session_id}"))?;
-        operation(&journal)
-    }
-
     fn load(&self, session_id: &str) -> Result<Journal> {
         self.load_optional(session_id)?
             .with_context(|| format!("session not found: {session_id}"))
@@ -3088,18 +2838,8 @@ impl Store {
 
     fn load_path(&self, path: &Path) -> Result<Journal> {
         let mut file = File::open(path)?;
-        let expected = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .map(str::to_string);
-        match journal_version(&mut file)? {
-            FORMAT_VERSION => read_journal(&mut file, expected.as_deref(), false),
-            version => Err(anyhow::Error::new(UnsupportedSessionVersion {
-                session_id: expected,
-                found: version,
-                supported: FORMAT_VERSION,
-            })),
-        }
+        let expected = path.file_stem().and_then(|value| value.to_str());
+        read_journal(&mut file, expected, false)
     }
 
     fn open_locked_session(&self, session_id: &str) -> Result<LockedSession> {
@@ -3108,17 +2848,8 @@ impl Store {
         }
         let mut file = open_current_locked(&self.session_path(session_id))
             .with_context(|| format!("opening session journal: {session_id}"))?;
-        match journal_version(&mut file)? {
-            FORMAT_VERSION => {
-                let journal = read_journal(&mut file, Some(session_id), true)?;
-                Ok(LockedSession { file, journal })
-            }
-            version => Err(anyhow::Error::new(UnsupportedSessionVersion {
-                session_id: Some(session_id.to_string()),
-                found: version,
-                supported: FORMAT_VERSION,
-            })),
-        }
+        let journal = read_journal(&mut file, Some(session_id), true)?;
+        Ok(LockedSession { file, journal })
     }
 }
 
@@ -3292,19 +3023,16 @@ fn parse_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>> {
 }
 
 fn write_object_to(objects_dir: &Path, bytes: &[u8]) -> Result<ObjectRef> {
-    let sha256 = hex(Sha256::digest(bytes));
+    let sha256 = sha256_hex(bytes);
     let path = objects_dir.join(&sha256);
-    let mut created = false;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true).mode(0o600);
-    let mut file = match options.open(&path) {
-        Ok(file) => {
-            created = true;
-            file
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            OpenOptions::new().read(true).write(true).open(&path)?
-        }
+    let (mut file, created) = match options.open(&path) {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (
+            OpenOptions::new().read(true).write(true).open(&path)?,
+            false,
+        ),
         Err(error) => return Err(error.into()),
     };
     file.lock()?;
@@ -3330,7 +3058,7 @@ fn read_object_from(objects_dir: &Path, sha256: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     file.unlock()?;
-    if hex(Sha256::digest(&bytes)) != sha256 {
+    if sha256_hex(&bytes) != sha256 {
         bail!("object checksum mismatch: {sha256}")
     }
     Ok(bytes)
@@ -3374,6 +3102,16 @@ fn read_journal(
     expected_id: Option<&str>,
     truncate_incomplete_tail: bool,
 ) -> Result<Journal> {
+    // Check compatibility before a writer can truncate any bytes.
+    let version = journal_version(file)?;
+    if version != FORMAT_VERSION {
+        return Err(UnsupportedSessionVersion {
+            session_id: expected_id.map(str::to_owned),
+            found: version,
+            supported: FORMAT_VERSION,
+        }
+        .into());
+    }
     let bytes = complete_prefix(file, truncate_incomplete_tail)?;
     if bytes.is_empty() {
         bail!("session journal has no complete meta line")
@@ -3395,9 +3133,7 @@ fn read_journal(
     for (index, line) in lines.enumerate() {
         let event: EventLine = serde_json::from_str(line)
             .with_context(|| format!("decoding session event at line {}", index + 2))?;
-        let expected = events
-            .last()
-            .map_or(1, |previous: &EventLine| previous.seq + 1);
+        let expected = index as i64 + 1;
         if event.seq != expected {
             bail!(
                 "noncontiguous session sequence at line {}: expected {}, found {}",
@@ -3410,7 +3146,7 @@ fn read_journal(
     }
     validate_events(&events)?;
     Ok(Journal {
-        meta,
+        session_id: meta.session_id,
         events: events.into(),
     })
 }
@@ -3427,6 +3163,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
     let mut terminal = HashSet::new();
     let mut calls = HashMap::new();
     let mut starts = HashSet::new();
+    // Each result is checked against an existing call and must be unique.
     let mut results = HashSet::new();
     let mut queued_prompts = HashSet::new();
     let mut unresolved_prompt = None;
@@ -3440,7 +3177,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 bail!("system prompt must be the first event")
             }
             Event::PromptMaterialized { prompt_id, turn_id } => {
-                if calls.keys().any(|call_id| !results.contains(call_id)) {
+                if calls.len() != results.len() {
                     bail!("new turn starts before prior Bash claims are resolved")
                 }
                 if pending_compaction.is_some() {
@@ -3463,7 +3200,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 ..
             } => {
                 visible_audio |= prompt.has_audio();
-                if calls.keys().any(|call_id| !results.contains(call_id)) {
+                if calls.len() != results.len() {
                     bail!("new turn starts before prior Bash claims are resolved")
                 }
                 if pending_compaction.is_some() {
@@ -3499,7 +3236,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 if active_turn.as_ref() != Some(turn_id) {
                     bail!("provider request does not reference the active turn")
                 }
-                if calls.keys().any(|call_id| !results.contains(call_id)) {
+                if calls.len() != results.len() {
                     bail!("provider request starts before prior Bash claims are resolved")
                 }
                 serde_json::from_value::<Vec<ReplayOrigin>>(
@@ -3529,56 +3266,44 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 if !terminal.insert(exchange_id) {
                     bail!("duplicate terminal provider event: {exchange_id}")
                 }
-                match projection {
-                    Projection::Assistant {
-                        resumable,
-                        incomplete,
-                        native_replay,
-                        items,
-                        ..
-                    } => {
-                        if exchange.1 != "test"
-                            && native_replay
-                                .as_ref()
-                                .is_some_and(|native| native.api().name() != exchange.1)
-                        {
-                            bail!("native replay protocol does not match provider request")
-                        }
-                        let has_calls = items
-                            .iter()
-                            .any(|item| matches!(item, PersistedAssistantItem::BashCall { .. }));
-                        if *resumable && has_calls {
-                            bail!("resumable assistant projection has Bash claims")
-                        }
-                        let mut provider_ids = HashSet::new();
-                        for item in items {
-                            let PersistedAssistantItem::BashCall {
-                                call_id,
-                                provider_call_id,
-                                arguments,
-                            } = item
-                            else {
-                                continue;
-                            };
-                            if !provider_ids.insert(provider_call_id) {
-                                bail!("duplicate provider call id")
-                            }
-                            if !serde_json::from_str::<Value>(arguments)
-                                .is_ok_and(|arguments| arguments.is_object())
-                            {
-                                bail!("Bash claim arguments are not a JSON object")
-                            }
-                            if calls.insert(*call_id, arguments.as_str()).is_some() {
-                                bail!("duplicate Bash call id: {call_id}")
-                            }
-                        }
-                        if let Some((turn_id, _, accepted)) = &mut pending_compaction
-                            && turn_id == &exchange.0
-                            && assistant_summary(*resumable, *incomplete, items).is_some()
-                        {
-                            *accepted = true;
-                        }
+                let Projection::Assistant {
+                    resumable,
+                    incomplete,
+                    native_replay,
+                    items,
+                    ..
+                } = projection;
+                if exchange.1 != "test"
+                    && native_replay
+                        .as_ref()
+                        .is_some_and(|native| native.api().name() != exchange.1)
+                {
+                    bail!("native replay protocol does not match provider request")
+                }
+                let mut provider_ids = HashSet::new();
+                for (call_id, provider_id, arguments) in
+                    items.iter().filter_map(PersistedAssistantItem::bash_call)
+                {
+                    if *resumable {
+                        bail!("resumable assistant projection has Bash claims")
                     }
+                    if !provider_ids.insert(provider_id) {
+                        bail!("duplicate provider call id")
+                    }
+                    if !serde_json::from_str::<Value>(arguments)
+                        .is_ok_and(|arguments| arguments.is_object())
+                    {
+                        bail!("Bash claim arguments are not a JSON object")
+                    }
+                    if calls.insert(call_id, arguments).is_some() {
+                        bail!("duplicate Bash call id: {call_id}")
+                    }
+                }
+                if let Some((turn_id, _, accepted)) = &mut pending_compaction
+                    && turn_id == &exchange.0
+                    && assistant_summary(*resumable, *incomplete, items).is_some()
+                {
+                    *accepted = true;
                 }
             }
             Event::ProviderFailed { exchange_id, .. }
@@ -3711,16 +3436,15 @@ fn mounts_from_journal(journal: &Journal) -> Result<crate::mount::Mounts> {
 }
 
 fn latest_active_turn_id(journal: &Journal) -> Option<String> {
-    journal
-        .events
-        .iter()
-        .rev()
-        .find_map(|line| match &line.event {
+    for line in journal.events.iter().rev() {
+        match &line.event {
             Event::PromptMaterialized { turn_id, .. }
-            | Event::CompactionStarted { turn_id, .. } => Some(turn_id.clone()),
-            Event::CompactionApplied { .. } => continuation_turn_id(journal, line.seq),
-            _ => None,
-        })
+            | Event::CompactionStarted { turn_id, .. } => return Some(turn_id.clone()),
+            Event::CompactionApplied { .. } => return continuation_turn_id(journal, line.seq),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn context_epoch(journal: &Journal, max_seq: i64) -> u64 {
@@ -3742,20 +3466,17 @@ struct CompactionProjection {
 
 struct TurnProjection<'a> {
     turn_id: &'a str,
-    trap: crate::bash::TrapLevel,
     cwd: &'a str,
     git_worktree_root: Option<&'a str>,
     prompt: &'a PersistedUserContent,
     compaction: Option<CompactionProjection>,
 }
 
-fn queued_prompt(journal: &Journal) -> Option<(&EventLine, &str, crate::bash::TrapLevel)> {
+fn queued_prompt(journal: &Journal) -> Option<(&EventLine, &str)> {
     // Validation permits only one unresolved prompt, so the latest boundary is enough.
     for line in journal.events.iter().rev() {
         match &line.event {
-            Event::PromptQueued {
-                prompt_id, trap, ..
-            } => return Some((line, prompt_id, *trap)),
+            Event::PromptQueued { prompt_id, .. } => return Some((line, prompt_id)),
             Event::PromptMaterialized { .. } => return None,
             _ => {}
         }
@@ -3763,32 +3484,12 @@ fn queued_prompt(journal: &Journal) -> Option<(&EventLine, &str, crate::bash::Tr
     None
 }
 
-fn queued_prompt_records(
-    journal: &Journal,
-) -> HashMap<
-    &str,
-    (
-        &str,
-        Option<&str>,
-        &PersistedUserContent,
-        crate::bash::TrapLevel,
-    ),
-> {
+fn queued_prompt_records(journal: &Journal) -> HashMap<&str, &Event> {
     journal
         .events
         .iter()
         .filter_map(|line| match &line.event {
-            Event::PromptQueued {
-                prompt_id,
-                cwd,
-                trap,
-                git_worktree_root,
-                prompt,
-                ..
-            } => Some((
-                prompt_id.as_str(),
-                (cwd.as_str(), git_worktree_root.as_deref(), prompt, *trap),
-            )),
+            event @ Event::PromptQueued { prompt_id, .. } => Some((prompt_id.as_str(), event)),
             _ => None,
         })
         .collect()
@@ -3796,24 +3497,23 @@ fn queued_prompt_records(
 
 fn project_turn<'a>(
     event: &'a Event,
-    prompts: &HashMap<
-        &str,
-        (
-            &'a str,
-            Option<&'a str>,
-            &'a PersistedUserContent,
-            crate::bash::TrapLevel,
-        ),
-    >,
+    prompts: &HashMap<&str, &'a Event>,
 ) -> Option<TurnProjection<'a>> {
     match event {
         Event::PromptMaterialized { prompt_id, turn_id } => {
-            let (cwd, git_worktree_root, prompt, trap) = prompts.get(prompt_id.as_str())?;
+            let Event::PromptQueued {
+                cwd,
+                git_worktree_root,
+                prompt,
+                ..
+            } = *prompts.get(prompt_id.as_str())?
+            else {
+                return None;
+            };
             Some(TurnProjection {
                 turn_id,
-                trap: *trap,
                 cwd,
-                git_worktree_root: *git_worktree_root,
+                git_worktree_root: git_worktree_root.as_deref(),
                 prompt,
                 compaction: None,
             })
@@ -3822,14 +3522,13 @@ fn project_turn<'a>(
             turn_id,
             cwd,
             prompt,
-            trap,
             trigger,
             mode,
             before_context_tokens,
             before_context_window,
+            ..
         } => Some(TurnProjection {
             turn_id,
-            trap: *trap,
             cwd,
             git_worktree_root: None,
             prompt,
@@ -3848,8 +3547,12 @@ fn compaction_start_before(
     journal: &Journal,
     max_seq: i64,
 ) -> Option<(&EventLine, &str, CompactionProjection)> {
-    let mut pending = None;
-    for line in journal.events.iter().filter(|line| line.seq <= max_seq) {
+    for line in journal
+        .events
+        .iter()
+        .rev()
+        .filter(|line| line.seq <= max_seq)
+    {
         match &line.event {
             Event::CompactionStarted {
                 turn_id,
@@ -3859,9 +3562,9 @@ fn compaction_start_before(
                 before_context_window,
                 ..
             } => {
-                pending = Some((
+                return Some((
                     line,
-                    turn_id.as_str(),
+                    turn_id,
                     CompactionProjection {
                         trigger: *trigger,
                         mode: *mode,
@@ -3870,26 +3573,19 @@ fn compaction_start_before(
                     },
                 ));
             }
-            Event::CompactionApplied { .. } => pending = None,
+            Event::CompactionApplied { .. } => return None,
             _ => {}
         }
     }
-    pending
+    None
 }
 
-fn elapsed_ms_between(journal: &Journal, start_seq: i64, end_seq: i64) -> u64 {
-    let timestamp = |seq| {
-        journal
-            .events
-            .iter()
-            .find(|line| line.seq == seq)
-            .and_then(|line| chrono::DateTime::parse_from_rfc3339(&line.at).ok())
-    };
-    timestamp(start_seq)
-        .zip(timestamp(end_seq))
-        .and_then(|(start, end)| (end - start).to_std().ok())
-        .map_or(0, |elapsed| {
-            elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+fn elapsed_ms_between(start: &EventLine, end: &EventLine) -> u64 {
+    let timestamp = |line: &EventLine| chrono::DateTime::parse_from_rfc3339(&line.at).ok();
+    timestamp(start)
+        .zip(timestamp(end))
+        .map_or(0, |(start, end)| {
+            (end - start).num_milliseconds().max(0) as u64
         })
 }
 
@@ -3926,17 +3622,6 @@ fn compaction_summary_before(journal: &Journal, turn_id: &str, max_seq: i64) -> 
             } if completed_exchange == exchange_id => {
                 assistant_summary(*resumable, *incomplete, items)
             }
-            Event::ProviderCompleted {
-                exchange_id: completed_exchange,
-                ..
-            }
-            | Event::ProviderFailed {
-                exchange_id: completed_exchange,
-                ..
-            }
-            | Event::ProviderInterrupted {
-                exchange_id: completed_exchange,
-            } if completed_exchange == exchange_id => None,
             _ => None,
         })
 }
@@ -3959,21 +3644,6 @@ fn continuation_turn_id(journal: &Journal, seq: i64) -> Option<String> {
         .map(|_| format!("t{seq}"))
 }
 
-fn provider_exchange_turns(journal: &Journal) -> HashMap<&str, String> {
-    journal
-        .events
-        .iter()
-        .filter_map(|line| match &line.event {
-            Event::ProviderRequested {
-                exchange_id,
-                turn_id,
-                ..
-            } => Some((exchange_id.as_str(), turn_id.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
 fn resume_was_requested(journal: &Journal, turn_id: &str, after_seq: i64) -> bool {
     for line in journal.events.iter().filter(|line| line.seq > after_seq) {
         match &line.event {
@@ -3989,7 +3659,7 @@ fn resume_was_requested(journal: &Journal, turn_id: &str, after_seq: i64) -> boo
 }
 
 fn append_queued_turn_projection(journal: &mut Journal) -> Result<()> {
-    let (_, prompt_id, _) = queued_prompt(journal).context("session has no queued prompt")?;
+    let (_, prompt_id) = queued_prompt(journal).context("session has no queued prompt")?;
     let prompt_id = prompt_id.to_string();
     let seq = journal.next_seq();
     Arc::make_mut(&mut journal.events).push(EventLine {
@@ -4003,47 +3673,6 @@ fn append_queued_turn_projection(journal: &mut Journal) -> Result<()> {
     Ok(())
 }
 
-fn next_call_id(journal: &Journal) -> i64 {
-    journal
-        .events
-        .iter()
-        .filter_map(|line| match &line.event {
-            Event::ProviderCompleted {
-                projection: Projection::Assistant { items, .. },
-                ..
-            } => items
-                .iter()
-                .filter_map(|item| item.bash_call().map(|call| call.0))
-                .max(),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
-fn find_call(journal: &Journal, call_id: i64) -> Option<(&str, &str)> {
-    find_call_in_events(&journal.events, call_id)
-}
-
-fn find_call_in_events(events: &[EventLine], call_id: i64) -> Option<(&str, &str)> {
-    events.iter().find_map(|line| match &line.event {
-        Event::ProviderCompleted {
-            projection: Projection::Assistant { items, .. },
-            ..
-        } => items.iter().find_map(|item| match item {
-            PersistedAssistantItem::BashCall {
-                call_id: candidate,
-                provider_call_id,
-                arguments,
-                ..
-            } if *candidate == call_id => Some((provider_call_id.as_str(), arguments.as_str())),
-            _ => None,
-        }),
-        _ => None,
-    })
-}
-
 fn bash_risk(arguments: &str) -> Result<crate::bash::BashRisk> {
     let arguments: Value =
         serde_json::from_str(arguments).context("parsing persisted Bash arguments")?;
@@ -4052,31 +3681,6 @@ fn bash_risk(arguments: &str) -> Result<crate::bash::BashRisk> {
         .and_then(Value::as_str)
         .and_then(|risk| risk.parse().ok())
         .context("persisted Bash claim has no valid risk")
-}
-
-#[cfg(test)]
-fn call_turn_id(journal: &Journal, call_id: i64) -> Option<String> {
-    let exchange_id = journal.events.iter().find_map(|line| match &line.event {
-        Event::ProviderCompleted {
-            exchange_id,
-            projection: Projection::Assistant { items, .. },
-            ..
-        } if items
-            .iter()
-            .any(|item| item.bash_call().is_some_and(|call| call.0 == call_id)) =>
-        {
-            Some(exchange_id.as_str())
-        }
-        _ => None,
-    })?;
-    journal.events.iter().find_map(|line| match &line.event {
-        Event::ProviderRequested {
-            exchange_id: candidate,
-            turn_id,
-            ..
-        } if candidate == exchange_id => Some(turn_id.clone()),
-        _ => None,
-    })
 }
 
 fn is_semantic(event: &Event) -> bool {
@@ -4096,64 +3700,26 @@ fn is_semantic(event: &Event) -> bool {
 }
 
 fn reported_context_tokens_before(journal: &Journal, max_seq: i64) -> Option<u64> {
-    let mut request_formats = HashMap::new();
-    let mut latest = None;
-    let mut semantic_after = false;
-    for line in journal.events.iter().filter(|line| line.seq <= max_seq) {
-        match &line.event {
-            Event::ProviderRequested {
-                exchange_id,
-                origin,
-                request_recipe,
-                ..
-            } => {
-                let current = request_recipe.current_api(origin).is_some();
-                request_formats.insert(exchange_id.as_str(), current);
-            }
-            Event::ProviderCompleted {
-                exchange_id,
-                usage: Some(usage),
-                projection:
-                    Projection::Assistant {
-                        context_output_complete,
-                        native_replay,
-                        items,
-                        ..
-                    },
-                ..
-            } => {
-                let output_complete = *context_output_complete
-                    && (native_replay.is_some()
-                        || !items
-                            .iter()
-                            .any(|item| matches!(item, PersistedAssistantItem::Reasoning { .. })));
-                latest = output_complete
-                    .then(|| {
-                        request_formats
-                            .get(exchange_id.as_str())
-                            .and_then(|current| {
-                                usage.context_total().map(|tokens| (tokens, *current))
-                            })
-                    })
-                    .flatten();
-                semantic_after = !output_complete;
-            }
-            Event::ProviderCompleted {
-                projection: Projection::Assistant { .. },
-                ..
-            } => semantic_after = true,
-            Event::PromptMaterialized { .. }
-            | Event::CompactionStarted { .. }
-            | Event::CompactionApplied { .. }
-            | Event::AttachmentsOmitted { .. }
-            | Event::BashCompleted { .. }
-            | Event::BashNotAttempted { .. } => semantic_after = true,
-            _ => {}
-        }
+    // Any later semantic change invalidates the reported total.
+    let last = journal.events.iter().rfind(|line| {
+        line.seq <= max_seq
+            && (is_semantic(&line.event) || matches!(line.event, Event::AttachmentsOmitted { .. }))
+    })?;
+    let Event::ProviderCompleted {
+        exchange_id,
+        usage: Some(usage),
+        projection,
+        ..
+    } = &last.event
+    else {
+        return None;
+    };
+    let (_, origin, recipe) = journal.provider_request(exchange_id)?;
+    recipe.current_api(origin)?;
+    if !projection.has_complete_output() {
+        return None;
     }
-    latest
-        .filter(|(_, current)| !semantic_after && *current)
-        .map(|(tokens, _)| tokens)
+    usage.context_total()
 }
 
 fn hydrate_native_replay(payload: &NativeReplayPayload, origin: &ProviderOrigin) -> NativeReplay {
@@ -4206,13 +3772,11 @@ fn user_text(content: &PersistedUserContent) -> String {
 }
 
 fn location_context(
-    previous: Option<&(String, Option<String>)>,
+    previous: Option<(&str, Option<&str>)>,
     cwd: &str,
     git_worktree_root: Option<&str>,
 ) -> Option<String> {
-    if previous
-        .is_some_and(|(old_cwd, old_git)| old_cwd == cwd && old_git.as_deref() == git_worktree_root)
-    {
+    if previous == Some((cwd, git_worktree_root)) {
         return None;
     }
     let mut lines = if previous.is_none() {
@@ -4230,6 +3794,33 @@ fn location_context(
         lines.push("</system-reminder>".to_string());
     }
     Some(lines.join("\n"))
+}
+
+fn project_session(journal: &Journal) -> Session {
+    let mut queued = None;
+    let mut cwd = "";
+    let mut title = None;
+    let mut last_model = None;
+    for line in journal.events.iter() {
+        match &line.event {
+            Event::ProviderRequested { origin, .. } => {
+                last_model = Some(&origin.canonical_model_ref)
+            }
+            Event::PromptQueued { cwd, prompt, .. } => queued = Some((cwd.as_str(), prompt)),
+            Event::PromptMaterialized { .. } => {
+                let (location, prompt) = queued.take().expect("validated prompt");
+                cwd = location;
+                title.get_or_insert_with(|| user_text(prompt).chars().take(60).collect());
+            }
+            _ => {}
+        }
+    }
+    Session {
+        id: journal.session_id.clone(),
+        cwd: cwd.to_owned(),
+        last_model: last_model.cloned(),
+        title,
+    }
 }
 
 fn activity_at(journal: &Journal) -> &str {
@@ -4284,16 +3875,29 @@ fn write_json_line(file: &mut File, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: impl AsRef<[u8]>) -> String {
-    bytes
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    crate::random::hex(&Sha256::digest(bytes))
 }
 
 fn canonical_json(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("serializing a JSON value cannot fail")
+}
+
+#[cfg(test)]
+fn test_origin(model: &ResolvedModelRef, api: ModelApi) -> ProviderOrigin {
+    ProviderOrigin {
+        canonical_model_ref: model.canonical.clone(),
+        provider_id: model.provider_id.clone(),
+        api: api.name().into(),
+        endpoint: match api {
+            ModelApi::ChatCompletions => "http://localhost/chat/completions",
+            ModelApi::Responses => "http://localhost/responses",
+            ModelApi::AnthropicMessages => "https://example.test/v1/messages",
+        }
+        .into(),
+        wire_model: model.model_id.clone(),
+        effort: model.effort.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -4306,6 +3910,62 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let session = store.create_session_seeded("system").unwrap();
         (store, session)
+    }
+
+    fn claim_bash(store: &Store, id: &str, risk: &str, names: &[&str]) -> Vec<i64> {
+        let calls = names
+            .iter()
+            .map(|name| ToolCall {
+                id: name.to_string(),
+                arguments: serde_json::json!({"title": "inspect", "risk": risk, "command": "true"})
+                    .to_string(),
+            })
+            .collect();
+        let message = Message::assistant(None, None, Some(calls), None);
+        let (_, ids) = store.append_message_with_bash_calls(id, &message).unwrap();
+        ids
+    }
+
+    fn complete_bash(
+        store: &Store,
+        id: &str,
+        call_id: i64,
+        output: &str,
+        attachments: &[ToolAttachment],
+    ) {
+        store.start_bash_attempt(id, call_id, false).unwrap();
+        store
+            .persist_bash_result(
+                id,
+                BashResultRecord {
+                    bash_call_id: call_id,
+                    outcome: "completed",
+                    exit_code: Some(0),
+                    duration_ms: Some(7),
+                    mounts: &Default::default(),
+                },
+                output,
+                attachments,
+            )
+            .unwrap();
+    }
+
+    fn answer(store: &Store, id: &str, text: &str) {
+        let message = Message::assistant(Some(text.into()), None, None, None);
+        store.append_message(id, &message).unwrap();
+    }
+
+    fn resumable_answer(store: &Store, id: &str, turn: &str) {
+        let exchange = store.start_test_provider_request(id, turn).unwrap();
+        store
+            .complete_resumable_assistant_exchange(
+                id,
+                &exchange,
+                &Message::assistant(None, None, None, None),
+                None,
+                None,
+            )
+            .unwrap();
     }
 
     fn context_test_config(source_key: Option<&str>, target_key: Option<&str>) -> Config {
@@ -4436,40 +4096,11 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"test".into())
             .unwrap();
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: "source/model".into(),
-                provider_id: "source".into(),
-                model_id: "model".into(),
-                effort: None,
-                processing: None,
-            },
-            cache_key: None,
-            messages: store.load_context_messages(&session.id).unwrap(),
-        };
-        let native = request.json(ModelApi::ChatCompletions).unwrap();
+        let api = ModelApi::ChatCompletions;
+        let request = store.test_request(&session.id, "source/model").unwrap();
+        let native = request.json(api).unwrap();
         let exchange = store
-            .start_provider_request(
-                &session.id,
-                &turn,
-                ProviderOrigin {
-                    canonical_model_ref: "source/model".into(),
-                    provider_id: "source".into(),
-                    api: "chat_completions".into(),
-                    endpoint: "http://localhost/chat/completions".into(),
-                    wire_model: "model".into(),
-                    effort: None,
-                },
-                store
-                    .request_recipe(
-                        ModelApi::ChatCompletions.request_format(),
-                        &native,
-                        serde_json::json!({
-                            "native_replay_origins": [],
-                        }),
-                    )
-                    .unwrap(),
-            )
+            .record_request(&session.id, &turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange_record(
@@ -4506,41 +4137,11 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"test".into())
             .unwrap();
-        let replay_messages = store.load_context_messages(&session.id).unwrap();
-        let replay_request = Request {
-            model: ResolvedModelRef {
-                canonical: "legacy/model".into(),
-                provider_id: "legacy".into(),
-                model_id: "model".into(),
-                effort: None,
-                processing: None,
-            },
-            cache_key: None,
-            messages: replay_messages.clone(),
-        };
-        let replay_native = replay_request.json(ModelApi::Responses).unwrap();
+        let api = ModelApi::Responses;
+        let request = store.test_request(&session.id, "target/model").unwrap();
+        let native = request.json(api).unwrap();
         let replay_exchange = store
-            .start_provider_request(
-                &session.id,
-                &turn,
-                ProviderOrigin {
-                    canonical_model_ref: "legacy/model".into(),
-                    provider_id: "legacy".into(),
-                    api: ModelApi::Responses.name().into(),
-                    endpoint: "http://localhost/responses".into(),
-                    wire_model: "model".into(),
-                    effort: None,
-                },
-                store
-                    .request_recipe(
-                        ModelApi::Responses.request_format(),
-                        &replay_native,
-                        serde_json::json!({
-                            "native_replay_origins": native_replay_origins(&replay_messages),
-                        }),
-                    )
-                    .unwrap(),
-            )
+            .record_request(&session.id, &turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange(
@@ -4551,13 +4152,13 @@ mod tests {
                     None,
                     None,
                     Some(NativeReplay {
-                        provider_id: "legacy".into(),
+                        provider_id: "target".into(),
                         endpoint: "http://localhost/responses".into(),
                         model: "model".into(),
                         payload: NativeReplayPayload::ResponsesOutput(vec![
                             serde_json::json!({
                                 "type": "reasoning",
-                                "encrypted_content": "x".repeat(1_000_000),
+                                "encrypted_content": "opaque",
                             }),
                             serde_json::json!({
                                 "type": "message",
@@ -4570,74 +4171,22 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut config = context_test_config(Some("shared"), Some("shared"));
-        config.providers = OrderedMap::from_iter([
-            (
-                "source".into(),
-                ProviderConfig {
-                    endpoint: "http://localhost/responses".into(),
-                    api_key_env: String::new(),
-                    models: OrderedMap::from_iter([(
-                        "model".into(),
-                        ModelConfig {
-                            context_window: Some(200_000),
-                            supported_efforts: None,
-                            replay_key: Some("shared".into()),
-                        },
-                    )]),
-                },
-            ),
-            (
-                "legacy".into(),
-                ProviderConfig {
-                    endpoint: "http://localhost/responses".into(),
-                    api_key_env: String::new(),
-                    models: OrderedMap::from_iter([(
-                        "model".into(),
-                        ModelConfig {
-                            context_window: Some(200_000),
-                            supported_efforts: None,
-                            replay_key: Some("shared".into()),
-                        },
-                    )]),
-                },
-            ),
-        ]);
-        let target = crate::models::resolve_model_ref(&config, "source/model").unwrap();
-        let messages = filter_native_replay_for_config(
-            &store.load_context_messages(&session.id).unwrap(),
-            &config,
-            &target,
-            ModelApi::Responses,
-        );
-        let request = Request {
-            model: target.clone(),
-            cache_key: None,
-            messages: messages.clone(),
+        let replay_config = |source_key| {
+            let mut config = context_test_config(Some(source_key), Some("shared"));
+            for (_, provider) in config.providers.iter_mut() {
+                provider.endpoint = "http://localhost/responses".into();
+            }
+            config
         };
-        let native = request.json(ModelApi::Responses).unwrap();
+        let config = replay_config("shared");
+        let target = crate::models::resolve_model_ref(&config, "source/model").unwrap();
+        let mut request = store.test_request(&session.id, "source/model").unwrap();
+        request.messages =
+            filter_native_replay_for_config(&request.messages, &config, &target, api);
+        assert_eq!(native_replay_origins(&request.messages).len(), 1);
+        let native = request.json(api).unwrap();
         let exchange = store
-            .start_provider_request(
-                &session.id,
-                &store.current_turn_id(&session.id).unwrap(),
-                ProviderOrigin {
-                    canonical_model_ref: target.canonical.clone(),
-                    provider_id: target.provider_id.clone(),
-                    api: ModelApi::Responses.name().into(),
-                    endpoint: "http://localhost/responses".into(),
-                    wire_model: target.model_id.clone(),
-                    effort: None,
-                },
-                store
-                    .request_recipe(
-                        ModelApi::Responses.request_format(),
-                        &native,
-                        serde_json::json!({
-                            "native_replay_origins": native_replay_origins(&messages),
-                        }),
-                    )
-                    .unwrap(),
-            )
+            .record_request(&session.id, &turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange(
@@ -4663,18 +4212,7 @@ mod tests {
             }
         );
 
-        config
-            .providers
-            .iter_mut()
-            .find(|(provider, _)| provider.as_str() == "source")
-            .unwrap()
-            .1
-            .models
-            .iter_mut()
-            .find(|(model, _)| model.as_str() == "model")
-            .unwrap()
-            .1
-            .replay_key = Some("changed".into());
+        let config = replay_config("changed");
         let target = crate::models::resolve_model_ref(&config, "source/model").unwrap();
         assert!(
             !store
@@ -4706,7 +4244,7 @@ mod tests {
                 crate::bash::TrapLevel::Destructive,
             )
             .unwrap();
-        let source_turn_id = store
+        store
             .start_compaction_turn(
                 &session.id,
                 CompactionStart {
@@ -4724,18 +4262,7 @@ mod tests {
             store.pending_trap_level(&session.id).unwrap(),
             crate::bash::TrapLevel::Reversible
         );
-        let exchange = store
-            .start_test_provider_request(&session.id, &source_turn_id)
-            .unwrap();
-        store
-            .complete_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(Some("summary".into()), None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        answer(&store, &session.id, "summary");
         let config = context_test_config(None, None);
         let target = crate::models::resolve_model_ref(&config, "source/model").unwrap();
         let projected = store
@@ -4762,6 +4289,7 @@ mod tests {
             matches!(&store.load(&session.id).unwrap().events.last().unwrap().event,
             Event::CompactionApplied { mounts: snapshot, .. } if snapshot == &mounts)
         );
+        assert!(store.current_turn_id(&session.id).is_err());
         let after = [("after".into(), wrapper)].into();
         store.register_mounts(&session.id, &after).unwrap();
         let mut expected = mounts;
@@ -4787,108 +4315,66 @@ mod tests {
     #[test]
     fn context_preserves_user_and_tool_attachments() {
         let (store, session) = test_session();
+        let image = Attachment {
+            filename: "image.png".into(),
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3],
+        };
+        let prompt = UserContent::Parts(vec![
+            ContentPart::Text {
+                text: "before".into(),
+            },
+            ContentPart::Attachment {
+                attachment: image.clone(),
+            },
+            ContentPart::Text {
+                text: "after".into(),
+            },
+        ]);
         store
-            .append_message(
-                &session.id,
-                &Message::User {
-                    content: UserContent::Parts(vec![
-                        ContentPart::Text {
-                            text: "before".into(),
-                        },
-                        ContentPart::Attachment {
-                            attachment: Attachment {
-                                filename: "image.png".into(),
-                                media_type: "image/png".into(),
-                                data: vec![1, 2, 3],
-                            },
-                        },
-                        ContentPart::Text {
-                            text: "after".into(),
-                        },
-                    ]),
-                },
-            )
+            .start_turn(&session.id, "/tmp", None, &prompt)
             .unwrap();
-
+        let call_id = claim_bash(&store, &session.id, "readonly", &["call"])[0];
+        let tool = ToolAttachment {
+            attachment: Attachment {
+                filename: "result.png".into(),
+                media_type: "image/png".into(),
+                data: vec![4, 5, 6],
+            },
+            detail: ImageDetail::High,
+            object_sha256: None,
+        };
+        complete_bash(
+            &store,
+            &session.id,
+            call_id,
+            "result",
+            std::slice::from_ref(&tool),
+        );
         let context = store.load_context_messages(&session.id).unwrap();
-        assert!(matches!(
-            context.last(),
-            Some(Message::User {
+        let [
+            ..,
+            Message::User {
                 content: UserContent::Parts(parts),
-            }) if matches!(
-                parts.as_slice(),
-                [
-                    ContentPart::Text { text: before },
-                    ContentPart::Attachment {
-                        attachment: Attachment { filename, data, .. },
-                    },
-                    ContentPart::Text { text: after },
-                ] if before == "before"
-                    && filename == "image.png"
-                    && data == &[1, 2, 3]
-                    && after == "after"
-            )
-        ));
-
-        let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "call".into(),
-                        arguments: r#"{"title":"view","risk":"readonly","command":"true"}"#.into(),
-                    }]),
-                    None,
-                ),
-            )
-            .unwrap();
-        store
-            .start_bash_attempt(&session.id, call_ids[0], false)
-            .unwrap();
-        store
-            .persist_bash_result(
-                &session.id,
-                BashResultRecord {
-                    bash_call_id: call_ids[0],
-                    outcome: "completed",
-                    exit_code: Some(0),
-                    duration_ms: Some(1),
-                    mounts: &Default::default(),
-                },
-                "result",
-                &[ToolAttachment {
-                    attachment: Attachment {
-                        filename: "result.png".into(),
-                        media_type: "image/png".into(),
-                        data: vec![4, 5, 6],
-                    },
-                    detail: ImageDetail::High,
-                    object_sha256: None,
-                }],
-            )
-            .unwrap();
-        let context = store.load_context_messages(&session.id).unwrap();
-        let result = context
-            .iter()
-            .find(|message| matches!(message, Message::Tool { .. }))
-            .unwrap();
-        assert!(matches!(
-            result,
+            },
+            Message::Assistant { .. },
             Message::Tool {
                 content,
                 attachments,
                 ..
-            } if content == "result"
-                && matches!(
-                    attachments.as_slice(),
-                    [ToolAttachment {
-                        attachment: Attachment { filename, data, .. },
-                        ..
-                    }] if filename == "result.png" && data == &[4, 5, 6]
-                )
-        ));
+            },
+        ] = context.as_slice()
+        else {
+            panic!("unexpected attachment context: {context:?}")
+        };
+        assert!(matches!(parts.as_slice(), [
+            ContentPart::Text { text: before }, ContentPart::Attachment { attachment }, ContentPart::Text { text: after },
+        ] if before == "before" && attachment == &image && after == "after"));
+        assert_eq!(content, "result");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].attachment, tool.attachment);
+        assert_eq!(attachments[0].detail, tool.detail);
+        assert!(attachments[0].object_sha256.is_some());
     }
 
     #[test]
@@ -4968,29 +4454,23 @@ mod tests {
         let path = store.session_path(&unsupported.id);
         let before = std::fs::read(&path).unwrap();
 
+        let expected = UnsupportedSessionVersion {
+            session_id: Some(unsupported.id.clone()),
+            found: FORMAT_VERSION - 1,
+            supported: FORMAT_VERSION,
+        };
         let error = store.get_session(&unsupported.id).unwrap_err();
         assert_eq!(
             error.downcast_ref::<UnsupportedSessionVersion>(),
-            Some(&UnsupportedSessionVersion {
-                session_id: Some(unsupported.id.clone()),
-                found: FORMAT_VERSION - 1,
-                supported: FORMAT_VERSION,
-            })
+            Some(&expected)
         );
         assert!(store.current_session().is_err());
+        assert!(store.acquire_session_lock(&unsupported.id).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
-
         let listing = store.list_sessions(20).unwrap();
         assert_eq!(listing.sessions.len(), 1);
         assert_eq!(listing.sessions[0].0.id, supported.id);
-        assert_eq!(
-            listing.skipped,
-            vec![UnsupportedSessionVersion {
-                session_id: Some(unsupported.id),
-                found: FORMAT_VERSION - 1,
-                supported: FORMAT_VERSION,
-            }]
-        );
+        assert_eq!(listing.skipped, [expected]);
     }
 
     #[test]
@@ -5023,23 +4503,7 @@ mod tests {
                 },
             )
             .unwrap();
-        store
-            .start_bash_attempt(&session.id, call_ids[0], false)
-            .unwrap();
-        store
-            .persist_bash_result(
-                &session.id,
-                BashResultRecord {
-                    bash_call_id: call_ids[0],
-                    outcome: "completed",
-                    exit_code: Some(0),
-                    duration_ms: Some(7),
-                    mounts: &Default::default(),
-                },
-                "ok",
-                &[],
-            )
-            .unwrap();
+        complete_bash(&store, &session.id, call_ids[0], "ok", &[]);
 
         assert_eq!(
             store.transcript_events(&session.id).unwrap(),
@@ -5080,25 +4544,7 @@ mod tests {
         store
             .start_turn(&session.id, "/tmp", None, &"run".into())
             .unwrap();
-        let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(
-                        ["first", "second"]
-                            .into_iter()
-                            .map(|id| ToolCall {
-                                id: id.into(),
-                                arguments: r#"{"risk":"readonly","command":"true"}"#.into(),
-                            })
-                            .collect(),
-                    ),
-                    None,
-                ),
-            )
-            .unwrap();
+        let call_ids = claim_bash(&store, &session.id, "readonly", &["first", "second"]);
         store
             .start_bash_attempt(&session.id, call_ids[0], false)
             .unwrap();
@@ -5137,22 +4583,20 @@ mod tests {
                 Message::Tool {
                     attachments,
                     tool_call_id,
-                    ..
-                } => Some((tool_call_id.as_str(), attachments)),
+                    content,
+                } => {
+                    assert!(attachments.is_empty());
+                    Some((tool_call_id.as_str(), content.as_str()))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            recovered
-                .iter()
-                .map(|(tool_call_id, _)| *tool_call_id)
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
-        assert!(
-            recovered
-                .iter()
-                .all(|(_, attachments)| attachments.is_empty())
+            recovered,
+            [
+                ("first", INTERRUPTED_TOOL_RESULT),
+                ("second", SUPERSEDED_TOOL_RESULT)
+            ]
         );
     }
 
@@ -5162,21 +4606,7 @@ mod tests {
         store
             .start_turn(&session.id, "/tmp", None, &"run".into())
             .unwrap();
-        let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "destructive".into(),
-                        arguments: r#"{"title":"change","risk":"destructive","command":"true"}"#
-                            .into(),
-                    }]),
-                    None,
-                ),
-            )
-            .unwrap();
+        let call_ids = claim_bash(&store, &session.id, "destructive", &["destructive"]);
         store
             .start_bash_attempt(&session.id, call_ids[0], false)
             .unwrap();
@@ -5215,20 +4645,7 @@ mod tests {
         store
             .start_turn(&session.id, "/tmp", None, &"run".into())
             .unwrap();
-        let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "provider-call".into(),
-                        arguments: r#"{"risk":"readonly","command":"true"}"#.into(),
-                    }]),
-                    None,
-                ),
-            )
-            .unwrap();
+        let call_ids = claim_bash(&store, &session.id, "readonly", &["provider-call"]);
         let (manifest, objects) = store.attachment_paths(&session.id).unwrap();
         stage_bash_attachment(
             &manifest,
@@ -5243,30 +4660,8 @@ mod tests {
         )
         .unwrap();
         let attachments = read_bash_attachments(&manifest, &objects, call_ids[0]).unwrap();
-        store
-            .start_bash_attempt(&session.id, call_ids[0], false)
-            .unwrap();
-        store
-            .persist_bash_result(
-                &session.id,
-                BashResultRecord {
-                    bash_call_id: call_ids[0],
-                    outcome: "completed",
-                    exit_code: Some(0),
-                    duration_ms: Some(1),
-                    mounts: &Default::default(),
-                },
-                "done",
-                &attachments,
-            )
-            .unwrap();
-
-        let mut file = File::open(manifest).unwrap();
-        assert!(
-            parse_manifest(&complete_prefix(&mut file, true).unwrap())
-                .unwrap()
-                .is_empty()
-        );
+        complete_bash(&store, &session.id, call_ids[0], "done", &attachments);
+        assert!(std::fs::read(manifest).unwrap().is_empty());
     }
 
     #[test]
@@ -5302,41 +4697,13 @@ mod tests {
             let turn = store
                 .start_turn(&session.id, "/tmp", Some("/repo"), &"hello".into())
                 .unwrap();
-            let request = Request {
-                model: ResolvedModelRef {
-                    canonical: "test/model:high".into(),
-                    provider_id: "test".into(),
-                    model_id: "model".into(),
-                    effort: Some("high".into()),
-                    processing: None,
-                },
-                cache_key: Some(format!("mu:{}:agent", session.id)),
-                messages: store.load_context_messages(&session.id).unwrap(),
-            };
+            let mut request = store.test_request(&session.id, "test/model:high").unwrap();
+            request.cache_key = Some(format!("mu:{}:agent", session.id));
             let mut native = request.json(api).unwrap();
             native["extra_option"] = serde_json::json!({"nested": [null, false, {}]});
             native["stream"] = Value::Bool(false);
-            let recipe = store
-                .request_recipe(
-                    api.request_format(),
-                    &native,
-                    serde_json::json!({"native_replay_origins": []}),
-                )
-                .unwrap();
             let exchange = store
-                .start_provider_request(
-                    &session.id,
-                    &turn,
-                    ProviderOrigin {
-                        canonical_model_ref: request.model.canonical.clone(),
-                        provider_id: request.model.provider_id.clone(),
-                        api: api.name().into(),
-                        endpoint: "https://example.test".into(),
-                        wire_model: request.model.model_id.clone(),
-                        effort: request.model.effort.clone(),
-                    },
-                    recipe,
-                )
+                .record_request(&session.id, &turn, api, &request, &native)
                 .unwrap();
             let reopened = Store::open(&store.root).unwrap();
             assert_eq!(
@@ -5374,38 +4741,11 @@ mod tests {
                     "test/model:high{}",
                     processing.map_or(String::new(), |p| format!("@{p}"))
                 );
-                let request = Request {
-                    model: ResolvedModelRef {
-                        canonical: canonical.clone(),
-                        provider_id: "test".into(),
-                        model_id: "model".into(),
-                        effort: Some("high".into()),
-                        processing: processing.map(str::to_owned),
-                    },
-                    cache_key: Some(format!("test/model:{}:0", session.id)),
-                    messages: store.load_context_messages(&session.id).unwrap(),
-                };
+                let mut request = store.test_request(&session.id, &canonical).unwrap();
+                request.cache_key = Some(format!("test/model:{}:0", session.id));
                 let native = request.json(api).unwrap();
                 let exchange = store
-                    .start_provider_request(
-                        &session.id,
-                        &turn,
-                        ProviderOrigin {
-                            canonical_model_ref: canonical.clone(),
-                            provider_id: "test".into(),
-                            api: api.name().into(),
-                            endpoint: "https://example.test".into(),
-                            wire_model: "model".into(),
-                            effort: Some("high".into()),
-                        },
-                        store
-                            .request_recipe(
-                                api.request_format(),
-                                &native,
-                                serde_json::json!({"native_replay_origins":[]}),
-                            )
-                            .unwrap(),
-                    )
+                    .record_request(&session.id, &turn, api, &request, &native)
                     .unwrap();
                 let response = serde_json::json!({"service_tier":"default"});
                 store
@@ -5477,46 +4817,14 @@ mod tests {
             )
             .unwrap();
 
-        let mut messages = store.load_context_messages(&session.id).unwrap();
-        messages.push(Message::User {
+        let api = ModelApi::AnthropicMessages;
+        let mut request = store.test_request(&session.id, "test/model:high").unwrap();
+        request.messages.push(Message::User {
             content: RESUME_PROMPT.into(),
         });
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: "test/model:high".into(),
-                provider_id: "test".into(),
-                model_id: "model".into(),
-                effort: Some("high".into()),
-                processing: None,
-            },
-            cache_key: None,
-            messages: messages.clone(),
-        };
-        let native = request.json(ModelApi::AnthropicMessages).unwrap();
-        let recipe = store
-            .request_recipe(
-                ModelApi::AnthropicMessages.request_format(),
-                &native,
-                serde_json::json!({
-                    "native_replay_origins":
-                        crate::provider::native_replay_origins(&messages),
-                }),
-            )
-            .unwrap();
+        let native = request.json(api).unwrap();
         let resumed = store
-            .start_provider_request(
-                &session.id,
-                &turn,
-                ProviderOrigin {
-                    canonical_model_ref: request.model.canonical.clone(),
-                    provider_id: request.model.provider_id.clone(),
-                    api: "anthropic_messages".into(),
-                    endpoint: endpoint.into(),
-                    wire_model: request.model.model_id.clone(),
-                    effort: request.model.effort.clone(),
-                },
-                recipe,
-            )
+            .record_request(&session.id, &turn, api, &request, &native)
             .unwrap();
 
         assert_eq!(
@@ -5531,7 +4839,7 @@ mod tests {
     fn recorded_replay_selection_reconstructs_exactly_after_model_change() {
         let api = ModelApi::ChatCompletions;
         let (store, session) = test_session();
-        store
+        let turn = store
             .start_turn(&session.id, "/tmp", None, &"run".into())
             .unwrap();
         let (_, call_ids) = store
@@ -5557,50 +4865,16 @@ mod tests {
                 ),
             )
             .unwrap();
-        store
-            .start_bash_attempt(&session.id, call_ids[0], false)
-            .unwrap();
-        store
-            .persist_bash_result(
-                &session.id,
-                BashResultRecord {
-                    bash_call_id: call_ids[0],
-                    outcome: "completed",
-                    exit_code: Some(0),
-                    duration_ms: Some(1),
-                    mounts: &Default::default(),
-                },
-                "/tmp",
-                &[],
-            )
-            .unwrap();
+        complete_bash(&store, &session.id, call_ids[0], "/tmp", &[]);
 
         let reopened = Store::open(&store.root).unwrap();
-        let messages = reopened.load_context_messages(&session.id).unwrap();
-        let replay = messages.iter().find_map(|message| match message {
-            Message::Assistant {
-                native_replay: Some(native),
-                ..
-            } => Some(native),
-            _ => None,
-        });
-        assert_eq!(replay.unwrap().provider_id, "test");
-
-        let replay_origins = crate::provider::native_replay_origins(&messages);
-        let request_messages =
-            crate::provider::filter_native_replay_for_origins(&messages, api, &replay_origins);
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: "target/other-model".into(),
-                provider_id: "target".into(),
-                model_id: "other-model".into(),
-                effort: None,
-                processing: None,
-            },
-            cache_key: None,
-            messages: request_messages,
-        };
-        let endpoint = "https://target.test/v1/chat/completions";
+        let mut request = reopened
+            .test_request(&session.id, "target/other-model")
+            .unwrap();
+        let origins = native_replay_origins(&request.messages);
+        assert_eq!(origins[0].provider_id, "test");
+        request.messages =
+            crate::provider::filter_native_replay_for_origins(&request.messages, api, &origins);
         let native = request.json(api).unwrap();
         let assistant = native["messages"]
             .as_array()
@@ -5610,29 +4884,8 @@ mod tests {
             .unwrap();
         assert_eq!(assistant["reasoning_opaque"], "token");
         assert_eq!(assistant["reasoning_text"], "trace");
-        let recipe = store
-            .request_recipe(
-                api.request_format(),
-                &native,
-                serde_json::json!({
-                    "native_replay_origins": replay_origins,
-                }),
-            )
-            .unwrap();
         let exchange = store
-            .start_provider_request(
-                &session.id,
-                &store.current_turn_id(&session.id).unwrap(),
-                ProviderOrigin {
-                    canonical_model_ref: request.model.canonical.clone(),
-                    provider_id: request.model.provider_id.clone(),
-                    api: api.name().into(),
-                    endpoint: endpoint.into(),
-                    wire_model: request.model.model_id.clone(),
-                    effort: None,
-                },
-                recipe,
-            )
+            .record_request(&session.id, &turn, api, &request, &native)
             .unwrap();
 
         assert_eq!(
@@ -5650,17 +4903,7 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"hello".into())
             .unwrap();
-        let request = Request {
-            model: ResolvedModelRef {
-                canonical: "test/model".into(),
-                provider_id: "test".into(),
-                model_id: "model".into(),
-                effort: None,
-                processing: None,
-            },
-            cache_key: None,
-            messages: store.load_context_messages(&session.id).unwrap(),
-        };
+        let request = store.test_request(&session.id, "test/model").unwrap();
         let native = request.json(ModelApi::ChatCompletions).unwrap();
         let recipe = store
             .request_recipe(
@@ -5676,14 +4919,7 @@ mod tests {
                 Event::ProviderRequested {
                     turn_id: turn,
                     exchange_id: exchange.clone(),
-                    origin: ProviderOrigin {
-                        canonical_model_ref: "test/model".into(),
-                        provider_id: "test".into(),
-                        api: "test".into(),
-                        endpoint: String::new(),
-                        wire_model: "model".into(),
-                        effort: None,
-                    },
+                    origin: test_origin(&request.model, ModelApi::ChatCompletions),
                     request_recipe: recipe,
                 },
             )
@@ -5725,38 +4961,48 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_provider_tool_call_ids_are_rejected_before_persistence() {
-        let (store, session) = test_session();
-        let turn = store
-            .start_turn(&session.id, "/tmp", None, &"hello".into())
-            .unwrap();
-        let exchange = store
-            .start_test_provider_request(&session.id, &turn)
-            .unwrap();
+    fn invalid_assistant_responses_are_audited_without_accepting_the_message() {
         let call = ToolCall {
             id: "call_1".into(),
             arguments: r#"{"risk":"readonly","command":"pwd"}"#.into(),
         };
-
-        store
-            .complete_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(None, None, Some(vec![call.clone(), call]), None),
-                None,
-                None,
-            )
-            .unwrap_err();
-
-        assert!(store.load_context_messages(&session.id).is_ok());
-        assert!(!store.is_session_clean(&session.id).unwrap());
-        let events = store.audit_events(&session.id).unwrap();
-        assert!(events.iter().any(|event| {
-            event["type"] == "provider_failed" && event["error_class"] == "invalid_response"
-        }));
-        assert!(!events.iter().any(|event| {
-            event["type"] == "provider_completed" && event["exchange_id"] == exchange
-        }));
+        let mismatched = NativeReplay {
+            provider_id: "other".into(),
+            endpoint: String::new(),
+            model: "model".into(),
+            payload: NativeReplayPayload::ChatReasoning("trace".into()),
+        };
+        for message in [
+            Message::assistant(None, None, Some(vec![call.clone(), call]), None),
+            Message::assistant(Some("answer".into()), None, None, Some(mismatched)),
+            Message::User {
+                content: "invalid".into(),
+            },
+        ] {
+            let (store, session) = test_session();
+            let turn = store
+                .start_turn(&session.id, "/tmp", None, &"work".into())
+                .unwrap();
+            let exchange = store
+                .start_test_provider_request(&session.id, &turn)
+                .unwrap();
+            let error = store
+                .complete_assistant_exchange(&session.id, &exchange, &message, None, None)
+                .unwrap_err();
+            assert!(store.load_context_messages(&session.id).is_ok());
+            assert!(!store.is_session_clean(&session.id).unwrap());
+            let events = store.audit_events(&session.id).unwrap();
+            let failed = events.last().unwrap();
+            assert_eq!(failed["type"], "provider_failed");
+            assert_eq!(failed["exchange_id"], exchange);
+            assert_eq!(failed["error_class"], "invalid_response");
+            assert_eq!(failed["error"]["message"], error.to_string());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event["type"] == "provider_completed")
+            );
+        }
     }
 
     #[test]
@@ -5839,18 +5085,7 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"work".into())
             .unwrap();
-        let exchange = store
-            .start_test_provider_request(&session.id, &turn)
-            .unwrap();
-        store
-            .complete_resumable_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(None, None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        resumable_answer(&store, &session.id, &turn);
 
         assert!(!store.is_session_clean(&session.id).unwrap());
         assert!(store.resume_reminder_needed(&session.id).unwrap());
@@ -5927,18 +5162,7 @@ mod tests {
                 .is_err()
         );
 
-        let final_exchange = store
-            .start_test_provider_request(&session.id, &compaction_turn)
-            .unwrap();
-        store
-            .complete_assistant_exchange(
-                &session.id,
-                &final_exchange,
-                &Message::assistant(Some("final".into()), None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        answer(&store, &session.id, "final");
         assert_eq!(
             store
                 .pending_compaction_summary(&session.id, &compaction_turn)
@@ -5949,62 +5173,13 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_native_replay_origin_is_audited_as_invalid() {
-        let (store, session) = test_session();
-        let turn = store
-            .start_turn(&session.id, "/tmp", None, &"work".into())
-            .unwrap();
-        let exchange = store
-            .start_test_provider_request(&session.id, &turn)
-            .unwrap();
-        store
-            .complete_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(
-                    Some("answer".into()),
-                    None,
-                    None,
-                    Some(NativeReplay {
-                        provider_id: "other".into(),
-                        endpoint: String::new(),
-                        model: "model".into(),
-                        payload: NativeReplayPayload::ChatReasoning("trace".into()),
-                    }),
-                ),
-                None,
-                None,
-            )
-            .unwrap_err();
-        assert!(
-            store
-                .audit_events(&session.id)
-                .unwrap()
-                .iter()
-                .any(|event| {
-                    event["type"] == "provider_failed" && event["error_class"] == "invalid_response"
-                })
-        );
-    }
-
-    #[test]
     fn new_prompt_supersedes_unused_resume_without_synthetic_message() {
         let (store, session) = test_session();
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"work".into())
             .unwrap();
-        let exchange = store
-            .start_test_provider_request(&session.id, &turn)
-            .unwrap();
-        store
-            .complete_resumable_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(None, None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        resumable_answer(&store, &session.id, &turn);
+
         store
             .start_turn(&session.id, "/tmp", None, &"new direction".into())
             .unwrap();
@@ -6028,56 +5203,21 @@ mod tests {
             store
                 .start_turn(&session.id, "/work", None, &format!("turn {turn}").into())
                 .unwrap();
-            let (_, call_ids) = store
-                .append_message_with_bash_calls(
-                    &session.id,
-                    &Message::assistant(
-                        None,
-                        None,
-                        Some(vec![ToolCall {
-                            id: "reused-provider-id".into(),
-                            arguments: r#"{"title":"inspect","risk":"readonly","command":"true"}"#
-                                .into(),
-                        }]),
-                        None,
-                    ),
-                )
-                .unwrap();
+            let call_id = claim_bash(&store, &session.id, "readonly", &["reused-provider-id"])[0];
             if turn == 2 {
                 store
                     .persist_bash_not_attempted(
                         &session.id,
-                        call_ids[0],
+                        call_id,
                         BashNotAttemptedReason::Abandoned,
                         "output",
                     )
                     .unwrap();
             } else {
-                store
-                    .start_bash_attempt(&session.id, call_ids[0], false)
-                    .unwrap();
-                store
-                    .persist_bash_result(
-                        &session.id,
-                        BashResultRecord {
-                            bash_call_id: call_ids[0],
-                            outcome: "completed",
-                            exit_code: Some(0),
-                            duration_ms: Some(1),
-                            mounts: &Default::default(),
-                        },
-                        "output",
-                        &[],
-                    )
-                    .unwrap();
+                complete_bash(&store, &session.id, call_id, "output", &[]);
             }
-            store
-                .append_message(
-                    &session.id,
-                    &Message::assistant(Some("done".into()), None, None, None),
-                )
-                .unwrap();
-            durable_ids.push(call_ids[0]);
+            answer(&store, &session.id, "done");
+            durable_ids.push(call_id);
         }
 
         let projection = store.load_context_projection(&session.id).unwrap();
@@ -6097,7 +5237,7 @@ mod tests {
             durable_ids
         );
         let (_, elided_indices) = crate::compaction::emergency_projection(
-            &projection.messages,
+            projection.messages,
             10_000,
             projection.last_input,
         );
@@ -6124,7 +5264,7 @@ mod tests {
 
         // Skip an already-elided occurrence without rematching its provider ID.
         let (projected, elided_indices) =
-            crate::compaction::emergency_projection(&context, 10_000, None);
+            crate::compaction::emergency_projection(context, 10_000, None);
         assert_eq!(elided_indices, [result_indices[0], result_indices[2]]);
         assert_eq!(
             elided_indices
@@ -6183,22 +5323,11 @@ mod tests {
     #[test]
     fn continued_epoch_owns_its_tool_calls_and_resume_state() {
         let (store, session) = test_session();
-        let turn = store
+        store
             .start_turn(&session.id, "/work", None, &"task".into())
             .unwrap();
-        let exchange = store
-            .start_test_provider_request(&session.id, &turn)
-            .unwrap();
+        answer(&store, &session.id, "partial");
         store
-            .complete_assistant_exchange(
-                &session.id,
-                &exchange,
-                &Message::assistant(Some("partial".into()), None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
-        let compaction_turn = store
             .start_compaction_turn(
                 &session.id,
                 CompactionStart {
@@ -6212,18 +5341,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let summary_exchange = store
-            .start_test_provider_request(&session.id, &compaction_turn)
-            .unwrap();
-        store
-            .complete_assistant_exchange(
-                &session.id,
-                &summary_exchange,
-                &Message::assistant(Some("summary".into()), None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        answer(&store, &session.id, "summary");
         store
             .apply_compaction(
                 &session.id,
@@ -6236,62 +5354,36 @@ mod tests {
             .unwrap();
         let continuation_turn = store.current_turn_id(&session.id).unwrap();
 
-        let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "continued-call".into(),
-                        arguments: r#"{"title":"inspect","risk":"readonly","command":"true"}"#
-                            .into(),
-                    }]),
-                    None,
-                ),
-            )
-            .unwrap();
-        store
-            .start_bash_attempt(&session.id, call_ids[0], false)
-            .unwrap();
-        store
-            .persist_bash_result(
-                &session.id,
-                BashResultRecord {
-                    bash_call_id: call_ids[0],
-                    outcome: "completed",
-                    exit_code: Some(0),
-                    duration_ms: Some(1),
-                    mounts: &Default::default(),
-                },
-                "ok",
-                &[],
-            )
-            .unwrap();
-        let bash_turn = store
-            .audit_events(&session.id)
-            .unwrap()
-            .into_iter()
-            .find(|event| event["type"] == "bash_completed" && event["call_id"] == call_ids[0])
-            .unwrap();
-        assert!(bash_turn.get("turn_id").is_none());
-        assert_eq!(
-            call_turn_id(&store.load(&session.id).unwrap(), call_ids[0]).as_deref(),
-            Some(continuation_turn.as_str())
+        let call_id = claim_bash(&store, &session.id, "readonly", &["continued-call"])[0];
+        complete_bash(&store, &session.id, call_id, "ok", &[]);
+        let events = store.audit_events(&session.id).unwrap();
+        let [.., request, completion, _, result] = events.as_slice() else {
+            panic!("missing Bash exchange")
+        };
+        assert_eq!(request["turn_id"], continuation_turn);
+        assert_eq!(request["exchange_id"], completion["exchange_id"]);
+        assert_eq!(completion["projection"]["items"][0]["call_id"], call_id);
+        assert_eq!(result["type"], "bash_completed");
+        assert_eq!(result["call_id"], call_id);
+        assert!(result.get("turn_id").is_none());
+        let epoch = |n| {
+            store
+                .transcript_events_for_epoch(&session.id, Some(n))
+                .unwrap()
+        };
+        assert!(matches!(
+            epoch(0).as_slice(),
+            [
+                ..,
+                TranscriptEvent::Assistant { internal: true, .. },
+                TranscriptEvent::CompactionApplied { .. }
+            ]
+        ));
+        assert!(
+            matches!(epoch(1).as_slice(), [TranscriptEvent::Assistant { internal: false, items, .. }]
+            if matches!(items.as_slice(), [TranscriptAssistantItem::BashCall { result: Some(_), .. }]))
         );
-
-        let resume_exchange = store
-            .start_test_provider_request(&session.id, &continuation_turn)
-            .unwrap();
-        store
-            .complete_resumable_assistant_exchange(
-                &session.id,
-                &resume_exchange,
-                &Message::assistant(None, None, None, None),
-                None,
-                None,
-            )
-            .unwrap();
+        resumable_answer(&store, &session.id, &continuation_turn);
         assert!(store.resume_reminder_needed(&session.id).unwrap());
     }
 }

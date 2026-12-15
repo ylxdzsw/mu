@@ -26,40 +26,15 @@ pub(crate) async fn stream(
         .await;
     if state.stop_reason.as_deref() != Some("refusal") {
         delivery?;
-    }
-
-    if !state.terminal && state.stop_reason.as_deref() != Some("refusal") {
-        return Err(ProviderError::Transport(
-            "Anthropic stream ended before message_stop".into(),
-        ));
+        if !state.terminal {
+            return Err(ProviderError::Transport(
+                "Anthropic stream ended before message_stop".into(),
+            ));
+        }
     }
     let blocks = state.completed_blocks()?;
     let items = items_from_blocks(&blocks)?;
-    let has_tools = items
-        .iter()
-        .any(|item| matches!(item, AssistantItem::BashCall(_)));
-    if state.stop_reason.as_deref() == Some("tool_use") && !has_tools {
-        return Err(ProviderError::Protocol(
-            "Anthropic stopped for tool_use without a tool_use block".into(),
-        ));
-    }
-    if state.stop_reason.as_deref() == Some("model_context_window_exceeded") {
-        return Err(ProviderError::ContextLength {
-            detail: "Anthropic reported model_context_window_exceeded".into(),
-        });
-    }
-    let finish_reason = finish_reason(state.stop_reason.as_deref(), &blocks, has_tools);
-    let finish_reason = if state.stop_reason.as_deref() == Some("refusal") {
-        let mut detail = assistant_text(&items)
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "Anthropic refused the request".into());
-        if let Some(details) = &state.stop_details {
-            detail.push_str(&format!(": {details}"));
-        }
-        FinishReason::Refusal(detail)
-    } else {
-        finish_reason
-    };
+    let finish_reason = finish_reason(&state, &blocks, &items)?;
     let usage = state.usage.finish();
     let native_response = Some(serde_json::json!({
         "type": "message",
@@ -99,39 +74,35 @@ pub(crate) fn build_request_body(
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
     let mut system = None;
-    let mut wire_messages = Vec::new();
-    let mut saw_non_system = false;
+    let mut wire_messages = Vec::<Value>::new();
 
-    for message in &request.messages {
-        match message {
+    for (index, message) in request.messages.iter().enumerate() {
+        let (role, mut blocks) = match message {
             Message::System { content } => {
-                if saw_non_system || system.is_some() {
+                if index != 0 {
                     return Err(ProviderError::Protocol(
                         "Anthropic requires exactly one leading system message".into(),
                     ));
                 }
-                system = Some(content.clone());
+                system = Some(content);
+                continue;
             }
-            Message::User { content } => {
-                saw_non_system = true;
-                append_message(&mut wire_messages, "user", user_blocks(content)?)?;
-            }
+            Message::User { content } => ("user", user_blocks(content)?),
             Message::Assistant {
                 items,
                 native_replay,
             } => {
-                saw_non_system = true;
                 let blocks = assistant_blocks(items, native_replay.as_ref())?;
-                if !blocks.is_empty() {
-                    append_message(&mut wire_messages, "assistant", blocks)?;
+                if blocks.is_empty() {
+                    continue;
                 }
+                ("assistant", blocks)
             }
             Message::Tool {
                 content,
                 attachments,
                 tool_call_id,
             } => {
-                saw_non_system = true;
                 let result_content = if attachments.is_empty() {
                     Value::String(content.clone())
                 } else {
@@ -144,16 +115,20 @@ pub(crate) fn build_request_body(
                     }
                     Value::Array(parts)
                 };
-                append_message(
-                    &mut wire_messages,
+                (
                     "user",
                     vec![serde_json::json!({
-                        "type": "tool_result",
-                        "tool_use_id": tool_call_id,
-                        "content": result_content,
+                        "type": "tool_result", "tool_use_id": tool_call_id, "content": result_content,
                     })],
-                )?;
+                )
             }
+        };
+        if let Some(last) = wire_messages.last_mut()
+            && last["role"] == role
+        {
+            last["content"].as_array_mut().unwrap().append(&mut blocks);
+        } else {
+            wire_messages.push(serde_json::json!({"role": role, "content": blocks}));
         }
     }
 
@@ -179,29 +154,6 @@ pub(crate) fn build_request_body(
         body["output_config"] = serde_json::json!({"effort": effort});
     }
     Ok(body)
-}
-
-fn append_message(
-    messages: &mut Vec<Value>,
-    role: &str,
-    mut blocks: Vec<Value>,
-) -> Result<(), ProviderError> {
-    if let Some(last) = messages.last_mut()
-        && last["role"].as_str() == Some(role)
-    {
-        let content = last["content"].as_array_mut().ok_or_else(|| {
-            ProviderError::Protocol(
-                "invalid Anthropic message content while assembling request".into(),
-            )
-        })?;
-        content.append(&mut blocks);
-        return Ok(());
-    }
-    messages.push(serde_json::json!({
-        "role": role,
-        "content": blocks,
-    }));
-    Ok(())
 }
 
 fn user_blocks(content: &UserContent) -> Result<Vec<Value>, ProviderError> {
@@ -293,10 +245,10 @@ fn assistant_blocks(
 
 #[derive(Default)]
 struct AnthropicStreamState {
-    blocks: Vec<Option<Value>>,
-    open_blocks: BTreeSet<usize>,
-    tool_indexes: BTreeMap<usize, usize>,
-    tool_arguments: BTreeMap<usize, String>,
+    blocks: BTreeMap<usize, Value>,
+    open_blocks: BTreeMap<usize, Value>,
+    tool_arguments: BTreeMap<usize, (usize, String)>,
+    next_tool: usize,
     reasoning_index: Option<usize>,
     stop_reason: Option<String>,
     stop_details: Option<Value>,
@@ -305,30 +257,19 @@ struct AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
-    fn block_mut(&mut self, index: usize) -> Result<&mut Value, ProviderError> {
-        self.blocks
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or_else(|| {
-                ProviderError::Protocol(format!(
-                    "Anthropic delta references missing content block {index}"
-                ))
-            })
-    }
-
-    fn completed_blocks(&self) -> Result<Vec<Value>, ProviderError> {
+    fn completed_blocks(&mut self) -> Result<Vec<Value>, ProviderError> {
         if !self.open_blocks.is_empty() {
             return Err(ProviderError::Protocol(format!(
                 "Anthropic stream ended with unclosed content blocks: {:?}",
-                self.open_blocks
+                self.open_blocks.keys().collect::<BTreeSet<_>>()
             )));
         }
-        if self.blocks.iter().any(Option::is_none) {
+        if self.blocks.keys().copied().ne(0..self.blocks.len()) {
             return Err(ProviderError::Protocol(
                 "Anthropic stream left a gap in content block indexes".into(),
             ));
         }
-        Ok(self.blocks.iter().flatten().cloned().collect())
+        Ok(std::mem::take(&mut self.blocks).into_values().collect())
     }
 }
 
@@ -337,7 +278,7 @@ struct AnthropicUsage {
     seen: bool,
     service_tier: Option<String>,
     input_tokens: u64,
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: u64,
     output_tokens: u64,
     thinking_tokens: u64,
@@ -352,43 +293,42 @@ impl AnthropicUsage {
         if let Some(tier) = value["service_tier"].as_str() {
             self.service_tier = Some(tier.into());
         }
-        replace_u64(&mut self.input_tokens, &value["input_tokens"]);
-        replace_u64(
-            &mut self.cache_creation_input_tokens,
-            &value["cache_creation_input_tokens"],
-        );
-        replace_u64(
-            &mut self.cache_read_input_tokens,
-            &value["cache_read_input_tokens"],
-        );
-        replace_u64(&mut self.output_tokens, &value["output_tokens"]);
-        replace_u64(
-            &mut self.thinking_tokens,
-            &value["output_tokens_details"]["thinking_tokens"],
-        );
+        if let Some(tokens) = value["cache_creation_input_tokens"].as_u64() {
+            self.cache_creation_input_tokens = Some(tokens);
+        }
+        for (target, value) in [
+            (&mut self.input_tokens, &value["input_tokens"]),
+            (
+                &mut self.cache_read_input_tokens,
+                &value["cache_read_input_tokens"],
+            ),
+            (&mut self.output_tokens, &value["output_tokens"]),
+            (
+                &mut self.thinking_tokens,
+                &value["output_tokens_details"]["thinking_tokens"],
+            ),
+        ] {
+            if let Some(tokens) = value.as_u64() {
+                *target = tokens;
+            }
+        }
     }
 
     fn finish(&self) -> Option<Usage> {
         self.seen.then(|| {
             let input_tokens = self
                 .input_tokens
-                .saturating_add(self.cache_creation_input_tokens)
+                .saturating_add(self.cache_creation_input_tokens.unwrap_or_default())
                 .saturating_add(self.cache_read_input_tokens);
             Usage {
                 input_tokens,
                 cache_read_input_tokens: self.cache_read_input_tokens,
-                cache_write_input_tokens: Some(self.cache_creation_input_tokens),
+                cache_write_input_tokens: self.cache_creation_input_tokens,
                 output_tokens: self.output_tokens,
                 reasoning_output_tokens: self.thinking_tokens,
                 total_tokens: input_tokens.saturating_add(self.output_tokens),
             }
         })
-    }
-}
-
-fn replace_u64(target: &mut u64, value: &Value) {
-    if let Some(value) = value.as_u64() {
-        *target = value;
     }
 }
 
@@ -406,15 +346,17 @@ fn consume_event(
         "message_start" => state.usage.update(&value["message"]["usage"]),
         "content_block_start" => {
             let index = event_index(&value)?;
-            if state.blocks.len() <= index {
-                state.blocks.resize(index + 1, None);
-            }
-            if state.blocks[index].is_some() || !state.open_blocks.insert(index) {
+            if state.blocks.contains_key(&index) || state.open_blocks.contains_key(&index) {
                 return Err(ProviderError::Protocol(format!(
                     "Anthropic content block {index} started more than once"
                 )));
             }
-            let block = value["content_block"].clone();
+            let block = &value["content_block"];
+            if !block.is_object() {
+                return Err(ProviderError::Protocol(format!(
+                    "Anthropic content block {index} is not an object"
+                )));
+            }
             match block["type"].as_str().unwrap_or("") {
                 "thinking" => {
                     if state.reasoning_index.replace(index).is_some() {
@@ -425,9 +367,11 @@ fn consume_event(
                     on_event(StreamEvent::ReasoningStart(ReasoningVisibility::Opaque))?;
                 }
                 "tool_use" => {
-                    let tool_index = state.tool_indexes.len();
-                    state.tool_indexes.insert(index, tool_index);
-                    state.tool_arguments.insert(index, String::new());
+                    let tool_index = state.next_tool;
+                    state.next_tool += 1;
+                    state
+                        .tool_arguments
+                        .insert(index, (tool_index, String::new()));
                     on_event(StreamEvent::ToolCallDelta(ToolCallDelta {
                         index: tool_index,
                         arguments_delta: String::new(),
@@ -435,25 +379,25 @@ fn consume_event(
                 }
                 _ => {}
             }
-            state.blocks[index] = Some(block);
+            state.open_blocks.insert(index, block.clone());
         }
         "content_block_delta" => {
             let index = event_index(&value)?;
-            if !state.open_blocks.contains(&index) {
-                return Err(ProviderError::Transport(format!(
+            let block = state.open_blocks.get_mut(&index).ok_or_else(|| {
+                ProviderError::Transport(format!(
                     "Anthropic delta references closed content block {index}"
-                )));
-            }
+                ))
+            })?;
             let delta = &value["delta"];
             match delta["type"].as_str().unwrap_or("") {
                 "text_delta" => {
                     let text = required_str(delta, "text", "Anthropic text delta")?;
-                    append_json_string(state.block_mut(index)?, "text", text);
+                    append_json_string(block, "text", text);
                     on_event(StreamEvent::TextDelta(text.to_string()))?;
                 }
                 "thinking_delta" => {
                     let text = required_str(delta, "thinking", "Anthropic thinking delta")?;
-                    append_json_string(state.block_mut(index)?, "thinking", text);
+                    append_json_string(block, "thinking", text);
                     on_event(StreamEvent::ReasoningSummaryDelta {
                         part_index: 0,
                         text: text.to_string(),
@@ -461,38 +405,29 @@ fn consume_event(
                 }
                 "signature_delta" => {
                     let signature = required_str(delta, "signature", "Anthropic signature delta")?;
-                    append_json_string(state.block_mut(index)?, "signature", signature);
+                    append_json_string(block, "signature", signature);
                 }
                 "input_json_delta" => {
                     let partial =
                         required_str(delta, "partial_json", "Anthropic tool input delta")?;
-                    state
-                        .tool_arguments
-                        .get_mut(&index)
-                        .ok_or_else(|| {
+                    let (tool_index, arguments) =
+                        state.tool_arguments.get_mut(&index).ok_or_else(|| {
                             ProviderError::Protocol(format!(
                                 "Anthropic tool delta references missing block {index}"
                             ))
-                        })?
-                        .push_str(partial);
-                    let tool_index = state.tool_indexes.get(&index).copied().ok_or_else(|| {
-                        ProviderError::Protocol(format!(
-                            "Anthropic tool delta references missing block {index}"
-                        ))
-                    })?;
+                        })?;
+                    arguments.push_str(partial);
                     on_event(StreamEvent::ToolCallDelta(ToolCallDelta {
-                        index: tool_index,
+                        index: *tool_index,
                         arguments_delta: partial.to_string(),
                     }))?;
                 }
                 "citations_delta" => {
                     let citation = delta["citation"].clone();
-                    let block = state.block_mut(index)?;
-                    if !block["citations"].is_array() {
-                        block["citations"] = Value::Array(Vec::new());
-                    }
                     if let Some(citations) = block["citations"].as_array_mut() {
                         citations.push(citation);
+                    } else {
+                        block["citations"] = Value::Array(vec![citation]);
                     }
                 }
                 _ => {}
@@ -500,17 +435,17 @@ fn consume_event(
         }
         "content_block_stop" => {
             let index = event_index(&value)?;
-            if !state.open_blocks.remove(&index) {
-                return Err(ProviderError::Protocol(format!(
+            let mut block = state.open_blocks.remove(&index).ok_or_else(|| {
+                ProviderError::Protocol(format!(
                     "Anthropic stop references missing content block {index}"
-                )));
-            }
-            if let Some(arguments) = state.tool_arguments.remove(&index)
+                ))
+            })?;
+            if let Some((_, arguments)) = state.tool_arguments.remove(&index)
                 && !arguments.is_empty()
             {
-                let input = parse_completed_tool_arguments(&arguments)?;
-                state.block_mut(index)?["input"] = input;
+                block["input"] = parse_completed_tool_arguments(&arguments)?;
             }
+            state.blocks.insert(index, block);
             if state.reasoning_index == Some(index) {
                 state.reasoning_index = None;
                 on_event(StreamEvent::ReasoningEnd)?;
@@ -535,7 +470,6 @@ fn consume_event(
             state.terminal = true;
         }
         "error" => return Err(classify_stream_error(&value["error"])),
-        "ping" => {}
         _ => {}
     }
     Ok(())
@@ -559,8 +493,8 @@ fn required_str<'a>(value: &'a Value, key: &str, context: &str) -> Result<&'a st
 }
 
 fn append_json_string(value: &mut Value, key: &str, suffix: &str) {
-    if let Some(current) = value[key].as_str() {
-        value[key] = Value::String(format!("{current}{suffix}"));
+    if let Value::String(current) = &mut value[key] {
+        current.push_str(suffix);
     } else {
         value[key] = Value::String(suffix.to_string());
     }
@@ -590,12 +524,8 @@ fn items_from_blocks(blocks: &[Value]) -> Result<Vec<AssistantItem>, ProviderErr
 }
 
 fn tool_call_from_block(block: &Value) -> Result<ToolCall, ProviderError> {
-    let id = block["id"].as_str().ok_or_else(|| {
-        ProviderError::Protocol("Anthropic tool_use block is missing `id`".into())
-    })?;
-    let name = block["name"].as_str().ok_or_else(|| {
-        ProviderError::Protocol("Anthropic tool_use block is missing `name`".into())
-    })?;
+    let id = required_str(block, "id", "Anthropic tool_use block")?;
+    let name = required_str(block, "name", "Anthropic tool_use block")?;
     if name != "bash" {
         return Err(ProviderError::Protocol(format!(
             "Anthropic tool_use block `{id}` calls unsupported tool `{name}`"
@@ -609,56 +539,67 @@ fn tool_call_from_block(block: &Value) -> Result<ToolCall, ProviderError> {
     }
     Ok(ToolCall {
         id: id.to_string(),
-        arguments: serde_json::to_string(input)
-            .map_err(|error| ProviderError::Protocol(error.to_string()))?,
+        arguments: input.to_string(),
     })
 }
 
-fn finish_reason(reason: Option<&str>, blocks: &[Value], has_tools: bool) -> FinishReason {
-    if reason == Some("end_turn")
-        && !has_tools
-        && blocks.iter().all(|block| {
-            matches!(
-                block["type"].as_str(),
-                Some("thinking" | "redacted_thinking")
-            ) || (block["type"] == "text" && block["text"].as_str() == Some(""))
-        })
-    {
-        return FinishReason::Resume;
-    }
-    match reason {
-        Some("end_turn" | "stop_sequence") => FinishReason::Stop,
-        Some("tool_use") => FinishReason::ToolCalls,
-        Some(other) => FinishReason::Other(other.to_string()),
-        None if !has_tools => FinishReason::Stop,
-        None => FinishReason::ToolCalls,
-    }
+fn finish_reason(
+    state: &AnthropicStreamState,
+    blocks: &[Value],
+    items: &[AssistantItem],
+) -> Result<FinishReason, ProviderError> {
+    // message_stop requires a reason; only an explicit refusal can finish earlier.
+    Ok(match state.stop_reason.as_deref().unwrap() {
+        "refusal" => {
+            let mut detail = assistant_text(items)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "Anthropic refused the request".into());
+            if let Some(details) = &state.stop_details {
+                detail.push_str(&format!(": {details}"));
+            }
+            FinishReason::Refusal(detail)
+        }
+        "model_context_window_exceeded" => {
+            return Err(ProviderError::ContextLength {
+                detail: "Anthropic reported model_context_window_exceeded".into(),
+            });
+        }
+        "tool_use" => {
+            if !items
+                .iter()
+                .any(|item| matches!(item, AssistantItem::BashCall(_)))
+            {
+                return Err(ProviderError::Protocol(
+                    "Anthropic stopped for tool_use without a tool_use block".into(),
+                ));
+            }
+            FinishReason::ToolCalls
+        }
+        "end_turn"
+            if blocks.iter().all(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                ) || (block["type"] == "text" && block["text"] == "")
+            }) =>
+        {
+            FinishReason::Resume
+        }
+        "end_turn" | "stop_sequence" => FinishReason::Stop,
+        other => FinishReason::Other(other.to_string()),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ResolvedModelRef;
-    use crate::provider::{ImageDetail, ModelApi, ProviderDisposition, ToolAttachment};
+    use crate::provider::{
+        ImageDetail, ModelApi, ProviderDisposition, ToolAttachment, test_request as request,
+    };
+    use serde_json::json;
 
-    const ENDPOINT: &str = "https://api.anthropic.test/v1/messages";
-
-    fn request(effort: Option<&str>, messages: Vec<Message>) -> Request {
-        Request {
-            model: ResolvedModelRef {
-                canonical: "anthropic/claude-opus-5".into(),
-                provider_id: "anthropic".into(),
-                model_id: "claude-opus-5".into(),
-                effort: effort.map(str::to_owned),
-                processing: None,
-            },
-            cache_key: None,
-            messages,
-        }
-    }
-
-    fn request_body(effort: Option<&str>, messages: Vec<Message>) -> Result<Value, ProviderError> {
-        request(effort, messages).json(ModelApi::AnthropicMessages)
+    fn request_body(messages: Vec<Message>) -> Result<Value, ProviderError> {
+        request(None, messages).json(ModelApi::AnthropicMessages)
     }
 
     fn system() -> Message {
@@ -667,15 +608,20 @@ mod tests {
         }
     }
 
-    fn consume(
-        state: &mut AnthropicStreamState,
-        events: &mut Vec<StreamEvent>,
-        value: Value,
-    ) -> Result<(), ProviderError> {
-        consume_event(&value.to_string(), state, &mut |event| {
-            events.push(event);
-            Ok(())
-        })
+    fn start(index: usize, block: Value) -> Value {
+        json!({"type":"content_block_start", "index":index, "content_block":block})
+    }
+
+    fn delta(index: usize, delta: Value) -> Value {
+        json!({"type":"content_block_delta", "index":index, "delta":delta})
+    }
+
+    fn stop(index: usize) -> Value {
+        json!({"type":"content_block_stop", "index":index})
+    }
+
+    fn consume(state: &mut AnthropicStreamState, frame: Value) -> Result<(), ProviderError> {
+        consume_event(&frame.to_string(), state, &mut |_| Ok(()))
     }
 
     #[test]
@@ -712,45 +658,30 @@ mod tests {
 
     #[test]
     fn classifies_thinking_only_and_empty_end_turn_as_resumable() {
-        let thinking = serde_json::json!({
-            "type": "thinking",
-            "thinking": "still working",
-            "signature": "sig",
-        });
-        let redacted = serde_json::json!({
-            "type": "redacted_thinking",
-            "data": "opaque",
-        });
-        let text = serde_json::json!({ "type": "text", "text": "done" });
-
+        let mut state = AnthropicStreamState {
+            stop_reason: Some("end_turn".into()),
+            ..Default::default()
+        };
+        let thinking = json!({"type":"thinking", "thinking":"still working", "signature":"sig"});
+        let redacted = json!({"type":"redacted_thinking", "data":"opaque"});
+        for blocks in [
+            vec![],
+            vec![thinking.clone()],
+            vec![redacted],
+            vec![json!({"type":"text", "text":""})],
+        ] {
+            assert_eq!(
+                finish_reason(&state, &blocks, &[]).unwrap(),
+                FinishReason::Resume
+            );
+        }
+        let blocks = [thinking, json!({"type":"text", "text":"done"})];
         assert_eq!(
-            finish_reason(Some("end_turn"), std::slice::from_ref(&thinking), false),
-            FinishReason::Resume
-        );
-        assert_eq!(
-            finish_reason(Some("end_turn"), &[redacted], false),
-            FinishReason::Resume
-        );
-        assert_eq!(
-            finish_reason(Some("end_turn"), &[thinking, text], false),
+            finish_reason(&state, &blocks, &[]).unwrap(),
             FinishReason::Stop
         );
-        assert_eq!(
-            finish_reason(Some("end_turn"), &[], false),
-            FinishReason::Resume
-        );
-        assert_eq!(
-            finish_reason(
-                Some("end_turn"),
-                &[serde_json::json!({"type":"text","text":""})],
-                false
-            ),
-            FinishReason::Resume
-        );
-        assert_eq!(
-            finish_reason(Some("stop_sequence"), &[], false),
-            FinishReason::Stop
-        );
+        state.stop_reason = Some("stop_sequence".into());
+        assert_eq!(finish_reason(&state, &[], &[]).unwrap(), FinishReason::Stop);
     }
 
     #[test]
@@ -760,40 +691,37 @@ mod tests {
             media_type: "image/png".into(),
             data: vec![1, 2, 3],
         };
-        let body = request_body(
-            None,
-            vec![
-                system(),
-                Message::User {
-                    content: UserContent::Parts(vec![
-                        ContentPart::Attachment {
-                            attachment: image.clone(),
-                        },
-                        ContentPart::Text {
-                            text: "inspect".into(),
-                        },
-                    ]),
-                },
-                Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "toolu_1".into(),
-                        arguments: r#"{"command":"pwd"}"#.into(),
-                    }]),
-                    None,
-                ),
-                Message::Tool {
-                    content: "Viewed image".into(),
-                    attachments: vec![ToolAttachment {
-                        attachment: image,
-                        detail: ImageDetail::Original,
-                        object_sha256: None,
-                    }],
-                    tool_call_id: "toolu_1".into(),
-                },
-            ],
-        )
+        let body = request_body(vec![
+            system(),
+            Message::User {
+                content: UserContent::Parts(vec![
+                    ContentPart::Attachment {
+                        attachment: image.clone(),
+                    },
+                    ContentPart::Text {
+                        text: "inspect".into(),
+                    },
+                ]),
+            },
+            Message::assistant(
+                None,
+                None,
+                Some(vec![ToolCall {
+                    id: "toolu_1".into(),
+                    arguments: r#"{"command":"pwd"}"#.into(),
+                }]),
+                None,
+            ),
+            Message::Tool {
+                content: "Viewed image".into(),
+                attachments: vec![ToolAttachment {
+                    attachment: image,
+                    detail: ImageDetail::Original,
+                    object_sha256: None,
+                }],
+                tool_call_id: "toolu_1".into(),
+            },
+        ])
         .unwrap();
 
         let user_image = &body["messages"][0]["content"][0];
@@ -804,21 +732,18 @@ mod tests {
         assert_eq!(tool_image["type"], "image");
         assert!(tool_image.get("detail").is_none());
 
-        let error = request_body(
-            None,
-            vec![
-                system(),
-                Message::User {
-                    content: UserContent::Parts(vec![ContentPart::Attachment {
-                        attachment: Attachment {
-                            filename: "voice.wav".into(),
-                            media_type: "audio/wav".into(),
-                            data: vec![0],
-                        },
-                    }]),
-                },
-            ],
-        )
+        let error = request_body(vec![
+            system(),
+            Message::User {
+                content: UserContent::Parts(vec![ContentPart::Attachment {
+                    attachment: Attachment {
+                        filename: "voice.wav".into(),
+                        media_type: "audio/wav".into(),
+                        data: vec![0],
+                    },
+                }]),
+            },
+        ])
         .unwrap_err();
         assert!(matches!(
             error,
@@ -827,119 +752,40 @@ mod tests {
     }
 
     #[test]
-    fn replays_exact_native_blocks() {
-        let native_blocks = vec![
-            serde_json::json!({
-                "type": "thinking",
-                "thinking": "summary",
-                "signature": "opaque",
-            }),
-            serde_json::json!({
-                "type": "tool_use",
-                "id": "toolu_1",
-                "name": "bash",
-                "input": { "command": "pwd" },
-            }),
-        ];
-        let message = Message::assistant(
-            Some("semantic fallback".into()),
-            None,
-            Some(vec![ToolCall {
-                id: "toolu_1".into(),
-                arguments: r#"{"command":"pwd"}"#.into(),
-            }]),
-            Some(NativeReplay {
-                provider_id: "anthropic".into(),
-                endpoint: ENDPOINT.into(),
-                model: "claude-opus-5".into(),
-                payload: NativeReplayPayload::AnthropicContent(native_blocks.clone()),
-            }),
-        );
-
-        let matching = request_body(None, vec![system(), message]).unwrap();
-        assert_eq!(
-            matching["messages"][0]["content"],
-            Value::Array(native_blocks)
-        );
-    }
-
-    #[test]
     fn assembles_streamed_thinking_tools_text_usage_and_replay_blocks() {
         let mut state = AnthropicStreamState::default();
         let mut events = Vec::new();
         let frames = [
-            serde_json::json!({
-                "type": "message_start",
-                "message": {
-                    "usage": {
-                        "input_tokens": 10,
-                        "cache_creation_input_tokens": 2,
-                        "cache_read_input_tokens": 3,
-                    },
-                },
+            json!({"type":"message_start", "message":{"usage":{
+                "input_tokens":10, "cache_creation_input_tokens":2, "cache_read_input_tokens":3
+            }}}),
+            start(0, json!({"type":"thinking", "thinking":"", "signature":""})),
+            delta(0, json!({"type":"thinking_delta", "thinking":"plan"})),
+            delta(0, json!({"type":"signature_delta", "signature":"sig"})),
+            stop(0),
+            start(
+                1,
+                json!({"type":"tool_use", "id":"toolu_1", "name":"bash", "input":{}}),
+            ),
+            delta(
+                1,
+                json!({"type":"input_json_delta", "partial_json":r#"{"command":"pwd"}"#}),
+            ),
+            stop(1),
+            start(2, json!({"type":"text", "text":""})),
+            delta(2, json!({"type":"text_delta", "text":"done"})),
+            stop(2),
+            json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"},
+                "usage":{"output_tokens":9, "output_tokens_details":{"thinking_tokens":4}}
             }),
-            serde_json::json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {
-                    "type": "thinking",
-                    "thinking": "",
-                    "signature": "",
-                },
-            }),
-            serde_json::json!({
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "thinking_delta", "thinking": "plan" },
-            }),
-            serde_json::json!({
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "signature_delta", "signature": "sig" },
-            }),
-            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
-            serde_json::json!({
-                "type": "content_block_start",
-                "index": 1,
-                "content_block": {
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "bash",
-                    "input": {},
-                },
-            }),
-            serde_json::json!({
-                "type": "content_block_delta",
-                "index": 1,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": "{\"command\":\"pwd\"}",
-                },
-            }),
-            serde_json::json!({ "type": "content_block_stop", "index": 1 }),
-            serde_json::json!({
-                "type": "content_block_start",
-                "index": 2,
-                "content_block": { "type": "text", "text": "" },
-            }),
-            serde_json::json!({
-                "type": "content_block_delta",
-                "index": 2,
-                "delta": { "type": "text_delta", "text": "done" },
-            }),
-            serde_json::json!({ "type": "content_block_stop", "index": 2 }),
-            serde_json::json!({
-                "type": "message_delta",
-                "delta": { "stop_reason": "tool_use" },
-                "usage": {
-                    "output_tokens": 9,
-                    "output_tokens_details": { "thinking_tokens": 4 },
-                },
-            }),
-            serde_json::json!({ "type": "message_stop" }),
+            json!({"type":"message_stop"}),
         ];
         for frame in frames {
-            consume(&mut state, &mut events, frame).unwrap();
+            consume_event(&frame.to_string(), &mut state, &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .unwrap();
         }
 
         let blocks = state.completed_blocks().unwrap();
@@ -962,16 +808,10 @@ mod tests {
                 AssistantItem::Text { text },
             ] if id == "toolu_1" && arguments == r#"{"command":"pwd"}"# && text == "done"
         ));
-        assert!(matches!(
-            finish_reason(
-                state.stop_reason.as_deref(),
-                &blocks,
-                items
-                    .iter()
-                    .any(|item| matches!(item, AssistantItem::BashCall(_))),
-            ),
+        assert_eq!(
+            finish_reason(&state, &blocks, &items).unwrap(),
             FinishReason::ToolCalls
-        ));
+        );
 
         let usage = state.usage.finish().unwrap();
         assert_eq!(usage.input_tokens, 15);
@@ -981,123 +821,88 @@ mod tests {
         assert_eq!(usage.reasoning_output_tokens, 4);
         assert_eq!(usage.total_tokens, 24);
         assert!(state.terminal);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            StreamEvent::ReasoningStart(ReasoningVisibility::Opaque)
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            StreamEvent::ReasoningSummaryDelta { part_index: 0, text }
-                if text == "plan"
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            StreamEvent::ToolCallDelta(delta)
-                if delta.index == 0
-        )));
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, StreamEvent::TextDelta(text) if text == "done"))
-        );
+        assert!(matches!(events.as_slice(), [
+            StreamEvent::ReasoningStart(ReasoningVisibility::Opaque),
+            StreamEvent::ReasoningSummaryDelta { part_index: 0, text: thought },
+            StreamEvent::ReasoningEnd,
+            StreamEvent::ToolCallDelta(start),
+            StreamEvent::ToolCallDelta(args),
+            StreamEvent::TextDelta(text),
+        ] if thought == "plan" && start.index == 0 && args.index == 0
+            && args.arguments_delta == r#"{"command":"pwd"}"# && text == "done"));
+
+        let message = Message::Assistant {
+            items,
+            native_replay: Some(NativeReplay {
+                provider_id: "test".into(),
+                endpoint: "https://api.test/v1/messages".into(),
+                model: "gpt-test".into(),
+                payload: NativeReplayPayload::AnthropicContent(blocks.clone()),
+            }),
+        };
+        let matching = request_body(vec![system(), message]).unwrap();
+        assert_eq!(matching["messages"][0]["content"], Value::Array(blocks));
     }
 
     #[test]
     fn accumulates_refusal_details_and_usage() {
         let mut state = AnthropicStreamState::default();
-        let mut events = Vec::new();
+        let refusal = json!({"type":"refusal", "category":"cyber", "explanation":"declined"});
         consume(
             &mut state,
-            &mut events,
-            serde_json::json!({
-                "type": "message_delta",
-                "delta": {
-                    "stop_reason": "refusal",
-                    "stop_details": {
-                        "type": "refusal",
-                        "category": "cyber",
-                        "explanation": "declined",
-                    },
-                },
-                "usage": { "output_tokens": 3 },
+            json!({
+                "type":"message_delta", "delta":{"stop_reason":"refusal", "stop_details":refusal},
+                "usage":{"output_tokens":3}
             }),
         )
         .unwrap();
-
-        assert_eq!(state.stop_reason.as_deref(), Some("refusal"));
+        assert_eq!(state.stop_details, Some(refusal));
         assert!(
-            state
-                .stop_details
-                .as_ref()
-                .unwrap()
-                .to_string()
-                .contains("cyber")
+            matches!(finish_reason(&state, &[], &[]), Ok(FinishReason::Refusal(detail)) if detail.contains("cyber"))
         );
-        assert_eq!(state.usage.finish().unwrap().output_tokens, 3);
+        let usage = state.usage.finish().unwrap();
+        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.cache_write_input_tokens, None);
         consume_event("[DONE]", &mut state, &mut |_| Ok(())).unwrap();
         assert!(!state.terminal);
-        consume(
-            &mut state,
-            &mut events,
-            serde_json::json!({"type":"message_stop"}),
-        )
-        .unwrap();
+        consume(&mut state, json!({"type":"message_stop"})).unwrap();
         consume_event("[DONE]", &mut state, &mut |_| Ok(())).unwrap();
         assert!(state.terminal);
     }
 
     #[test]
-    fn rejects_malformed_streams_and_maps_retryable_errors() {
+    fn only_late_deltas_make_invalid_block_order_retryable() {
         let mut state = AnthropicStreamState::default();
-        let mut events = Vec::new();
-        consume(
-            &mut state,
-            &mut events,
-            serde_json::json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": { "type": "text", "text": "" },
-            }),
-        )
-        .unwrap();
-        assert!(
-            state
-                .completed_blocks()
-                .unwrap_err()
-                .to_string()
-                .contains("unclosed")
-        );
-        consume(
-            &mut state,
-            &mut events,
-            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
-        )
-        .unwrap();
-        let error = consume(
-            &mut state,
-            &mut events,
-            serde_json::json!({
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": { "type": "text_delta", "text": "late" },
-            }),
-        )
-        .unwrap_err();
-        assert!(matches!(error, ProviderError::Transport(_)));
-        assert_eq!(error.disposition(), ProviderDisposition::Retry);
+        let block = start(0, json!({"type":"text", "text":""}));
+        consume(&mut state, block.clone()).unwrap();
+        assert!(matches!(
+            state.completed_blocks(),
+            Err(ProviderError::Protocol(_))
+        ));
+        consume(&mut state, stop(0)).unwrap();
+        let late = delta(0, json!({"type":"text_delta", "text":"late"}));
+        assert!(matches!(
+            consume(&mut state, late),
+            Err(ProviderError::Transport(_))
+        ));
+        for invalid in [block, stop(0)] {
+            assert!(matches!(
+                consume(&mut state, invalid),
+                Err(ProviderError::Protocol(_))
+            ));
+        }
+        consume(&mut state, start(usize::MAX, json!({"type":"text"}))).unwrap();
+        consume(&mut state, stop(usize::MAX)).unwrap();
+        assert!(matches!(
+            state.completed_blocks(),
+            Err(ProviderError::Protocol(_))
+        ));
+    }
 
-        let error = consume(
-            &mut AnthropicStreamState::default(),
-            &mut Vec::new(),
-            serde_json::json!({
-                "type": "error",
-                "error": {
-                    "type": "overloaded_error",
-                    "message": "busy",
-                },
-            }),
-        )
-        .unwrap_err();
+    #[test]
+    fn maps_overload_and_rejects_malformed_tool_calls() {
+        let event = json!({"type":"error", "error":{"type":"overloaded_error", "message":"busy"}});
+        let error = consume(&mut AnthropicStreamState::default(), event).unwrap_err();
         assert_eq!(error.disposition(), ProviderDisposition::Retry);
 
         let malformed = Message::assistant(
@@ -1110,7 +915,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            request_body(None, vec![system(), malformed]),
+            request_body(vec![system(), malformed]),
             Err(ProviderError::Protocol(_))
         ));
     }

@@ -1,35 +1,12 @@
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Applet {
-    ApplyPatch,
-    Edit,
-    LoadMedia,
-}
-
-pub fn from_argv0(argv0: &OsStr) -> Option<Applet> {
-    match Path::new(argv0).file_name().and_then(OsStr::to_str) {
-        Some("apply_patch") => Some(Applet::ApplyPatch),
-        Some("edit") => Some(Applet::Edit),
-        Some("load_media" | "view_image") => Some(Applet::LoadMedia),
+pub fn dispatch(argv0: &OsStr) -> Option<i32> {
+    match Path::new(argv0).file_name()?.to_str()? {
+        "apply_patch" => Some(apply_patch::main()),
+        "edit" => Some(edit::main()),
+        "load_media" | "view_image" => Some(load_media::main()),
         _ => None,
-    }
-}
-
-pub fn dispatch(applet: Applet) -> i32 {
-    match applet {
-        Applet::ApplyPatch => apply_patch::main(),
-        Applet::Edit => edit::main(),
-        Applet::LoadMedia => load_media::main(),
     }
 }
 
@@ -41,8 +18,6 @@ mod apply_patch {
     use std::path::{Component, Path, PathBuf};
 
     use anyhow::{Context, Result, bail};
-
-    use super::resolve_path;
 
     const LARGE_PATCH_BYTES: usize = 8 * 1024;
     const LARGE_PATCH_REMINDER: &str = "[system reminder: This large patch failed because its expected source text was not found. No changes from this patch were applied. Re-read the relevant file sections, then retry as smaller, focused patches with enough context to identify each change uniquely.]";
@@ -317,7 +292,7 @@ mod apply_patch {
         for operation in operations {
             match operation {
                 Operation::Add { path, content } => {
-                    let full = resolve_path(cwd, &path);
+                    let full = cwd.join(&path);
                     if let Some(&owner) = claims.get(&normalize_path(&full)) {
                         if reported_entries[owner] != path {
                             conflicting_operation(&path)?;
@@ -361,7 +336,7 @@ mod apply_patch {
                     repeatable.push(Repeatable::No);
                 }
                 Operation::Delete { path } => {
-                    let full = resolve_path(cwd, &path);
+                    let full = cwd.join(&path);
                     if claims.contains_key(&normalize_path(&full)) {
                         conflicting_operation(&path)?;
                     }
@@ -380,7 +355,7 @@ mod apply_patch {
                     move_to,
                     chunks,
                 } => {
-                    let full = resolve_path(cwd, &path);
+                    let full = cwd.join(&path);
                     if let Some(&owner) = claims.get(&normalize_path(&full)) {
                         if reported_entries[owner] != path
                             || move_to.is_some()
@@ -396,9 +371,8 @@ mod apply_patch {
                     }
                     let owner = changes.len();
                     claim_path(&mut claims, &full, &path, owner)?;
-                    let destination_full = move_to
-                        .as_ref()
-                        .map(|destination| resolve_path(cwd, destination));
+                    let destination_full =
+                        move_to.as_ref().map(|destination| cwd.join(destination));
                     if let (Some(destination), Some(destination_full)) =
                         (&move_to, &destination_full)
                     {
@@ -599,8 +573,8 @@ mod apply_patch {
                     ))
                 })?
             };
-            lines.splice(index..index + old.len(), new.iter().cloned());
             cursor = index + new.len();
+            lines.splice(index..index + old.len(), new);
         }
         Ok(format!("{}\n", lines.join("\n")))
     }
@@ -611,58 +585,28 @@ mod apply_patch {
         start: usize,
         eof: bool,
     ) -> Option<usize> {
-        if pattern.is_empty() {
-            return Some(start.min(lines.len()));
-        }
-        if pattern.len() > lines.len() {
-            return None;
-        }
-        let preferred = if eof {
-            lines.len().saturating_sub(pattern.len())
-        } else {
-            start.min(lines.len())
-        };
-        for matcher in [
-            exact_lines as fn(&[String], &[String]) -> bool,
-            trim_end_lines,
-            trim_lines,
-            normalize_lines,
-        ] {
-            if eof && matcher(&lines[preferred..preferred + pattern.len()], pattern) {
-                return Some(preferred);
+        let last = lines.len().checked_sub(pattern.len())?;
+        let tiers: [fn(&str, &str) -> bool; 4] = [
+            |a, b| a == b,
+            |a, b| a.trim_end() == b.trim_end(),
+            |a, b| a.trim() == b.trim(),
+            |a, b| normalize_line(a) == normalize_line(b),
+        ];
+        for equal in tiers {
+            let matches = |&index: &usize| {
+                lines[index..index + pattern.len()]
+                    .iter()
+                    .zip(pattern)
+                    .all(|(a, b)| equal(a, b))
+            };
+            if eof && matches(&last) {
+                return Some(last);
             }
-            for index in start.min(lines.len())..=lines.len() - pattern.len() {
-                if matcher(&lines[index..index + pattern.len()], pattern) {
-                    return Some(index);
-                }
+            if let Some(index) = (start..=last).find(matches) {
+                return Some(index);
             }
         }
         None
-    }
-
-    fn exact_lines(actual: &[String], expected: &[String]) -> bool {
-        actual == expected
-    }
-
-    fn trim_end_lines(actual: &[String], expected: &[String]) -> bool {
-        actual
-            .iter()
-            .zip(expected)
-            .all(|(actual, expected)| actual.trim_end() == expected.trim_end())
-    }
-
-    fn trim_lines(actual: &[String], expected: &[String]) -> bool {
-        actual
-            .iter()
-            .zip(expected)
-            .all(|(actual, expected)| actual.trim() == expected.trim())
-    }
-
-    fn normalize_lines(actual: &[String], expected: &[String]) -> bool {
-        actual
-            .iter()
-            .zip(expected)
-            .all(|(actual, expected)| normalize_line(actual) == normalize_line(expected))
     }
 
     fn normalize_line(line: &str) -> String {
@@ -759,7 +703,7 @@ mod apply_patch {
                 };
                 return Err(error.context(format!("completed changes before failure: {completed}")));
             }
-            completed.push(change_label(change));
+            completed.push(change_label(change, Path::new("")));
         }
         Ok(())
     }
@@ -860,13 +804,13 @@ mod apply_patch {
     fn format_summary(changes: &[PlannedChange], cwd: &Path) -> String {
         let mut summary = String::from("Done!\n");
         for change in changes {
-            summary.push_str(&change_label_relative(change, cwd));
+            summary.push_str(&change_label(change, cwd));
             summary.push('\n');
         }
         summary
     }
 
-    fn change_label_relative(change: &PlannedChange, cwd: &Path) -> String {
+    fn change_label(change: &PlannedChange, cwd: &Path) -> String {
         let relative = |path: &Path| path.trim_prefix(cwd).display().to_string();
         match change {
             PlannedChange::Add { path, .. } => format!("A {}", relative(path)),
@@ -874,27 +818,8 @@ mod apply_patch {
             PlannedChange::Update { reported_path, .. } => {
                 format!("M {}", relative(reported_path))
             }
-            PlannedChange::Move { from, to, .. } => {
+            PlannedChange::Move { from, to, .. } | PlannedChange::MoveSymlink { from, to, .. } => {
                 format!("R {} -> {}", relative(from), relative(to))
-            }
-            PlannedChange::MoveSymlink { from, to, .. } => {
-                format!("R {} -> {}", relative(from), relative(to))
-            }
-        }
-    }
-
-    fn change_label(change: &PlannedChange) -> String {
-        match change {
-            PlannedChange::Add { path, .. } => format!("A {}", path.display()),
-            PlannedChange::Delete { path, .. } => format!("D {}", path.display()),
-            PlannedChange::Update { reported_path, .. } => {
-                format!("M {}", reported_path.display())
-            }
-            PlannedChange::Move { from, to, .. } => {
-                format!("R {} -> {}", from.display(), to.display())
-            }
-            PlannedChange::MoveSymlink { from, to, .. } => {
-                format!("R {} -> {}", from.display(), to.display())
             }
         }
     }
@@ -1206,12 +1131,7 @@ mod apply_patch {
             let changes = preflight(&dir, parse_patch(patch).unwrap()).unwrap();
 
             commit(&changes).unwrap();
-            assert!(
-                fs::symlink_metadata(dir.join("link.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(dir.join("link.txt").is_symlink());
             assert_eq!(
                 fs::read_to_string(dir.join("target.txt")).unwrap(),
                 "ALPHA\nOMEGA\n"
@@ -1228,12 +1148,7 @@ mod apply_patch {
             symlink("target.txt", dir.join("link.txt")).unwrap();
             let patch = "*** Begin Patch\n*** Delete File: link.txt\n*** Add File: link.txt\n+replacement\n*** End Patch\n";
             preflight(&dir, parse_patch(patch).unwrap()).unwrap_err();
-            assert!(
-                fs::symlink_metadata(dir.join("link.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(dir.join("link.txt").is_symlink());
             assert_eq!(
                 fs::read_to_string(dir.join("target.txt")).unwrap(),
                 "keep\n"
@@ -1260,48 +1175,27 @@ mod apply_patch {
         }
 
         #[test]
-        fn pure_move_renames_symlink_without_touching_target() {
-            use std::os::unix::fs::symlink;
-
-            let dir = temp_dir();
-            fs::write(dir.join("target.txt"), "keep\n").unwrap();
-            symlink("target.txt", dir.join("link.txt")).unwrap();
-            let patch = "*** Begin Patch\n*** Update File: link.txt\n*** Move to: moved.txt\n*** End Patch\n";
-            let changes = preflight(&dir, parse_patch(patch).unwrap()).unwrap();
-            commit(&changes).unwrap();
-            assert!(fs::symlink_metadata(dir.join("link.txt")).is_err());
-            assert!(
-                fs::symlink_metadata(dir.join("moved.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert_eq!(
-                fs::read_to_string(dir.join("target.txt")).unwrap(),
-                "keep\n"
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
-        fn move_with_update_edits_target_and_renames_symlink() {
-            use std::os::unix::fs::symlink;
-
-            let dir = temp_dir();
-            fs::write(dir.join("target.txt"), "old\n").unwrap();
-            symlink("target.txt", dir.join("link.txt")).unwrap();
-            let patch = "*** Begin Patch\n*** Update File: link.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** End Patch\n";
-            let changes = preflight(&dir, parse_patch(patch).unwrap()).unwrap();
-            commit(&changes).unwrap();
-            assert!(fs::symlink_metadata(dir.join("link.txt")).is_err());
-            assert!(
-                fs::symlink_metadata(dir.join("moved.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert_eq!(fs::read_to_string(dir.join("target.txt")).unwrap(), "new\n");
-            fs::remove_dir_all(dir).unwrap();
+        fn moving_a_symlink_only_edits_the_target_when_given_hunks() {
+            for (hunk, expected) in [("", "old\n"), ("@@\n-old\n+new\n", "new\n")] {
+                let dir = temp_dir();
+                fs::write(dir.join("target.txt"), "old\n").unwrap();
+                std::os::unix::fs::symlink("target.txt", dir.join("link.txt")).unwrap();
+                let patch = format!(
+                    "*** Begin Patch\n*** Update File: link.txt\n*** Move to: moved.txt\n{hunk}*** End Patch\n"
+                );
+                let changes = preflight(&dir, parse_patch(&patch).unwrap()).unwrap();
+                commit(&changes).unwrap();
+                assert!(fs::symlink_metadata(dir.join("link.txt")).is_err());
+                assert_eq!(
+                    fs::read_link(dir.join("moved.txt")).unwrap(),
+                    Path::new("target.txt")
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("target.txt")).unwrap(),
+                    expected
+                );
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
 
         #[test]
@@ -1315,12 +1209,7 @@ mod apply_patch {
             let patch = "*** Begin Patch\n*** Update File: link.txt\n*** Move to: not-a-directory/moved.txt\n@@\n-old\n+new\n*** End Patch\n";
             let changes = preflight(&dir, parse_patch(patch).unwrap()).unwrap();
             commit(&changes).unwrap_err();
-            assert!(
-                fs::symlink_metadata(dir.join("link.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(dir.join("link.txt").is_symlink());
             assert_eq!(fs::read_to_string(dir.join("target.txt")).unwrap(), "old\n");
             fs::remove_dir_all(dir).unwrap();
         }
@@ -1349,8 +1238,6 @@ mod edit {
     use anyhow::{Context, Result, bail};
     use clap::Parser;
 
-    use super::resolve_path;
-
     #[derive(Debug, Parser)]
     #[command(
         name = "edit",
@@ -1369,13 +1256,6 @@ mod edit {
     struct Block {
         search: String,
         replacement: String,
-    }
-
-    #[derive(Debug)]
-    struct Line {
-        number: usize,
-        start: usize,
-        content_end: usize,
     }
 
     #[derive(Debug)]
@@ -1406,13 +1286,6 @@ mod edit {
         content_end: usize,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum LineEnding {
-        Lf,
-        CrLf,
-        Cr,
-    }
-
     #[derive(Debug)]
     struct PlannedEdit {
         target: PathBuf,
@@ -1420,7 +1293,6 @@ mod edit {
         original: String,
         content: String,
         blocks: usize,
-        replacements: usize,
     }
 
     pub fn main() -> i32 {
@@ -1468,116 +1340,55 @@ mod edit {
     }
 
     fn parse_document(document: &str) -> Result<Vec<Block>> {
-        let lines = scan_lines(document);
-        let mut blocks = Vec::new();
-        let mut index = 0;
-
-        while index < lines.len() {
-            if index + 1 == lines.len() && line_text(document, &lines[index]).is_empty() {
-                break;
-            }
-            let block_number = blocks.len() + 1;
-            expect_marker(document, &lines[index], "<<<<<<< SEARCH", block_number)?;
-            index += 1;
-
-            let search_start = index;
-            while index < lines.len() && line_text(document, &lines[index]) != "=======" {
-                if is_marker(line_text(document, &lines[index])) {
-                    bail!(
-                        "block {block_number} expected `=======` at line {}, found `{}`",
-                        lines[index].number,
-                        line_text(document, &lines[index])
-                    );
-                }
-                index += 1;
-            }
-            if index == lines.len() {
-                bail!("block {block_number} is missing `=======`");
-            }
-            let search = body_text(document, &lines[search_start..index]).to_string();
-            if search.is_empty() {
-                bail!("block {block_number} has an empty SEARCH section");
-            }
-            index += 1;
-
-            let replacement_start = index;
-            while index < lines.len() && line_text(document, &lines[index]) != ">>>>>>> REPLACE" {
-                if is_marker(line_text(document, &lines[index])) {
-                    bail!(
-                        "block {block_number} expected `>>>>>>> REPLACE` at line {}, found `{}`",
-                        lines[index].number,
-                        line_text(document, &lines[index])
-                    );
-                }
-                index += 1;
-            }
-            if index == lines.len() {
-                bail!("block {block_number} is missing `>>>>>>> REPLACE`");
-            }
-            let replacement = body_text(document, &lines[replacement_start..index]).to_string();
-            blocks.push(Block {
-                search,
-                replacement,
-            });
-            index += 1;
+        fn without_newline(line: &str) -> &str {
+            line.strip_suffix("\r\n")
+                .unwrap_or_else(|| line.trim_suffix('\n'))
         }
 
+        let mut lines = document.split_inclusive('\n').enumerate();
+        let mut blocks = Vec::new();
+        while let Some((index, line)) = lines.next() {
+            let block = blocks.len() + 1;
+            let actual = without_newline(line);
+            if actual != "<<<<<<< SEARCH" {
+                bail!(
+                    "expected `<<<<<<< SEARCH` for block {block} at line {}, found `{actual}`",
+                    index + 1
+                );
+            }
+            // Preserve all internal line endings; only the newline separating a
+            // section from its marker is part of the edit document syntax.
+            let mut section = |marker: &str| -> Result<String> {
+                let mut body = String::new();
+                for (index, line) in lines.by_ref() {
+                    let actual = without_newline(line);
+                    if actual == marker {
+                        body.truncate(without_newline(&body).len());
+                        return Ok(body);
+                    }
+                    if matches!(actual, "<<<<<<< SEARCH" | "=======" | ">>>>>>> REPLACE") {
+                        bail!(
+                            "block {block} expected `{marker}` at line {}, found `{actual}`",
+                            index + 1
+                        );
+                    }
+                    body.push_str(line);
+                }
+                bail!("block {block} is missing `{marker}`")
+            };
+            let search = section("=======")?;
+            if search.is_empty() {
+                bail!("block {block} has an empty SEARCH section");
+            }
+            blocks.push(Block {
+                search,
+                replacement: section(">>>>>>> REPLACE")?,
+            });
+        }
         if blocks.is_empty() {
             bail!("edit document contains no SEARCH/REPLACE blocks");
         }
         Ok(blocks)
-    }
-
-    fn scan_lines(text: &str) -> Vec<Line> {
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for (number, newline) in text.match_indices('\n').enumerate() {
-            let raw_content_end = newline.0;
-            let content_end =
-                if text.as_bytes().get(raw_content_end.wrapping_sub(1)) == Some(&b'\r') {
-                    raw_content_end - 1
-                } else {
-                    raw_content_end
-                };
-            lines.push(Line {
-                number: number + 1,
-                start,
-                content_end,
-            });
-            start = raw_content_end + 1;
-        }
-        lines.push(Line {
-            number: lines.len() + 1,
-            start,
-            content_end: text.len(),
-        });
-        lines
-    }
-
-    fn line_text<'a>(document: &'a str, line: &Line) -> &'a str {
-        &document[line.start..line.content_end]
-    }
-
-    fn body_text<'a>(document: &'a str, lines: &[Line]) -> &'a str {
-        match (lines.first(), lines.last()) {
-            (Some(first), Some(last)) => &document[first.start..last.content_end],
-            _ => "",
-        }
-    }
-
-    fn expect_marker(document: &str, line: &Line, marker: &str, block: usize) -> Result<()> {
-        let actual = line_text(document, line);
-        if actual != marker {
-            bail!(
-                "expected `<<<<<<< SEARCH` for block {block} at line {}, found `{actual}`",
-                line.number
-            );
-        }
-        Ok(())
-    }
-
-    fn is_marker(line: &str) -> bool {
-        matches!(line, "<<<<<<< SEARCH" | "=======" | ">>>>>>> REPLACE")
     }
 
     fn preflight(
@@ -1586,7 +1397,7 @@ mod edit {
         blocks: Vec<Block>,
         relaxed: bool,
     ) -> Result<PlannedEdit> {
-        let path = resolve_path(cwd, &reported_path);
+        let path = cwd.join(&reported_path);
         let entry_metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("cannot edit missing file {}", reported_path.display()))?;
         let target = if entry_metadata.file_type().is_symlink() {
@@ -1606,40 +1417,32 @@ mod edit {
         let mut matches = Vec::new();
         for (block_index, block) in blocks.iter().enumerate() {
             let block_number = block_index + 1;
-            let locations = if relaxed {
-                find_at_first_tier(&original, &block.search, true).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "block {block_number} did not match {} even with --relaxed; re-read the file and copy more exact current text",
-                        reported_path.display()
-                    )
-                })?.1
-            } else {
-                let exact = find_exact(&original, &block.search);
-                if exact.is_empty() {
-                    if let Some((tier, relaxed_locations)) =
-                        find_at_first_tier(&original, &block.search, false)
-                    {
-                        if relaxed_locations.len() == 1 {
-                            bail!(
-                                "block {block_number} did not match exactly in {}, but matched once {}; re-read and copy the exact current text, or retry with --relaxed",
-                                reported_path.display(),
-                                tier.description()
-                            );
-                        }
-                        bail!(
-                            "block {block_number} did not match exactly in {}; relaxed matching found {} locations {}; add surrounding context and retry",
-                            reported_path.display(),
-                            relaxed_locations.len(),
-                            tier.description()
-                        );
-                    }
+            let Some((tier, locations)) = find_at_first_tier(&original, &block.search) else {
+                let hint = if relaxed {
+                    " even with --relaxed; re-read the file and copy more exact current text"
+                } else {
+                    "; re-read the file and copy the exact current text"
+                };
+                bail!(
+                    "block {block_number} did not match {}{hint}",
+                    reported_path.display()
+                );
+            };
+            if !relaxed && tier != MatchTier::Exact {
+                if locations.len() == 1 {
                     bail!(
-                        "block {block_number} did not match {}; re-read the file and copy the exact current text",
-                        reported_path.display()
+                        "block {block_number} did not match exactly in {}, but matched once {}; re-read and copy the exact current text, or retry with --relaxed",
+                        reported_path.display(),
+                        tier.description()
                     );
                 }
-                exact
-            };
+                bail!(
+                    "block {block_number} did not match exactly in {}; relaxed matching found {} locations {}; add surrounding context and retry",
+                    reported_path.display(),
+                    locations.len(),
+                    tier.description()
+                );
+            }
             if locations.len() != 1 {
                 let mode = if relaxed { " with --relaxed" } else { "" };
                 bail!(
@@ -1674,19 +1477,16 @@ mod edit {
             }
         }
 
-        let replacements = matches.len();
-        let original_snapshot = original.clone();
-        let mut content = original;
+        let mut content = original.clone();
         for found in matches.iter().rev() {
             content.replace_range(found.start..found.end, &found.replacement);
         }
         Ok(PlannedEdit {
             target,
             reported_path,
-            original: original_snapshot,
+            original,
             content,
             blocks: blocks.len(),
-            replacements,
         })
     }
 
@@ -1703,11 +1503,7 @@ mod edit {
             .collect()
     }
 
-    fn find_at_first_tier(
-        text: &str,
-        needle: &str,
-        include_exact: bool,
-    ) -> Option<(MatchTier, Vec<MatchRange>)> {
+    fn find_at_first_tier(text: &str, needle: &str) -> Option<(MatchTier, Vec<MatchRange>)> {
         let tiers = [
             MatchTier::Exact,
             MatchTier::LineEndings,
@@ -1715,9 +1511,6 @@ mod edit {
             MatchTier::SurroundingWhitespace,
         ];
         for tier in tiers {
-            if tier == MatchTier::Exact && !include_exact {
-                continue;
-            }
             let matches = match tier {
                 MatchTier::Exact => find_exact(text, needle),
                 MatchTier::LineEndings => find_with_normalized_line_endings(text, needle),
@@ -1792,7 +1585,7 @@ mod edit {
     fn find_by_lines(text: &str, needle: &str, tier: MatchTier) -> Vec<MatchRange> {
         let text_lines = scan_text_lines(text);
         let needle_lines = scan_text_lines(needle);
-        if needle_lines.len() > text_lines.len() {
+        if needle.trim().is_empty() {
             return Vec::new();
         }
         let matches_line = |actual: &str, expected: &str| match tier {
@@ -1800,30 +1593,18 @@ mod edit {
             MatchTier::SurroundingWhitespace => actual.trim() == expected.trim(),
             _ => unreachable!("line matching is only used for whitespace tiers"),
         };
-        if needle_lines.iter().all(|line| {
-            let content = &needle[line.start..line.content_end];
-            match tier {
-                MatchTier::TrailingWhitespace => content.trim_end().is_empty(),
-                MatchTier::SurroundingWhitespace => content.trim().is_empty(),
-                _ => unreachable!("line matching is only used for whitespace tiers"),
-            }
-        }) {
-            return Vec::new();
-        }
-        (0..=text_lines.len() - needle_lines.len())
-            .filter_map(|start| {
-                let matches = text_lines[start..start + needle_lines.len()]
-                    .iter()
-                    .zip(&needle_lines)
-                    .all(|(actual, expected)| {
-                        matches_line(
-                            &text[actual.start..actual.content_end],
-                            &needle[expected.start..expected.content_end],
-                        )
-                    });
+        text_lines
+            .windows(needle_lines.len())
+            .filter_map(|window| {
+                let matches = window.iter().zip(&needle_lines).all(|(actual, expected)| {
+                    matches_line(
+                        &text[actual.start..actual.content_end],
+                        &needle[expected.start..expected.content_end],
+                    )
+                });
                 matches.then(|| MatchRange {
-                    start: text_lines[start].start,
-                    end: text_lines[start + needle_lines.len() - 1].content_end,
+                    start: window[0].start,
+                    end: window.last().unwrap().content_end,
                 })
             })
             .collect()
@@ -1863,93 +1644,39 @@ mod edit {
         replacement: &str,
     ) -> String {
         let ending = dominant_line_ending(&original[location.start..location.end])
-            .or_else(|| line_ending_at(original, location.end))
+            .or_else(|| {
+                ["\r\n", "\r", "\n"]
+                    .into_iter()
+                    .find(|e| original[location.end..].starts_with(e))
+            })
             .or_else(|| dominant_line_ending(original));
         match ending {
-            Some(ending) => convert_line_endings(replacement, ending),
+            Some(ending) => replacement
+                .replace("\r\n", "\n")
+                .replace(['\r', '\n'], ending),
             None => replacement.to_string(),
         }
     }
 
-    fn dominant_line_ending(text: &str) -> Option<LineEnding> {
-        let mut counts = [0usize; 3];
-        let bytes = text.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
-                    counts[1] += 1;
-                    index += 2;
-                }
-                b'\r' => {
-                    counts[2] += 1;
-                    index += 1;
-                }
-                b'\n' => {
-                    counts[0] += 1;
-                    index += 1;
-                }
-                _ => index += 1,
-            }
-        }
-        counts
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, count)| *count)
-            .and_then(|(index, count)| {
-                (*count > 0).then_some(match index {
-                    0 => LineEnding::Lf,
-                    1 => LineEnding::CrLf,
-                    _ => LineEnding::Cr,
-                })
-            })
-    }
-
-    fn line_ending_at(text: &str, index: usize) -> Option<LineEnding> {
-        match text.as_bytes().get(index..) {
-            Some([b'\r', b'\n', ..]) => Some(LineEnding::CrLf),
-            Some([b'\r', ..]) => Some(LineEnding::Cr),
-            Some([b'\n', ..]) => Some(LineEnding::Lf),
-            _ => None,
-        }
-    }
-
-    fn convert_line_endings(text: &str, ending: LineEnding) -> String {
-        let replacement = match ending {
-            LineEnding::Lf => "\n",
-            LineEnding::CrLf => "\r\n",
-            LineEnding::Cr => "\r",
-        };
-        let mut converted = String::with_capacity(text.len());
-        let mut characters = text.chars().peekable();
-        while let Some(character) = characters.next() {
-            match character {
-                '\r' => {
-                    if characters.peek() == Some(&'\n') {
-                        characters.next();
-                    }
-                    converted.push_str(replacement);
-                }
-                '\n' => converted.push_str(replacement),
-                other => converted.push(other),
-            }
-        }
-        converted
+    fn dominant_line_ending(text: &str) -> Option<&'static str> {
+        let pairs = text.matches("\r\n").count();
+        [
+            ("\n", text.matches('\n').count() - pairs),
+            ("\r\n", pairs),
+            ("\r", text.matches('\r').count() - pairs),
+        ]
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .and_then(|(ending, count)| (count > 0).then_some(ending))
     }
 
     fn format_summary(edit: &PlannedEdit, cwd: &Path) -> String {
         let path = edit.reported_path.trim_prefix(cwd);
-        let block_label = if edit.blocks == 1 { "block" } else { "blocks" };
-        let replacement_label = if edit.replacements == 1 {
-            "replacement"
-        } else {
-            "replacements"
-        };
+        let count = edit.blocks;
+        let plural = if count == 1 { "" } else { "s" };
         format!(
-            "Done!\nM {}\nApplied {} {block_label}, {} {replacement_label}.\n",
-            path.display(),
-            edit.blocks,
-            edit.replacements
+            "Done!\nM {}\nApplied {count} block{plural}, {count} replacement{plural}.\n",
+            path.display()
         )
     }
 
@@ -2013,7 +1740,7 @@ mod edit {
             ];
             let planned = preflight(&dir, PathBuf::from("file.txt"), blocks, false).unwrap();
             assert_eq!(planned.content, "A beta G\n");
-            assert_eq!(planned.replacements, 2);
+            assert_eq!(planned.blocks, 2);
             super::super::apply_patch::atomic_write(
                 &planned.target,
                 &planned.content,
@@ -2032,51 +1759,26 @@ mod edit {
             let dir = temp_dir();
             let path = dir.join("file.txt");
             fs::write(&path, "same same").unwrap();
-
-            assert!(
-                preflight(
-                    &dir,
-                    PathBuf::from("file.txt"),
-                    parse_document(&block("missing", "new")).unwrap(),
-                    false,
-                )
-                .is_err()
-            );
-
-            assert!(
-                preflight(
-                    &dir,
-                    PathBuf::from("file.txt"),
-                    parse_document(&block("same", "new")).unwrap(),
-                    false,
-                )
-                .is_err()
-            );
+            for search in ["missing", "same"] {
+                let blocks = parse_document(&block(search, "new")).unwrap();
+                assert!(preflight(&dir, "file.txt".into(), blocks, false).is_err());
+            }
             assert_eq!(fs::read_to_string(&path).unwrap(), "same same");
             fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
-        fn strict_mode_rejects_line_ending_only_match() {
+        fn only_relaxed_mode_matches_and_preserves_different_line_endings() {
             let dir = temp_dir();
-            let path = dir.join("file.txt");
-            fs::write(&path, "first\r\nold\r\nlast\r\n").unwrap();
-            let blocks = parse_document(&block("first\nold\nlast", "first\nnew\nlast")).unwrap();
-            assert!(preflight(&dir, PathBuf::from("file.txt"), blocks, false).is_err());
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                "first\r\nold\r\nlast\r\n"
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
-        fn relaxed_mode_preserves_target_line_endings() {
-            let dir = temp_dir();
-            fs::write(dir.join("file.txt"), "first\r\nold\r\nlast\r\n").unwrap();
-            let blocks = parse_document(&block("first\nold\nlast", "first\nnew\nlast")).unwrap();
-            let planned = preflight(&dir, PathBuf::from("file.txt"), blocks, true).unwrap();
-            assert_eq!(planned.content, "first\r\nnew\r\nlast\r\n");
+            for ending in ["\r\n", "\r"] {
+                let original = "first\nold\nlast\n".replace('\n', ending);
+                fs::write(dir.join("file.txt"), &original).unwrap();
+                let blocks =
+                    || parse_document(&block("first\nold\nlast", "first\nnew\nlast")).unwrap();
+                assert!(preflight(&dir, "file.txt".into(), blocks(), false).is_err());
+                let planned = preflight(&dir, "file.txt".into(), blocks(), true).unwrap();
+                assert_eq!(planned.content, original.replace("old", "new"));
+            }
             fs::remove_dir_all(dir).unwrap();
         }
 
@@ -2146,12 +1848,7 @@ mod edit {
             )
             .unwrap();
 
-            assert!(
-                fs::symlink_metadata(dir.join("link.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(dir.join("link.txt").is_symlink());
             assert_eq!(fs::read_to_string(&target).unwrap(), "new");
             assert_eq!(
                 fs::metadata(&target).unwrap().permissions().mode() & 0o777,

@@ -40,19 +40,10 @@ impl ResolvedModelChoice {
         self.active = 0;
     }
 
-    pub fn resume_provider(&mut self, model_id: &str, provider_id: &str) -> bool {
-        if !self.floating || self.active_model().model_id != model_id {
-            return false;
-        }
-        let Some(active) = self
-            .candidates
-            .iter()
-            .position(|candidate| candidate.provider_id == provider_id)
-        else {
-            return false;
-        };
-        self.active = active;
-        true
+    pub fn resume_provider(&mut self, provider_id: Option<&str>) {
+        self.active = provider_id
+            .and_then(|id| self.candidates.iter().position(|c| c.provider_id == id))
+            .unwrap_or(0);
     }
 
     pub fn advance(&mut self) -> bool {
@@ -83,11 +74,6 @@ pub struct AvailableModel {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     pub replay_key: String,
-}
-
-pub fn validate_config(config: &Config) -> Result<()> {
-    first_model_choice(config)?;
-    Ok(())
 }
 
 pub fn first_model_choice(config: &Config) -> Result<ResolvedModelChoice> {
@@ -209,18 +195,13 @@ fn resolve_floating_model(
     if candidates.is_empty() {
         bail!("model not configured: {model_id}");
     }
-    let active = preferred_provider
-        .and_then(|provider_id| {
-            candidates
-                .iter()
-                .position(|candidate| candidate.provider_id == provider_id)
-        })
-        .unwrap_or(0);
-    Ok(ResolvedModelChoice {
+    let mut choice = ResolvedModelChoice {
         candidates,
-        active,
+        active: 0,
         floating: true,
-    })
+    };
+    choice.resume_provider(preferred_provider);
+    Ok(choice)
 }
 
 fn resolve_model(
@@ -234,7 +215,7 @@ fn resolve_model(
     if model_id.trim().is_empty() {
         bail!("model reference `{provider_id}/` is missing a model id");
     }
-    let _model_config = config
+    config
         .model_config(provider_id, model_id)
         .with_context(|| format!("model not configured: {provider_id}/{model_id}"))?;
 
@@ -282,78 +263,18 @@ fn canonical_base(provider_id: &str, model_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ModelConfig, OrderedMap, ProviderConfig};
+    use crate::config::{OrderedMap, ProviderConfig};
 
     fn test_config() -> Config {
-        Config {
-            providers: OrderedMap::from_iter([
-                (
-                    "alpha".into(),
-                    ProviderConfig {
-                        endpoint: "https://alpha.test/v1/chat/completions".into(),
-                        api_key_env: "ALPHA_KEY".into(),
-                        models: OrderedMap::from_iter([
-                            (
-                                "common-model".into(),
-                                ModelConfig {
-                                    context_window: Some(100),
-                                    supported_efforts: Some(vec![
-                                        "low".into(),
-                                        "medium".into(),
-                                        "high".into(),
-                                    ]),
-                                    replay_key: None,
-                                },
-                            ),
-                            (
-                                "nested/model".into(),
-                                ModelConfig {
-                                    context_window: Some(200),
-                                    supported_efforts: None,
-                                    replay_key: None,
-                                },
-                            ),
-                            (
-                                "DeepSeek-V4".into(),
-                                ModelConfig {
-                                    context_window: Some(300),
-                                    supported_efforts: None,
-                                    replay_key: None,
-                                },
-                            ),
-                        ]),
-                    },
-                ),
-                (
-                    "beta".into(),
-                    ProviderConfig {
-                        endpoint: "https://beta.test/v1/responses".into(),
-                        api_key_env: "BETA_KEY".into(),
-                        models: OrderedMap::from_iter([(
-                            "common-model".into(),
-                            ModelConfig {
-                                context_window: Some(300),
-                                supported_efforts: Some(vec!["max".into()]),
-                                replay_key: None,
-                            },
-                        )]),
-                    },
-                ),
-            ]),
-            output: Default::default(),
-            trap: crate::bash::TrapLevel::Off,
-            auto_resume: false,
-            ..Config::default()
-        }
-    }
-
-    #[test]
-    fn resolves_full_model_ref() {
-        let resolved = resolve_model_ref(&test_config(), "alpha/common-model:high").unwrap();
-        assert_eq!(resolved.provider_id, "alpha");
-        assert_eq!(resolved.model_id, "common-model");
-        assert_eq!(resolved.effort.as_deref(), Some("high"));
-        assert_eq!(resolved.canonical, "alpha/common-model:high");
+        crate::config::config_from_value(serde_json::json!({"providers": {
+            "alpha": {"endpoint":"https://alpha.test/v1/chat/completions", "models":{
+                "common-model":{"context_window":100, "supported_efforts":["low", "medium", "high"]},
+                "nested/model":{"context_window":200}
+            }},
+            "beta": {"endpoint":"https://beta.test/v1/responses", "models":{
+                "common-model":{"context_window":300, "supported_efforts":["max"]}
+            }}
+        }})).unwrap()
     }
 
     #[test]

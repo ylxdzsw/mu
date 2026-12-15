@@ -251,26 +251,22 @@ fn ensure_state_layout(dir: &Path, layout: StateLayout) -> Result<Vec<&'static s
 fn reconcile_state_gitignore(path: &Path) -> Result<()> {
     let existing = std::fs::read_to_string(path)?;
     let present = existing.lines().collect::<std::collections::HashSet<_>>();
-    let missing = STATE_GITIGNORE_LINES
-        .iter()
-        .copied()
+    let missing = STATE_GITIGNORE
+        .lines()
         .filter(|line| !present.contains(line))
         .collect::<Vec<_>>();
     if missing.is_empty() {
         return Ok(());
     }
-    let mut updated = existing.clone();
-    if !existing.is_empty() && !existing.ends_with('\n') {
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
     for line in missing {
         updated.push_str(line);
         updated.push('\n');
     }
-    let suffix = crate::random::random_bytes::<8>()?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let suffix = crate::random::random_hex::<8>()?;
     let temporary = path.with_file_name(format!(".gitignore.{suffix}"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -328,14 +324,6 @@ fn project_marker_name(marker: ProjectMarker) -> &'static str {
 const PROJECT_CONFIG_TEMPLATE: &str =
     "{\n  // Optional project-local overrides merged over ~/.mu/config.jsonc.\n}\n";
 
-const STATE_GITIGNORE_LINES: &[&str] = &[
-    ".gitignore",
-    ".env",
-    "sessions/",
-    "objects/",
-    "current-session",
-    ".current-session.*",
-];
 const STATE_GITIGNORE: &str =
     ".gitignore\n.env\nsessions/\nobjects/\ncurrent-session\n.current-session.*\n";
 
@@ -378,8 +366,8 @@ mod tests {
     fn assert_required_gitignore(path: &Path) {
         let contents = std::fs::read_to_string(path).unwrap();
         let lines = contents.lines().collect::<Vec<_>>();
-        for required in STATE_GITIGNORE_LINES {
-            assert!(lines.contains(required), "missing {required}");
+        for required in STATE_GITIGNORE.lines() {
+            assert!(lines.contains(&required), "missing {required}");
         }
     }
 

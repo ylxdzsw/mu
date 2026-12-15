@@ -43,10 +43,9 @@ const MAX_TABLE_COLUMN_WIDTH: usize = 80;
 const MIN_TABLE_COLUMN_WIDTH: usize = 3;
 const BASH_HEAD_LINE_BUDGET: usize = 3;
 const BASH_HEAD_BYTE_BUDGET: usize = 1024;
-const BASH_HEAD_LINE_CAP_BYTES: usize = 120;
+const BASH_LINE_CAP_BYTES: usize = 120;
 const BASH_TAIL_LINE_RESERVE: usize = 2;
 const BASH_TAIL_FALLBACK_BYTES: usize = 512;
-const BASH_TAIL_LINE_CAP_BYTES: usize = 120;
 pub(crate) const ELLIPSIS: &str = "…";
 
 pub struct CompactionReport {
@@ -67,7 +66,7 @@ pub struct Renderer {
     trailing_newlines: usize,
     has_committed_stdout: bool,
     styled: bool,
-    terminal_layout: Option<TerminalLayout>,
+    line_width: Option<usize>,
     markdown: MarkdownStream,
     assistant_block_open: bool,
     live_line: Option<LiveLine>,
@@ -84,19 +83,6 @@ pub struct Renderer {
     served_tiers: Vec<String>,
     processing_requested: bool,
     format: OutputFormat,
-}
-
-#[derive(Clone, Copy)]
-struct TerminalLayout {
-    line_width: usize,
-}
-
-impl TerminalLayout {
-    fn new(detected_width: Option<usize>) -> Self {
-        Self {
-            line_width: detected_width.unwrap_or(DEFAULT_TERMINAL_WIDTH).max(1),
-        }
-    }
 }
 
 fn stdout_terminal_width(stdout: &io::Stdout) -> Option<usize> {
@@ -118,10 +104,6 @@ pub(crate) struct SharedOutput(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 #[cfg(test)]
 impl SharedOutput {
-    fn write_raw(&self, text: &str) {
-        self.0.lock().unwrap().extend_from_slice(text.as_bytes());
-    }
-
     pub(crate) fn transcript(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
@@ -154,12 +136,8 @@ impl Renderer {
     ) -> Self {
         let stdout = io::stdout();
         let styled = format != OutputFormat::Final && stdout.is_terminal();
-        let detected_width = if styled {
-            stdout_terminal_width(&stdout)
-        } else {
-            None
-        };
-        let terminal_layout = styled.then(|| TerminalLayout::new(detected_width));
+        let line_width =
+            styled.then(|| stdout_terminal_width(&stdout).unwrap_or(DEFAULT_TERMINAL_WIDTH));
         let stderr = io::stderr();
         let stderr_is_terminal = stderr.is_terminal();
         Self::with_outputs(
@@ -167,7 +145,7 @@ impl Renderer {
             Box::new(stdout),
             Box::new(stderr),
             stderr_is_terminal,
-            terminal_layout,
+            line_width,
             turn_done_bell_min_duration,
         )
     }
@@ -178,14 +156,13 @@ impl Renderer {
         stdout: Box<dyn Write + Send>,
         line_width: usize,
     ) -> Self {
-        let terminal_layout =
-            (format != OutputFormat::Final).then(|| TerminalLayout::new(Some(line_width)));
+        let line_width = (format != OutputFormat::Final).then_some(line_width.max(1));
         Self::with_outputs(
             format,
             stdout,
             Box::new(io::sink()),
             false,
-            terminal_layout,
+            line_width,
             None,
         )
     }
@@ -195,7 +172,7 @@ impl Renderer {
         stdout: Box<dyn Write + Send>,
         stderr: Box<dyn Write + Send>,
         stderr_is_terminal: bool,
-        terminal_layout: Option<TerminalLayout>,
+        line_width: Option<usize>,
         turn_done_bell_min_duration: Option<Duration>,
     ) -> Self {
         Self {
@@ -205,9 +182,9 @@ impl Renderer {
             stdout_at_line_start: true,
             trailing_newlines: 0,
             has_committed_stdout: false,
-            styled: terminal_layout.is_some(),
-            terminal_layout,
-            markdown: MarkdownStream::new(terminal_layout.map(|layout| layout.line_width), format),
+            styled: line_width.is_some(),
+            line_width,
+            markdown: MarkdownStream::new(line_width, format),
             assistant_block_open: false,
             live_line: None,
             live_line_rendered: false,
@@ -227,23 +204,22 @@ impl Renderer {
     }
 
     #[cfg(test)]
-    fn with_test_output(
+    pub(crate) fn with_test_output(
         format: OutputFormat,
         stdout_is_terminal: bool,
         stderr_is_terminal: bool,
-        turn_done_bell_min_duration: Option<Duration>,
     ) -> (Self, SharedOutput, SharedOutput) {
         let stdout = SharedOutput::default();
         let stderr = SharedOutput::default();
-        let terminal_layout = (format != OutputFormat::Final && stdout_is_terminal)
-            .then(|| TerminalLayout::new(Some(DEFAULT_TERMINAL_WIDTH)));
+        let line_width =
+            (format != OutputFormat::Final && stdout_is_terminal).then_some(DEFAULT_TERMINAL_WIDTH);
         let renderer = Self::with_outputs(
             format,
             Box::new(stdout.clone()),
             Box::new(stderr.clone()),
             stderr_is_terminal,
-            terminal_layout,
-            turn_done_bell_min_duration,
+            line_width,
+            None,
         );
         (renderer, stdout, stderr)
     }
@@ -275,27 +251,17 @@ impl Renderer {
         self.end_reasoning_run()?;
         self.ensure_block_separator_if_needed()?;
         let model = model.unwrap_or("mu");
-        if self.styled {
-            self.write_stdout_committed(&format!("{BRIGHT_BLUE}{model}{RESET}"))?;
-            if let Some((percent, estimated)) = context_percent {
-                self.write_stdout_committed(&format!(
-                    " {MAGENTA}{}{percent:.0}%{RESET}",
-                    if estimated { "~" } else { "" }
-                ))?;
-            }
-            self.write_stdout_committed(&format!(" {CYAN}{cwd}{RESET}\n"))?;
-            self.write_stdout_committed("mu> ")?;
+        let (blue, magenta, cyan, reset) = if self.styled {
+            (BRIGHT_BLUE, MAGENTA, CYAN, RESET)
         } else {
-            self.write_stdout_committed(model)?;
-            if let Some((percent, estimated)) = context_percent {
-                self.write_stdout_committed(&format!(
-                    " {}{percent:.0}%",
-                    if estimated { "~" } else { "" }
-                ))?;
-            }
-            self.write_stdout_committed(&format!(" {cwd}\n"))?;
-            self.write_stdout_committed("mu> ")?;
+            ("", "", "", "")
+        };
+        self.write_stdout_committed(&format!("{blue}{model}{reset}"))?;
+        if let Some((percent, estimated)) = context_percent {
+            let approx = if estimated { "~" } else { "" };
+            self.write_stdout_committed(&format!(" {magenta}{approx}{percent:.0}%{reset}"))?;
         }
+        self.write_stdout_committed(&format!(" {cyan}{cwd}{reset}\nmu> "))?;
         self.write_stdout_committed(text)?;
         self.ensure_line_start()
     }
@@ -311,10 +277,7 @@ impl Renderer {
     }
 
     pub fn assistant_text(&mut self, text: &str) -> io::Result<()> {
-        if self.format == OutputFormat::Final {
-            return Ok(());
-        }
-        if text.is_empty() {
+        if self.format == OutputFormat::Final || text.is_empty() {
             return Ok(());
         }
         self.end_reasoning_run()?;
@@ -329,10 +292,6 @@ impl Renderer {
         let blocks = self.markdown.push(text);
         let table_live = self.markdown.table_live();
         self.sync_table_live_line(table_live)?;
-        if blocks.is_empty() {
-            return self.render_live_line();
-        }
-
         self.write_assistant_blocks(blocks)?;
         self.render_live_line()
     }
@@ -377,14 +336,7 @@ impl Renderer {
             return Ok(());
         }
         self.assistant_end()?;
-        let started = match self.reasoning_run_started {
-            Some(started) => started,
-            None => {
-                let started = Instant::now();
-                self.reasoning_run_started = Some(started);
-                started
-            }
-        };
+        let started = *self.reasoning_run_started.get_or_insert_with(Instant::now);
         self.reasoning = Some(ReasoningState {
             started,
             visibility,
@@ -402,10 +354,7 @@ impl Renderer {
     }
 
     pub fn reasoning_delta(&mut self, text: &str) -> io::Result<()> {
-        if self.format == OutputFormat::Final {
-            return Ok(());
-        }
-        if text.is_empty() {
+        if self.format == OutputFormat::Final || text.is_empty() {
             return Ok(());
         }
         let Some(reasoning) = self.reasoning.as_mut() else {
@@ -434,21 +383,18 @@ impl Renderer {
         if part_index != 0 {
             return Ok(());
         }
-        let new_title = {
-            let Some(reasoning) = self.reasoning.as_mut() else {
-                return Ok(());
-            };
-            if reasoning.visibility != ReasoningVisibility::Opaque {
-                return Ok(());
-            }
-            reasoning.summary.push_str(text);
-            if reasoning.title.is_none() {
-                reasoning.title = extract_reasoning_summary_title(&reasoning.summary, false);
-            }
-            reasoning.title.clone()
+        let Some(reasoning) = self.reasoning.as_mut() else {
+            return Ok(());
         };
-        if let Some(title) = new_title {
-            self.reasoning_run_title = Some(title);
+        if reasoning.visibility != ReasoningVisibility::Opaque {
+            return Ok(());
+        }
+        if reasoning.title.is_none() {
+            reasoning.summary.push_str(text);
+            reasoning.title = extract_reasoning_summary_title(&reasoning.summary, false);
+            if let Some(title) = &reasoning.title {
+                self.reasoning_run_title = Some(title.clone());
+            }
         }
         if self.styled {
             self.live_line = Some(LiveLine::Thinking);
@@ -507,7 +453,7 @@ impl Renderer {
                 self.styled,
             )
         );
-        if let Some(width) = self.one_line_width() {
+        if let Some(width) = self.line_width {
             line = truncate_styled_line(&line, width);
         }
         self.live_line = None;
@@ -568,12 +514,10 @@ impl Renderer {
         if self.styled {
             self.write_committed(&format!("{}{BOLD}$ ", bash_risk_color(risk)))
         } else {
-            let mut out = String::from("$ ");
-            if let Some(risk) = risk {
-                out.push_str(&format_risk_label(risk, false));
-                out.push(' ');
+            match risk {
+                Some(risk) => self.write_committed(&format!("$ [{risk}] ")),
+                None => self.write_committed("$ "),
             }
-            self.write_committed(&out)
         }
     }
 
@@ -664,15 +608,9 @@ impl Renderer {
         if self.format == OutputFormat::Final {
             return Ok(());
         }
-        let title = args
-            .get("title")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let command = args
-            .get("command")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let risk = args.get("risk").and_then(|value| value.as_str());
+        let title = args["title"].as_str().unwrap_or_default();
+        let command = args["command"].as_str().unwrap_or_default();
+        let risk = args["risk"].as_str();
         self.bash_header_start()?;
         if self.format == OutputFormat::Concise {
             self.concise_tool_ready(Some(title), risk)?;
@@ -698,10 +636,10 @@ impl Renderer {
             self.bash_header_delta(&preview)?;
         }
         self.bash_header_command_end()?;
-        if let Some(cwd) = args.get("cwd").and_then(|value| value.as_str()) {
+        if let Some(cwd) = args["cwd"].as_str() {
             self.bash_header_cwd_line(cwd)?;
         }
-        if let Some(stdin) = args.get("stdin").and_then(|value| value.as_str()) {
+        if let Some(stdin) = args["stdin"].as_str() {
             if self.format == OutputFormat::Full {
                 self.bash_header_stdin_full_start()?;
                 self.bash_header_delta(stdin)?;
@@ -727,22 +665,10 @@ impl Renderer {
         self.bash_preview = None;
         self.ensure_block_separator_if_needed()?;
 
-        let title = args
-            .get("title")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let risk = args
-            .get("risk")
-            .and_then(|value| value.as_str())
-            .unwrap_or("unknown");
-        let command = args
-            .get("command")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let raw = args
-            .get("cwd")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(".");
+        let title = args["title"].as_str().unwrap_or_default();
+        let risk = args["risk"].as_str().unwrap_or("unknown");
+        let command = args["command"].as_str().unwrap_or_default();
+        let raw = args["cwd"].as_str().unwrap_or(".");
         let cwd = if crate::mount::split_cwd(raw).is_some() {
             raw.to_owned()
         } else {
@@ -758,7 +684,7 @@ impl Renderer {
             self.write_stdout_committed("\n")?;
         }
         self.write_stdout_committed(&format!("@ {cwd}\n"))?;
-        if let Some(stdin) = args.get("stdin").and_then(|value| value.as_str()) {
+        if let Some(stdin) = args["stdin"].as_str() {
             self.write_stdout_committed(&format!("< {stdin}"))?;
             if !stdin.ends_with('\n') {
                 self.write_stdout_committed("\n")?;
@@ -812,39 +738,31 @@ impl Renderer {
     }
 
     pub fn bash_output(&mut self, text: &str) -> io::Result<()> {
-        if self.format == OutputFormat::Final {
-            return Ok(());
-        }
-        if self.format == OutputFormat::Concise {
-            return Ok(());
-        }
-        if text.is_empty() {
+        if matches!(self.format, OutputFormat::Final | OutputFormat::Concise) || text.is_empty() {
             return Ok(());
         }
         let sanitized = strip_ansi(text);
-        let one_line_width = self.one_line_width();
         let Some(preview) = self.bash_preview.as_mut() else {
-            return if self.styled {
-                self.write_committed(&format!("{GRAY}{sanitized}{RESET}"))
-            } else {
-                self.write_committed(&sanitized)
-            };
+            return self.write_bash_text(&sanitized);
         };
         preview.raw.push_str(&sanitized);
-        let snapshot = compute_bash_preview_snapshot(&preview.raw, false, one_line_width);
+        let snapshot = compute_bash_preview_snapshot(&preview.raw, false, self.line_width);
         if snapshot.head_rendered.len() > preview.committed_head_len {
-            let next = snapshot.head_rendered[preview.committed_head_len..].to_string();
+            let next = &snapshot.head_rendered[preview.committed_head_len..];
             preview.committed_head_len = snapshot.head_rendered.len();
-            if self.styled {
-                self.write_committed(&format!("{GRAY}{next}{RESET}"))?;
-            } else {
-                self.write_committed(&next)?;
-            }
+            self.write_bash_text(next)?;
         }
         if self.styled {
-            self.set_omitted_live_line(snapshot.omitted_lines, snapshot.omitted_bytes)
+            self.set_omitted_live_line(snapshot.omitted_lines, snapshot.omitted_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn write_bash_text(&mut self, text: &str) -> io::Result<()> {
+        if self.styled {
+            self.write_committed(&format!("{GRAY}{text}{RESET}"))
         } else {
-            Ok(())
+            self.write_committed(text)
         }
     }
 
@@ -853,7 +771,7 @@ impl Renderer {
             return Ok(());
         }
         if self.format == OutputFormat::Concise {
-            return self.commit_concise_tool(ConciseToolOutcome::Exit(exit_code));
+            return self.commit_concise_tool(&format!("exit {exit_code}"));
         }
         self.finalize_bash_preview()?;
         let text = format_tool(exit_code, elapsed, self.styled);
@@ -866,13 +784,7 @@ impl Renderer {
             return Ok(());
         }
         if self.format == OutputFormat::Concise {
-            if self.concise_tool.is_none() {
-                self.concise_tool = Some(ConciseToolState {
-                    title: "bash".to_string(),
-                    risk: None,
-                });
-            }
-            return self.commit_concise_tool(ConciseToolOutcome::ToolError);
+            return self.commit_concise_tool("error");
         }
         self.finalize_bash_preview()?;
         self.ensure_line_start()?;
@@ -888,11 +800,6 @@ impl Renderer {
         self.write_stdout_committed(&line)
     }
 
-    pub fn error(&mut self, msg: &str) -> io::Result<()> {
-        writeln!(self.stderr, "error: {msg}")?;
-        self.stderr.flush()
-    }
-
     pub fn notice(&mut self, msg: &str) -> io::Result<()> {
         if self.format == OutputFormat::Final {
             return Ok(());
@@ -900,8 +807,7 @@ impl Renderer {
         self.end_reasoning_run()?;
         self.assistant_block_open = false;
         self.ensure_block_separator_if_needed()?;
-        self.write_stdout_committed(&terminal_trim_committed_text(&format!("{msg}\n")))?;
-        Ok(())
+        self.write_stdout_committed(&terminal_trim_committed_text(&format!("{msg}\n")))
     }
 
     pub fn soft_interrupt_complete(&mut self, pending: usize) -> io::Result<()> {
@@ -992,7 +898,7 @@ impl Renderer {
                     Some(LiveLine::ToolComposition | LiveLine::ConciseTool)
                 ))
         {
-            self.commit_concise_tool(ConciseToolOutcome::ToolError)?;
+            self.commit_concise_tool("error")?;
         }
         self.notice(&format!("[mu] interrupted: {reason}"))?;
         if !had_committed_output {
@@ -1097,16 +1003,11 @@ impl Renderer {
     }
 
     pub(crate) fn bash_header_preview_width(&self) -> Option<usize> {
-        self.terminal_layout
-            .map(|layout| layout.line_width.saturating_sub(2))
-    }
-
-    fn one_line_width(&self) -> Option<usize> {
-        self.terminal_layout.map(|layout| layout.line_width)
+        self.line_width.map(|width| width.saturating_sub(2))
     }
 
     fn fit_one_line(&self, text: &str) -> String {
-        self.one_line_width()
+        self.line_width
             .map(|width| truncate_styled_line(text, width))
             .unwrap_or_else(|| text.to_string())
     }
@@ -1138,7 +1039,7 @@ impl Renderer {
         }
     }
 
-    fn commit_concise_tool(&mut self, outcome: ConciseToolOutcome) -> io::Result<()> {
+    fn commit_concise_tool(&mut self, outcome: &str) -> io::Result<()> {
         self.clear_live_line()?;
         self.live_line = None;
         let tool = self.concise_tool.take().unwrap_or(ConciseToolState {
@@ -1150,13 +1051,8 @@ impl Renderer {
         } else {
             self.ensure_line_start()?;
         }
-        let line = format_concise_tool(
-            &tool.title,
-            tool.risk.as_deref(),
-            outcome,
-            self.styled,
-            self.one_line_width(),
-        );
+        let line = tool.line(&format!(" · {outcome}"), self.line_width);
+        let line = self.fit_one_line(&format!("{line}\n"));
         self.write_stdout_committed(&line)?;
         self.last_committed_was_tool = true;
         Ok(())
@@ -1199,13 +1095,7 @@ impl Renderer {
             return Ok(());
         }
         if self.live_line_rendered {
-            if self.preserve_soft_interrupt_line() {
-                self.stdout.write_all(b"\n")?;
-                self.stdout_at_line_start = true;
-                self.trailing_newlines = self.trailing_newlines.saturating_add(1);
-            } else {
-                self.stdout.write_all(b"\r\x1b[2K")?;
-            }
+            self.erase_live_line()?;
         } else if matches!(
             self.live_line,
             Some(LiveLine::Thinking | LiveLine::ToolComposition | LiveLine::ConciseTool)
@@ -1226,90 +1116,61 @@ impl Renderer {
 
     fn clear_live_line(&mut self) -> io::Result<()> {
         if self.live_line_rendered {
-            if self.preserve_soft_interrupt_line() {
-                self.stdout.write_all(b"\n")?;
-                self.stdout_at_line_start = true;
-                self.trailing_newlines = self.trailing_newlines.saturating_add(1);
-            } else {
-                self.stdout.write_all(b"\r\x1b[2K")?;
-            }
-            self.stdout_at_line_start = true;
+            self.erase_live_line()?;
             self.stdout.flush()?;
-            self.live_line_rendered = false;
         }
         Ok(())
     }
 
-    fn preserve_soft_interrupt_line(&mut self) -> bool {
-        if self.soft_interrupt_line_preserved {
-            return false;
-        }
-        if crate::bash::soft_interrupt_requested() {
+    fn erase_live_line(&mut self) -> io::Result<()> {
+        if !self.soft_interrupt_line_preserved && crate::bash::soft_interrupt_requested() {
             self.soft_interrupt_line_preserved = true;
-            true
+            self.stdout.write_all(b"\n")?;
+            self.trailing_newlines += 1;
         } else {
-            false
+            self.stdout.write_all(b"\r\x1b[2K")?;
         }
+        self.stdout_at_line_start = true;
+        self.live_line_rendered = false;
+        Ok(())
     }
 
     fn format_live_line(&self) -> Option<String> {
-        let line = match self.live_line {
-            Some(LiveLine::Thinking) => {
+        let line = match self.live_line? {
+            LiveLine::Thinking => {
                 let reasoning = self.reasoning.as_ref()?;
-                Some(format_thought(
+                format_thought(
                     reasoning.started.elapsed(),
                     (reasoning.visibility == ReasoningVisibility::StreamedTrace).then(|| {
                         format!("~{}", approx_tokens_from_chars(reasoning.reasoning_chars))
                     }),
-                    reasoning
-                        .title
-                        .as_deref()
-                        .or(self.reasoning_run_title.as_deref()),
+                    self.reasoning_run_title.as_deref(),
                     true,
-                ))
+                )
             }
-            Some(LiveLine::ToolComposition) => Some(format!("{GRAY}[preparing toolcall]{RESET}")),
-            Some(LiveLine::ConciseTool) => {
-                let tool = self.concise_tool.as_ref()?;
-                Some(format_concise_tool_live(
-                    &tool.title,
-                    tool.risk.as_deref(),
-                    self.styled,
-                    self.one_line_width(),
-                ))
+            LiveLine::ToolComposition => format!("{GRAY}[preparing toolcall]{RESET}"),
+            LiveLine::ConciseTool => self.concise_tool.as_ref()?.line("", self.line_width),
+            LiveLine::TableBuffering { chars } => {
+                let tokens = approx_tokens_from_chars(chars);
+                format!("{GRAY}[table ~{tokens} tokens]{RESET}")
             }
-            Some(LiveLine::TableBuffering { chars }) => Some(format_table_live(
-                approx_tokens_from_chars(chars),
-                self.styled,
-            )),
-            Some(LiveLine::BashOmitted {
+            LiveLine::BashOmitted {
                 omitted_lines,
                 omitted_bytes,
-            }) => Some(format_omitted_line(
-                omitted_lines,
-                omitted_bytes,
-                self.styled,
-            )),
-            Some(LiveLine::BashStdin { bytes }) => Some(format_stdin_summary(bytes, self.styled)),
-            None => None,
-        }?;
+            } => format_omitted_line(omitted_lines, omitted_bytes, true),
+            LiveLine::BashStdin { bytes } => format_stdin_summary(bytes, true),
+        };
         Some(self.fit_one_line(&line))
     }
 
     fn sync_table_live_line(&mut self, chars: Option<usize>) -> io::Result<()> {
-        match chars {
-            Some(chars) => {
-                self.live_line = Some(LiveLine::TableBuffering { chars });
-                Ok(())
-            }
-            None => {
-                if matches!(self.live_line, Some(LiveLine::TableBuffering { .. })) {
-                    self.clear_live_line()?;
-                    self.live_line = None;
-                }
-                Ok(())
-            }
+        if let Some(chars) = chars {
+            self.live_line = Some(LiveLine::TableBuffering { chars });
+        } else if matches!(self.live_line, Some(LiveLine::TableBuffering { .. })) {
+            self.clear_live_line()?;
+            self.live_line = None;
         }
+        Ok(())
     }
 
     fn set_omitted_live_line(
@@ -1335,37 +1196,21 @@ impl Renderer {
         let Some(preview) = self.bash_preview.take() else {
             return Ok(());
         };
-        let snapshot = compute_bash_preview_snapshot(&preview.raw, true, self.one_line_width());
+        let snapshot = compute_bash_preview_snapshot(&preview.raw, true, self.line_width);
         self.clear_live_line()?;
         self.live_line = None;
         if snapshot.head_rendered.len() > preview.committed_head_len {
-            let next = snapshot.head_rendered[preview.committed_head_len..].to_string();
-            if self.styled {
-                self.write_stdout_committed(&format!(
-                    "{GRAY}{}{RESET}",
-                    terminal_trim_committed_text(&next)
-                ))?;
-            } else {
-                self.write_stdout_committed(&terminal_trim_committed_text(&next))?;
-            }
+            self.write_bash_text(&snapshot.head_rendered[preview.committed_head_len..])?;
         }
         if snapshot.omitted_lines > 0 || snapshot.omitted_bytes > 0 {
-            self.write_stdout_committed(&terminal_trim_committed_text(&format!(
-                "{}\n",
-                format_omitted_line(snapshot.omitted_lines, snapshot.omitted_bytes, self.styled)
-            )))?;
+            self.ensure_line_start()?;
+            let marker =
+                format_omitted_line(snapshot.omitted_lines, snapshot.omitted_bytes, self.styled);
+            self.write_stdout_committed(&format!("{marker}\n"))?;
         }
         if !snapshot.tail_rendered.is_empty() {
-            if self.styled {
-                self.write_stdout_committed(&format!(
-                    "{GRAY}{}{RESET}",
-                    terminal_trim_committed_text(&snapshot.tail_rendered)
-                ))?;
-            } else {
-                self.write_stdout_committed(&terminal_trim_committed_text(
-                    &snapshot.tail_rendered,
-                ))?;
-            }
+            self.ensure_line_start()?;
+            self.write_bash_text(&snapshot.tail_rendered)?;
         }
         Ok(())
     }
@@ -1389,19 +1234,18 @@ impl Renderer {
     }
 
     fn write_stdout(&mut self, text: &str) -> io::Result<()> {
-        let previous_trailing_newlines = self.trailing_newlines;
-        let visible = strip_ansi(text);
-        let visible_char_count = visible.chars().count();
-        let trailing_in_text = visible.chars().rev().take_while(|ch| *ch == '\n').count();
         self.stdout.write_all(text.as_bytes())?;
-        self.stdout_at_line_start = visible.ends_with('\n');
-        self.trailing_newlines = if text.is_empty() {
-            previous_trailing_newlines
-        } else if trailing_in_text == visible_char_count {
-            previous_trailing_newlines + trailing_in_text
-        } else {
-            trailing_in_text
-        };
+        let visible = strip_ansi(text);
+        // A style reset alone does not move the cursor off a fresh line.
+        if !visible.is_empty() {
+            let body = visible.trim_end_matches('\n');
+            self.stdout_at_line_start = body.len() < visible.len();
+            if body.is_empty() {
+                self.trailing_newlines += visible.len();
+            } else {
+                self.trailing_newlines = visible.len() - body.len();
+            }
+        }
         self.stdout.flush()
     }
 }
@@ -1469,7 +1313,8 @@ impl TerminalLineWrapper {
             self.pending.push_str(body);
             self.flush_overflow(out, has_newline);
             if has_newline {
-                self.flush_all(out);
+                out.push_str(&self.pending);
+                self.pending.clear();
                 out.push('\n');
                 self.column = 0;
             }
@@ -1479,7 +1324,7 @@ impl TerminalLineWrapper {
 
     fn finish(&mut self, out: &mut String) {
         self.flush_overflow(out, true);
-        self.flush_all(out);
+        self.emit_raw_prefix(self.pending.len(), out);
     }
 
     fn flush_overflow(&mut self, out: &mut String, complete: bool) {
@@ -1541,7 +1386,7 @@ impl TerminalLineWrapper {
     fn break_at_whitespace(&mut self, units: &[DisplayUnit], boundary: usize, out: &mut String) {
         let suffix =
             display_suffix_without_leading_whitespace(&self.pending, &units[boundary + 1..]);
-        self.emit_raw_prefix(units[boundary].start, out);
+        out.push_str(&self.pending[..units[boundary].start]);
         self.pending = suffix;
         out.push('\n');
         self.column = 0;
@@ -1560,26 +1405,10 @@ impl TerminalLineWrapper {
         }
     }
 
-    fn flush_all(&mut self, out: &mut String) {
-        if self.pending.is_empty() {
-            return;
-        }
-        self.column = self
-            .column
-            .saturating_add(display_units_width(&display_units(&self.pending)));
-        out.push_str(&self.pending);
-        self.pending.clear();
-    }
-
     fn emit_raw_prefix(&mut self, end: usize, out: &mut String) {
-        if end == 0 {
-            return;
-        }
-        let emitted = self.pending[..end].to_string();
-        self.column = self
-            .column
-            .saturating_add(display_units_width(&display_units(&emitted)));
-        out.push_str(&emitted);
+        let emitted = &self.pending[..end];
+        self.column += display_units_width(&display_units(emitted));
+        out.push_str(emitted);
         self.pending.replace_range(..end, "");
     }
 }
@@ -1666,16 +1495,14 @@ fn display_units_width(units: &[DisplayUnit]) -> usize {
 }
 
 fn display_prefix_fitting(units: &[DisplayUnit], width: usize) -> usize {
-    let mut used = 0usize;
-    let mut end = 0usize;
+    let mut used = 0;
     for (idx, unit) in units.iter().enumerate() {
-        if unit.width > 0 && used.saturating_add(unit.width) > width {
-            break;
+        used += unit.width;
+        if used > width {
+            return idx;
         }
-        used = used.saturating_add(unit.width);
-        end = idx + 1;
     }
-    end
+    units.len()
 }
 
 fn opportunistic_whitespace_boundary(
@@ -1696,15 +1523,12 @@ fn opportunistic_whitespace_boundary(
 
 fn display_suffix_without_leading_whitespace(input: &str, units: &[DisplayUnit]) -> String {
     let mut out = String::new();
-    let mut trimming = true;
     for unit in units {
         if unit.width == 0 {
             out.push_str(&input[unit.start..unit.end]);
-        } else if trimming && unit.whitespace {
-            continue;
-        } else {
-            trimming = false;
-            out.push_str(&input[unit.start..unit.end]);
+        } else if !unit.whitespace {
+            out.push_str(&input[unit.start..]);
+            break;
         }
     }
     out
@@ -1721,21 +1545,18 @@ struct FenceState {
 enum LineStreamState {
     Prose,
     Heading { level: HeadingLevel },
-    List,
     Quote,
 }
 
-#[derive(Default)]
 struct LineStreamPrefix {
     raw: String,
     rendered: String,
-    emitted: bool,
 }
 
 #[derive(Default)]
 struct InlineStream {
     pending: String,
-    base_styles: &'static [MdStyle],
+    base_styles: Styles,
     previous_source_char: Option<char>,
     format: OutputFormat,
 }
@@ -1781,10 +1602,16 @@ struct ConciseToolState {
     risk: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-enum ConciseToolOutcome {
-    Exit(i32),
-    ToolError,
+impl ConciseToolState {
+    fn line(&self, suffix: &str, width: Option<usize>) -> String {
+        let Some(width) = width else {
+            return format!("=> {}{suffix}", self.title);
+        };
+        let fixed = UnicodeWidthStr::width("=> ") + UnicodeWidthStr::width(suffix);
+        let title = truncate_visible_text(&self.title, width.saturating_sub(fixed));
+        let color = bash_risk_color(self.risk.as_deref());
+        format!("{color}=> {title}{suffix}{RESET}")
+    }
 }
 
 #[derive(Default)]
@@ -1853,11 +1680,12 @@ impl MarkdownStream {
 
     fn push(&mut self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        self.pending_line.push_str(text);
-        while let Some(newline) = self.pending_line.find('\n') {
-            let line = self.pending_line[..=newline].to_string();
-            self.pending_line.replace_range(..=newline, "");
-            self.push_complete_line(&line, &mut out);
+        for part in text.split_inclusive('\n') {
+            self.pending_line.push_str(part);
+            if part.ends_with('\n') {
+                let line = std::mem::take(&mut self.pending_line);
+                self.push_complete_line(&line, &mut out);
+            }
         }
         self.push_partial_line(&mut out);
         out
@@ -1930,12 +1758,11 @@ impl MarkdownStream {
         else {
             return;
         };
-        self.inline_stream.set_base(line_stream_base_styles(state));
+        self.inline_stream.base_styles = line_stream_base_styles(state);
         self.line_stream = Some(state);
         self.line_prefix = Some(LineStreamPrefix {
             raw: self.pending_line[..prefix_len].to_string(),
             rendered: rendered_prefix,
-            emitted: false,
         });
         let rest = self.pending_line[prefix_len..].to_string();
         self.pending_line.clear();
@@ -1957,14 +1784,10 @@ impl MarkdownStream {
     }
 
     fn take_rendered_line_prefix(&mut self) -> String {
-        let Some(prefix) = self.line_prefix.as_mut() else {
-            return String::new();
-        };
-        if prefix.emitted {
-            return String::new();
-        }
-        prefix.emitted = true;
-        prefix.rendered.clone()
+        self.line_prefix
+            .take()
+            .map(|prefix| prefix.rendered)
+            .unwrap_or_default()
     }
 
     fn finish_line_stream(&mut self, out: &mut Vec<String>) {
@@ -1976,14 +1799,13 @@ impl MarkdownStream {
         self.inline_stream.finish(heading, &mut rendered);
         if !heading
             && rendered.is_empty()
-            && let Some(mut prefix) = self.line_prefix.take_if(|prefix| !prefix.emitted)
+            && let Some(mut prefix) = self.line_prefix.take()
         {
             prefix.raw.push('\n');
             self.emit_wrappable(&prefix.raw, out);
             return;
         }
         let mut combined = self.take_rendered_line_prefix();
-        self.line_prefix = None;
         combined.push_str(&rendered);
         if matches!(
             state,
@@ -2019,34 +1841,25 @@ impl MarkdownStream {
             self.flush_table_candidate(out);
             self.flush_table_buffer(out);
             self.code_fence = Some(fence);
-            let styles = code_block_styles()
-                .iter()
-                .map(|style| style.ansi())
-                .collect::<String>();
-            self.emit_verbatim(&styles, out);
+            self.emit_verbatim(CODE, out);
             return;
         }
 
-        if self.table_buffer.is_some() {
-            if complete && is_table_row_like(line) {
-                self.table_buffer.as_mut().unwrap().push_str(line);
+        if let Some(table) = self.table_buffer.as_mut() {
+            if complete && line.contains('|') {
+                table.push_str(line);
                 return;
             }
             self.flush_table_buffer(out);
-            self.push_line(line, complete, out);
-            return;
         }
 
-        if let Some(candidate) = self.table_candidate.take() {
+        if let Some(mut candidate) = self.table_candidate.take() {
             if complete && is_table_delimiter_line(line) {
-                let mut table = candidate;
-                table.push_str(line);
-                self.table_buffer = Some(table);
+                candidate.push_str(line);
+                self.table_buffer = Some(candidate);
                 return;
             }
-            self.push_non_table_line(&candidate, true, out);
-            self.push_line(line, complete, out);
-            return;
+            self.push_non_table_line(&candidate, out);
         }
 
         if complete && is_table_candidate_line(line) {
@@ -2054,10 +1867,10 @@ impl MarkdownStream {
             return;
         }
 
-        self.push_non_table_line(line, complete, out);
+        self.push_non_table_line(line, out);
     }
 
-    fn push_non_table_line(&mut self, line: &str, complete: bool, out: &mut Vec<String>) {
+    fn push_non_table_line(&mut self, line: &str, out: &mut Vec<String>) {
         if line.trim().is_empty() {
             self.emit_wrappable(line, out);
             return;
@@ -2075,20 +1888,12 @@ impl MarkdownStream {
             self.emit_wrappable(&rendered, out);
             return;
         }
-        if let Some(rendered) = render_list_line(line, complete, self.format) {
-            self.emit_wrappable(&rendered, out);
-            return;
-        }
-        if let Some(rendered) = render_block_quote_line(line, complete, self.format) {
-            self.emit_wrappable(&rendered, out);
-            return;
-        }
-        self.emit_wrappable(&render_inline_or_raw_line(line, complete, self.format), out);
+        self.emit_wrappable(&render_inline_line(line, self.format), out);
     }
 
     fn flush_table_candidate(&mut self, out: &mut Vec<String>) {
         if let Some(candidate) = self.table_candidate.take() {
-            self.push_non_table_line(&candidate, true, out);
+            self.push_non_table_line(&candidate, out);
         }
     }
 
@@ -2136,40 +1941,21 @@ fn opening_fence(line: &str) -> Option<FenceState> {
     if leading > 3 {
         return None;
     }
-    fence_marker(trimmed.trim_end()).map(|fence| FenceState {
-        has_content: false,
-        ..fence
-    })
+    fence_marker(trimmed)
 }
 
 fn is_closing_fence(line: &str, fence: FenceState) -> bool {
     let trimmed = line.trim();
-    let Some(closing) = closing_fence_marker(trimmed) else {
-        return false;
-    };
-    closing.kind == fence.kind && closing.width >= fence.width
-}
-
-fn closing_fence_marker(line: &str) -> Option<FenceState> {
-    let fence = fence_marker(line)?;
-    line[fence.width..].trim().is_empty().then_some(fence)
-}
-
-fn is_table_row_like(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.contains('|') && !trimmed.is_empty()
+    trimmed.len() >= fence.width && trimmed.chars().all(|ch| ch == fence.kind)
 }
 
 fn is_table_candidate_line(line: &str) -> bool {
-    if !is_table_row_like(line) {
+    if !line.contains('|') {
         return false;
     }
     let (body, _) = split_line_ending(line);
     let trimmed = body.trim_start_matches(' ');
-    !is_heading_line(trimmed)
-        && !is_thematic_break(trimmed)
-        && parse_list_marker(trimmed).is_none()
-        && !trimmed.starts_with('>')
+    !is_heading_line(trimmed) && parse_list_marker(trimmed).is_none() && !trimmed.starts_with('>')
 }
 
 fn is_table_delimiter_line(line: &str) -> bool {
@@ -2191,34 +1977,42 @@ fn classify_streaming_line(line: &str) -> Option<(LineStreamState, usize, String
     let trimmed_start = line.trim_start_matches(' ');
     let leading = line.len().saturating_sub(trimmed_start.len());
 
-    if line.trim().is_empty() || (leading > 0 && trimmed_start.is_empty()) {
-        return None;
-    }
-    if leading <= 3 && starts_possible_fence(trimmed_start) {
-        return None;
-    }
-    if leading <= 3 && trimmed_start.starts_with('|') {
+    if line.trim().is_empty()
+        || (leading <= 3
+            && (starts_possible_fence(trimmed_start) || trimmed_start.starts_with('|')))
+    {
         return None;
     }
 
-    if let Some((level, prefix_len)) = parse_streaming_heading_prefix(line) {
-        let mut prefix = String::new();
-        for style in heading_styles(level) {
-            prefix.push_str(style.ansi());
+    if let Some((level, rest)) = parse_heading_marker(line)
+        && rest.starts_with([' ', '\t'])
+    {
+        let prefix_len = line.len() - rest.trim_start_matches([' ', '\t']).len();
+        return Some((
+            LineStreamState::Heading { level },
+            prefix_len,
+            heading_styles(level).concat(),
+        ));
+    }
+
+    if leading <= 3 && trimmed_start.starts_with('>') {
+        let rest = trimmed_start.trim_start_matches('>');
+        let space = rest.chars().next()?;
+        let prefix_len = line.len() - rest.len()
+            + if space.is_whitespace() {
+                space.len_utf8()
+            } else {
+                0
+            };
+        return Some((LineStreamState::Quote, prefix_len, QUOTE_STYLES.concat()));
+    }
+
+    if let Some((marker, rest)) = parse_list_prefix(line) {
+        // A bare bullet or partial checkbox may still become a task item.
+        if TASK_MARKERS.iter().any(|(raw, _)| raw.starts_with(rest)) {
+            return None;
         }
-        return Some((LineStreamState::Heading { level }, prefix_len, prefix));
-    }
-
-    if let Some((_depth, prefix_len)) = parse_streaming_quote_prefix(line) {
-        let mut prefix = String::new();
-        for style in block_quote_styles() {
-            prefix.push_str(style.ansi());
-        }
-        return Some((LineStreamState::Quote, prefix_len, prefix));
-    }
-
-    if let Some((marker, prefix_len)) = parse_streaming_list_prefix(line) {
-        return Some((LineStreamState::List, prefix_len, marker));
+        return Some((LineStreamState::Prose, line.len() - rest.len(), marker));
     }
 
     if is_ambiguous_line_prefix(line) {
@@ -2228,11 +2022,11 @@ fn classify_streaming_line(line: &str) -> Option<(LineStreamState, usize, String
     Some((LineStreamState::Prose, 0, String::new()))
 }
 
-fn line_stream_base_styles(state: LineStreamState) -> &'static [MdStyle] {
+fn line_stream_base_styles(state: LineStreamState) -> Styles {
     match state {
-        LineStreamState::Prose | LineStreamState::List => &[],
+        LineStreamState::Prose => &[],
         LineStreamState::Heading { level } => heading_styles(level),
-        LineStreamState::Quote => block_quote_styles(),
+        LineStreamState::Quote => QUOTE_STYLES,
     }
 }
 
@@ -2245,55 +2039,6 @@ fn starts_possible_fence(line: &str) -> bool {
     }
     let count = line.chars().take_while(|ch| *ch == first).count();
     count >= 3 || count == line.chars().count()
-}
-
-fn parse_streaming_heading_prefix(line: &str) -> Option<(HeadingLevel, usize)> {
-    let (level, marker_len, rest) = parse_heading_marker(line)?;
-    let whitespace = rest
-        .char_indices()
-        .take_while(|(_, ch)| matches!(ch, ' ' | '\t'))
-        .last()
-        .map(|(idx, ch)| idx + ch.len_utf8())?;
-    Some((level, marker_len + whitespace))
-}
-
-fn parse_streaming_quote_prefix(line: &str) -> Option<(usize, usize)> {
-    let trimmed = line.trim_start_matches(' ');
-    let leading = line.len().saturating_sub(trimmed.len());
-    if leading > 3 || !trimmed.starts_with('>') {
-        return None;
-    }
-    let marker_len = trimmed.chars().take_while(|ch| *ch == '>').count();
-    let rest = &trimmed[marker_len..];
-    if rest.is_empty() {
-        return None;
-    }
-    let space_len = rest
-        .chars()
-        .next()
-        .filter(|ch| ch.is_whitespace())
-        .map(char::len_utf8)
-        .unwrap_or(0);
-    Some((marker_len, leading + marker_len + space_len))
-}
-
-fn parse_streaming_list_prefix(line: &str) -> Option<(String, usize)> {
-    let trimmed = line.trim_start_matches(' ');
-    let leading = line.len().saturating_sub(trimmed.len());
-    let (marker, rest, marker_len) = parse_list_marker_with_len(trimmed)?;
-    if is_partial_task_marker(rest) {
-        return None;
-    }
-
-    let mut rendered = String::new();
-    rendered.push_str(&"  ".repeat(leading / 2));
-    rendered.push_str(&marker);
-    let mut consumed = leading + marker_len;
-    if let Some((task, task_len)) = parse_task_marker_len(rest) {
-        rendered.push_str(task);
-        consumed += task_len;
-    }
-    Some((rendered, consumed))
 }
 
 fn is_ambiguous_line_prefix(line: &str) -> bool {
@@ -2315,14 +2060,10 @@ fn is_ambiguous_line_prefix(line: &str) -> bool {
     {
         return true;
     }
-    if trimmed.chars().all(|ch| ch.is_ascii_digit())
-        || trimmed
-            .strip_suffix(['.', ')'])
-            .is_some_and(|prefix| prefix.chars().all(|ch| ch.is_ascii_digit()))
-    {
-        return true;
-    }
-    false
+    trimmed
+        .trim_suffix(['.', ')'])
+        .bytes()
+        .all(|ch| ch.is_ascii_digit())
 }
 
 fn is_thematic_break(line: &str) -> bool {
@@ -2334,26 +2075,17 @@ fn is_thematic_break(line: &str) -> bool {
 
 fn is_heading_line(line: &str) -> bool {
     parse_heading_marker(line.trim_end_matches(['\r', '\n']))
-        .is_some_and(|(_, _, rest)| rest.is_empty() || rest.starts_with([' ', '\t']))
+        .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
-fn parse_heading_marker(line: &str) -> Option<(HeadingLevel, usize, &str)> {
+fn parse_heading_marker(line: &str) -> Option<(HeadingLevel, &str)> {
     let trimmed = line.trim_start_matches(' ');
-    let leading = line.len().saturating_sub(trimmed.len());
-    if leading > 3 {
+    if line.len() - trimmed.len() > 3 {
         return None;
     }
-    let width = trimmed.chars().take_while(|ch| *ch == '#').count();
-    let level = match width {
-        1 => HeadingLevel::H1,
-        2 => HeadingLevel::H2,
-        3 => HeadingLevel::H3,
-        4 => HeadingLevel::H4,
-        5 => HeadingLevel::H5,
-        6 => HeadingLevel::H6,
-        _ => return None,
-    };
-    Some((level, leading + width, &trimmed[width..]))
+    let rest = trimmed.trim_start_matches('#');
+    let level = HeadingLevel::try_from(trimmed.len() - rest.len()).ok()?;
+    Some((level, rest))
 }
 
 fn split_line_ending(line: &str) -> (&str, &str) {
@@ -2362,147 +2094,63 @@ fn split_line_ending(line: &str) -> (&str, &str) {
         .unwrap_or((line, ""))
 }
 
-fn render_inline_or_raw_line(line: &str, complete: bool, format: OutputFormat) -> String {
+fn render_inline_line(line: &str, format: OutputFormat) -> String {
     let (body, ending) = split_line_ending(line);
+    if let Some((marker, rest)) = parse_list_prefix(body)
+        && let Some(rendered) = render_inline_markdown(rest, format, &[])
+    {
+        return format!("{marker}{rendered}{ending}");
+    }
+    let mut rest = body.trim_start_matches(' ');
+    if body.len() - rest.len() <= 3 && rest.starts_with('>') {
+        while let Some(after_marker) = rest.strip_prefix('>') {
+            rest = after_marker.trim_prefix(' ');
+        }
+        if let Some(rendered) = render_inline_markdown(rest, format, QUOTE_STYLES) {
+            return format!("{}{rendered}{RESET}{ending}", QUOTE_STYLES.concat());
+        }
+    }
     render_inline_markdown(body, format, &[])
         .map(|rendered| format!("{rendered}{ending}"))
-        .unwrap_or_else(|| {
-            if complete {
-                line.to_string()
-            } else {
-                body.to_string()
-            }
-        })
-}
-
-fn render_list_line(line: &str, complete: bool, format: OutputFormat) -> Option<String> {
-    let (body, ending) = split_line_ending(line);
-    let trimmed = body.trim_start_matches(' ');
-    let indent = body.len().saturating_sub(trimmed.len());
-    let (marker, rest) = parse_list_marker(trimmed)?;
-    let (task, rest) = parse_task_marker(rest);
-    let rendered = render_inline_markdown(rest, format, &[])?;
-
-    let mut out = String::new();
-    out.push_str(&"  ".repeat(indent / 2));
-    out.push_str(&marker);
-    if let Some(task) = task {
-        out.push_str(task);
-    }
-    out.push_str(&rendered);
-    if complete {
-        out.push_str(ending);
-    }
-    Some(out)
+        .unwrap_or_else(|| line.to_owned())
 }
 
 fn parse_list_marker(line: &str) -> Option<(String, &str)> {
-    parse_list_marker_with_len(line).map(|(marker, rest, _)| (marker, rest))
-}
-
-fn parse_list_marker_with_len(line: &str) -> Option<(String, &str, usize)> {
-    let mut chars = line.char_indices();
-    let (_, first) = chars.next()?;
-    if matches!(first, '-' | '+' | '*') {
-        let (idx, next) = chars.next()?;
-        if next.is_whitespace() {
-            let marker_len = idx + next.len_utf8();
-            let rest = &line[marker_len..];
-            let trimmed = rest.trim_start();
-            return Some((
-                "• ".to_string(),
-                trimmed,
-                marker_len + rest.len().saturating_sub(trimmed.len()),
-            ));
+    let (marker, rest) = if let Some(rest) = line.strip_prefix(['-', '+', '*']) {
+        ("• ".to_owned(), rest)
+    } else {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
         }
-        return None;
-    }
-
-    let digit_end = line
-        .char_indices()
-        .take_while(|(_, ch)| ch.is_ascii_digit())
-        .last()
-        .map(|(idx, ch)| idx + ch.len_utf8())?;
-    if digit_end == 0 {
-        return None;
-    }
-    let mut rest = line[digit_end..].char_indices();
-    let (_, delimiter) = rest.next()?;
-    if delimiter != '.' && delimiter != ')' {
-        return None;
-    }
-    let (space_idx, space) = rest.next()?;
-    if !space.is_whitespace() {
-        return None;
-    }
-    let number = &line[..digit_end];
-    let marker_len = digit_end + space_idx + space.len_utf8();
-    let rest = &line[marker_len..];
-    let trimmed = rest.trim_start();
-    Some((
-        format!("{number}. "),
-        trimmed,
-        marker_len + rest.len().saturating_sub(trimmed.len()),
-    ))
+        let (number, rest) = line.split_at(digits);
+        let rest = rest.strip_prefix(['.', ')'])?;
+        (format!("{number}. "), rest)
+    };
+    rest.starts_with(char::is_whitespace)
+        .then(|| (marker, rest.trim_start()))
 }
 
-fn parse_task_marker(text: &str) -> (Option<&'static str>, &str) {
-    if let Some((rendered, len)) = parse_task_marker_len(text) {
-        return (Some(rendered), &text[len..]);
-    }
-    (None, text)
-}
+const TASK_MARKERS: [(&str, &str); 3] = [("[ ] ", "[ ] "), ("[x] ", "[✓] "), ("[X] ", "[✓] ")];
 
-fn parse_task_marker_len(text: &str) -> Option<(&'static str, usize)> {
-    for (raw, rendered) in [("[ ] ", "[ ] "), ("[x] ", "[✓] "), ("[X] ", "[✓] ")] {
-        if text.starts_with(raw) {
-            return Some((rendered, raw.len()));
+fn parse_list_prefix(line: &str) -> Option<(String, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    let (marker, rest) = parse_list_marker(trimmed)?;
+    let mut prefix = "  ".repeat((line.len() - trimmed.len()) / 2);
+    prefix.push_str(&marker);
+    for (raw, rendered) in TASK_MARKERS {
+        if let Some(body) = rest.strip_prefix(raw) {
+            prefix.push_str(rendered);
+            return Some((prefix, body));
         }
     }
-    None
-}
-
-fn is_partial_task_marker(text: &str) -> bool {
-    !text.is_empty()
-        && ["[ ] ", "[x] ", "[X] "]
-            .into_iter()
-            .any(|marker| marker.starts_with(text))
-}
-
-fn render_block_quote_line(line: &str, complete: bool, format: OutputFormat) -> Option<String> {
-    let (body, ending) = split_line_ending(line);
-    let mut rest = body.trim_start_matches(' ');
-    let leading = body.len().saturating_sub(rest.len());
-    if leading > 3 {
-        return None;
-    }
-
-    let mut depth = 0usize;
-    while let Some(after_marker) = rest.strip_prefix('>') {
-        depth += 1;
-        rest = after_marker.trim_prefix(' ');
-    }
-    if depth == 0 {
-        return None;
-    }
-
-    let rendered = render_inline_markdown(rest, format, block_quote_styles())?;
-    let mut out = String::new();
-    for style in block_quote_styles() {
-        out.push_str(style.ansi());
-    }
-    out.push_str(&rendered);
-    out.push_str(RESET);
-    if complete {
-        out.push_str(ending);
-    }
-    Some(out)
+    Some((prefix, rest))
 }
 
 fn render_inline_markdown(
     markdown: &str,
     format: OutputFormat,
-    base_styles: &[MdStyle],
+    base_styles: Styles,
 ) -> Option<String> {
     render_inline_events(
         Parser::new_ext(markdown, Options::ENABLE_STRIKETHROUGH),
@@ -2514,69 +2162,23 @@ fn render_inline_markdown(
 fn render_inline_events<'a>(
     events: impl IntoIterator<Item = Event<'a>>,
     format: OutputFormat,
-    base_styles: &[MdStyle],
+    base_styles: Styles,
 ) -> Option<String> {
     let mut out = String::new();
-    let mut styles = base_styles.to_vec();
-    let mut links = Vec::new();
-
+    let mut inline = InlineRenderer::new(format, base_styles);
     for event in events {
-        match event {
-            Event::Start(tag) => match tag {
-                Tag::Paragraph => {}
-                Tag::Emphasis => push_styles(&mut out, &mut styles, emphasis_styles()),
-                Tag::Strong => push_styles(&mut out, &mut styles, strong_styles()),
-                Tag::Strikethrough => push_style(&mut out, &mut styles, MdStyle::Strike),
-                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                    start_link(&mut out, &mut styles, &mut links, &dest_url);
-                }
-                _ => return None,
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Paragraph => {}
-                TagEnd::Emphasis => pop_styles(&mut out, &mut styles, emphasis_styles().len()),
-                TagEnd::Strong => pop_styles(&mut out, &mut styles, strong_styles().len()),
-                TagEnd::Strikethrough => pop_style(&mut out, &mut styles),
-                TagEnd::Link | TagEnd::Image => {
-                    end_link(
-                        &mut out,
-                        &mut styles,
-                        &mut links,
-                        tag == TagEnd::Image,
-                        format,
-                    );
-                }
-                _ => return None,
-            },
-            Event::Text(text) => out.push_str(&text),
-            Event::Code(code) => {
-                for style in inline_code_styles() {
-                    out.push_str(style.ansi());
-                }
-                out.push_str(&code);
-                out.push_str(RESET);
-                for style in &styles {
-                    out.push_str(style.ansi());
-                }
-            }
-            Event::SoftBreak | Event::HardBreak => out.push('\n'),
-            Event::Html(html) | Event::InlineHtml(html) => out.push_str(&html),
-            _ => return None,
+        if !matches!(
+            event,
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph)
+        ) && !inline.render(&mut out, event)
+        {
+            return None;
         }
     }
-
-    if styles.len() == base_styles.len() && links.is_empty() {
-        Some(out)
-    } else {
-        None
-    }
+    (inline.styles.len() == base_styles.len() && inline.links.is_empty()).then_some(out)
 }
 
 impl InlineStream {
-    fn set_base(&mut self, styles: &'static [MdStyle]) {
-        self.base_styles = styles;
-    }
-
     fn push(&mut self, text: &str, heading: bool, out: &mut String) {
         self.pending.push_str(text);
         loop {
@@ -2714,344 +2316,198 @@ impl InlineStream {
     }
 }
 
-#[derive(Clone, Copy)]
-enum MdStyle {
-    Bold,
-    Dim,
-    Italic,
-    Underline,
-    Strike,
-    Blue,
-    Cyan,
-    Code,
-}
+type Styles = &'static [&'static str];
+const QUOTE_STYLES: Styles = &[DIM, ITALIC];
+const LINK_STYLES: Styles = &[UNDERLINE, BLUE];
 
-impl MdStyle {
-    fn ansi(self) -> &'static str {
-        match self {
-            Self::Bold => BOLD,
-            Self::Dim => DIM,
-            Self::Italic => ITALIC,
-            Self::Underline => UNDERLINE,
-            Self::Strike => STRIKE,
-            Self::Blue => BLUE,
-            Self::Cyan => CYAN,
-            Self::Code => CODE,
-        }
+fn heading_styles(level: HeadingLevel) -> Styles {
+    match level {
+        HeadingLevel::H1 => &[BOLD, UNDERLINE, CYAN],
+        HeadingLevel::H2 => &[BOLD, BLUE],
+        HeadingLevel::H3 => &[BOLD],
+        HeadingLevel::H4 => &[UNDERLINE],
+        HeadingLevel::H5 => &[BOLD, DIM],
+        HeadingLevel::H6 => &[ITALIC, DIM],
     }
 }
 
-#[derive(Clone, Copy)]
-struct ListState {
-    next: Option<u64>,
+struct MarkdownLink {
+    url: String,
+    label_start: usize,
 }
 
+struct InlineRenderer {
+    format: OutputFormat,
+    styles: Vec<&'static str>,
+    links: Vec<MarkdownLink>,
+}
+
+impl InlineRenderer {
+    fn new(format: OutputFormat, base_styles: Styles) -> Self {
+        Self {
+            format,
+            styles: base_styles.to_vec(),
+            links: Vec::new(),
+        }
+    }
+
+    // Both complete blocks (including table cells) and streaming spans use
+    // the same inline rules. A block event makes a standalone span invalid.
+    fn render(&mut self, out: &mut String, event: Event<'_>) -> bool {
+        match event {
+            Event::Start(Tag::Emphasis) => self.push(out, &[CYAN]),
+            Event::Start(Tag::Strong) => self.push(out, &[BOLD]),
+            Event::Start(Tag::Strikethrough) => self.push(out, &[STRIKE]),
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
+                self.pop(out, 1)
+            }
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                // OSC 8 links cannot nest. A linked image uses the enclosing link's target.
+                if self.links.is_empty() {
+                    self.push(out, LINK_STYLES);
+                    out.push_str(&open_hyperlink(&dest_url));
+                }
+                self.links.push(MarkdownLink {
+                    url: dest_url.into_string(),
+                    label_start: out.len(),
+                });
+            }
+            Event::End(tag @ (TagEnd::Link | TagEnd::Image)) => {
+                self.end_link(out, tag == TagEnd::Image)
+            }
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => out.push_str(&text),
+            Event::Code(code) => {
+                out.push_str(CODE);
+                out.push_str(&code);
+                out.push_str(RESET);
+                out.extend(self.styles.iter().copied());
+            }
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            _ => return false,
+        }
+        true
+    }
+
+    fn push(&mut self, out: &mut String, styles: Styles) {
+        self.styles.extend_from_slice(styles);
+        out.extend(styles.iter().copied());
+    }
+
+    fn pop(&mut self, out: &mut String, count: usize) {
+        for _ in 0..count {
+            self.styles.pop();
+            out.push_str(RESET);
+            out.extend(self.styles.iter().copied());
+        }
+    }
+
+    fn end_link(&mut self, out: &mut String, image: bool) {
+        let MarkdownLink { url, label_start } = self.links.pop().unwrap();
+        if image && out.len() == label_start {
+            let path = url.split(['?', '#']).next().unwrap();
+            let name = path.rsplit('/').next().unwrap();
+            out.push_str(if name.is_empty() { &url } else { name });
+        }
+        if !self.links.is_empty() {
+            return;
+        }
+        out.push_str(OSC8_CLOSE);
+        self.pop(out, LINK_STYLES.len());
+        if self.format != OutputFormat::Concise {
+            let open = open_hyperlink(&url);
+            out.push_str(&format!("{DIM} ({open}{url}{OSC8_CLOSE}){RESET}"));
+        }
+        out.extend(self.styles.iter().copied());
+    }
+}
+
+#[derive(Default)]
 struct TableState {
     alignments: Vec<Alignment>,
     header: Vec<String>,
     rows: Vec<Vec<String>>,
-    current_row: Vec<String>,
-    current_cell: Option<String>,
-}
-
-impl TableState {
-    fn new(alignments: Vec<Alignment>) -> Self {
-        Self {
-            alignments,
-            header: Vec::new(),
-            rows: Vec::new(),
-            current_row: Vec::new(),
-            current_cell: None,
-        }
-    }
-
-    fn start_row(&mut self) {
-        self.current_row.clear();
-    }
-
-    fn start_cell(&mut self) {
-        self.current_cell = Some(String::new());
-    }
-
-    fn finish_cell(&mut self) {
-        let cell = self.current_cell.take().unwrap_or_default();
-        self.current_row.push(normalize_table_cell(&cell));
-    }
-
-    fn finish_header(&mut self) {
-        self.header = std::mem::take(&mut self.current_row);
-    }
-
-    fn finish_row(&mut self) {
-        self.rows.push(std::mem::take(&mut self.current_row));
-    }
 }
 
 fn render_markdown(markdown: &str, max_width: Option<usize>, format: OutputFormat) -> String {
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(markdown, options);
     let mut out = String::new();
-    let mut styles: Vec<MdStyle> = Vec::new();
-    let mut lists: Vec<ListState> = Vec::new();
-    let mut links = Vec::new();
-    let mut in_item = 0usize;
-    let mut table_state: Option<TableState> = None;
+    let mut inline = InlineRenderer::new(format, &[]);
+    let mut lists = Vec::new();
+    let mut table = TableState::default();
+    let mut row = Vec::new();
+    let mut cell = None;
 
-    for event in parser {
+    for event in Parser::new_ext(markdown, options) {
+        let target = cell.as_mut().unwrap_or(&mut out);
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    push_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        heading_styles(level),
-                    );
+            Event::Start(Tag::Heading { level, .. }) => inline.push(target, heading_styles(level)),
+            Event::Start(Tag::BlockQuote(_)) => inline.push(target, QUOTE_STYLES),
+            Event::Start(Tag::CodeBlock(_)) => {
+                if !target.is_empty() && !target.ends_with('\n') {
+                    target.push('\n');
                 }
-                Tag::BlockQuote(_) => {
-                    push_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        block_quote_styles(),
-                    );
+                inline.push(target, &[CODE]);
+            }
+            Event::End(TagEnd::Paragraph) if lists.is_empty() => target.push_str("\n\n"),
+            Event::End(tag @ (TagEnd::Heading(_) | TagEnd::BlockQuote(_) | TagEnd::CodeBlock)) => {
+                let count = match tag {
+                    TagEnd::Heading(level) => heading_styles(level).len(),
+                    TagEnd::BlockQuote(_) => QUOTE_STYLES.len(),
+                    _ => 1,
+                };
+                inline.pop(target, count);
+                target.push_str("\n\n");
+            }
+            Event::Start(Tag::List(start)) => {
+                if !lists.is_empty() && !target.ends_with('\n') {
+                    target.push('\n');
                 }
-                Tag::CodeBlock(_) => {
-                    if !out.ends_with('\n') && !out.is_empty() {
-                        out.push('\n');
-                    }
-                    push_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        code_block_styles(),
-                    );
-                }
-                Tag::List(start) => {
-                    if in_item > 0 {
-                        let target = current_render_target(&mut out, &mut table_state);
-                        if !target.ends_with('\n') {
-                            target.push('\n');
-                        }
-                    }
-                    lists.push(ListState { next: start });
-                }
-                Tag::Item => {
-                    in_item += 1;
-                    current_render_target(&mut out, &mut table_state)
-                        .push_str(&"  ".repeat(lists.len().saturating_sub(1)));
-                    let marker = lists.last_mut().and_then(|list| {
-                        let current = list.next?;
-                        list.next = Some(current + 1);
-                        Some(format!("{current}. "))
-                    });
-                    current_render_target(&mut out, &mut table_state)
-                        .push_str(marker.as_deref().unwrap_or("• "));
-                }
-                Tag::Table(alignments) => {
-                    table_state = Some(TableState::new(alignments));
-                }
-                Tag::TableHead | Tag::TableRow => {
-                    if let Some(table) = table_state.as_mut() {
-                        table.start_row();
-                    }
-                }
-                Tag::TableCell => {
-                    if let Some(table) = table_state.as_mut() {
-                        table.start_cell();
-                    }
-                }
-                Tag::Emphasis => push_styles(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                    emphasis_styles(),
-                ),
-                Tag::Strong => push_styles(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                    strong_styles(),
-                ),
-                Tag::Strikethrough => push_style(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                    MdStyle::Strike,
-                ),
-                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                    start_link(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        &mut links,
-                        &dest_url,
-                    );
-                }
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Paragraph => {
-                    if in_item == 0 {
-                        current_render_target(&mut out, &mut table_state).push_str("\n\n");
-                    }
-                }
-                TagEnd::Heading(level) => {
-                    pop_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        heading_styles(level).len(),
-                    );
-                    current_render_target(&mut out, &mut table_state).push_str("\n\n");
-                }
-                TagEnd::BlockQuote(_) => {
-                    pop_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        block_quote_styles().len(),
-                    );
-                    current_render_target(&mut out, &mut table_state).push_str("\n\n");
-                }
-                TagEnd::CodeBlock => {
-                    pop_styles(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        code_block_styles().len(),
-                    );
-                    current_render_target(&mut out, &mut table_state).push_str("\n\n");
-                }
-                TagEnd::List(_) => {
-                    lists.pop();
-                    if lists.is_empty() {
-                        current_render_target(&mut out, &mut table_state).push('\n');
-                    }
-                }
-                TagEnd::Item => {
-                    in_item = in_item.saturating_sub(1);
-                    let target = current_render_target(&mut out, &mut table_state);
-                    if !target.ends_with('\n') {
-                        target.push('\n');
-                    }
-                }
-                TagEnd::TableHead => {
-                    if let Some(table) = table_state.as_mut() {
-                        table.finish_header();
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(table) = table_state.as_mut() {
-                        table.finish_row();
-                    }
-                }
-                TagEnd::TableCell => {
-                    if let Some(table) = table_state.as_mut() {
-                        table.finish_cell();
-                    }
-                }
-                TagEnd::Table => {
-                    if let Some(table) = table_state.take() {
-                        out.push_str(&render_table(&table, max_width));
-                    }
-                }
-                TagEnd::Emphasis => pop_styles(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                    emphasis_styles().len(),
-                ),
-                TagEnd::Strong => pop_styles(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                    strong_styles().len(),
-                ),
-                TagEnd::Strikethrough => pop_style(
-                    current_render_target(&mut out, &mut table_state),
-                    &mut styles,
-                ),
-                TagEnd::Link | TagEnd::Image => {
-                    end_link(
-                        current_render_target(&mut out, &mut table_state),
-                        &mut styles,
-                        &mut links,
-                        tag == TagEnd::Image,
-                        format,
-                    );
-                }
-                _ => {}
-            },
-            Event::Text(text) => current_render_target(&mut out, &mut table_state).push_str(&text),
-            Event::Code(code) => {
-                let target = current_render_target(&mut out, &mut table_state);
-                for style in inline_code_styles() {
-                    target.push_str(style.ansi());
-                }
-                target.push_str(&code);
-                target.push_str(RESET);
-                for style in &styles {
-                    current_render_target(&mut out, &mut table_state).push_str(style.ansi());
+                lists.push(start);
+            }
+            Event::Start(Tag::Item) => {
+                target.push_str(&"  ".repeat(lists.len() - 1));
+                if let Some(Some(next)) = lists.last_mut() {
+                    target.push_str(&format!("{next}. "));
+                    *next += 1;
+                } else {
+                    target.push_str("• ");
                 }
             }
-            Event::SoftBreak | Event::HardBreak => {
-                current_render_target(&mut out, &mut table_state).push('\n')
+            Event::End(TagEnd::Item) if !target.ends_with('\n') => target.push('\n'),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                if lists.is_empty() {
+                    target.push('\n');
+                }
+            }
+            Event::Start(Tag::Table(alignments)) => table.alignments = alignments,
+            Event::Start(Tag::TableCell) => cell = Some(String::new()),
+            Event::End(TagEnd::TableCell) => row.push(normalize_table_cell(&cell.take().unwrap())),
+            Event::End(TagEnd::TableHead) => table.header = std::mem::take(&mut row),
+            Event::End(TagEnd::TableRow) => table.rows.push(std::mem::take(&mut row)),
+            Event::End(TagEnd::Table) => {
+                out.push_str(&render_table(&table, max_width));
+                table = TableState::default();
             }
             Event::Rule => {
                 let width = max_width
                     .unwrap_or(MARKDOWN_RULE_WIDTH)
                     .min(MARKDOWN_RULE_WIDTH);
-                let target = current_render_target(&mut out, &mut table_state);
                 target.push_str(&"─".repeat(width));
                 target.push_str("\n\n");
             }
-            Event::TaskListMarker(done) => current_render_target(&mut out, &mut table_state)
-                .push_str(if done { "[✓] " } else { "[ ] " }),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                current_render_target(&mut out, &mut table_state).push_str(&html)
+            Event::TaskListMarker(done) => target.push_str(if done { "[✓] " } else { "[ ] " }),
+            Event::FootnoteReference(name) => target.push_str(&format!("[{name}]")),
+            event => {
+                inline.render(target, event);
             }
-            Event::FootnoteReference(name) => {
-                let target = current_render_target(&mut out, &mut table_state);
-                target.push('[');
-                target.push_str(&name);
-                target.push(']');
-            }
-            _ => {}
         }
     }
-
-    if !styles.is_empty() || !out.ends_with(RESET) {
+    if !inline.styles.is_empty() || !out.ends_with(RESET) {
         out.push_str(RESET);
     }
     out
-}
-
-fn current_render_target<'a>(
-    out: &'a mut String,
-    table_state: &'a mut Option<TableState>,
-) -> &'a mut String {
-    match table_state {
-        Some(table) => match table.current_cell.as_mut() {
-            Some(cell) => cell,
-            None => out,
-        },
-        None => out,
-    }
-}
-
-fn push_style(out: &mut String, styles: &mut Vec<MdStyle>, style: MdStyle) {
-    styles.push(style);
-    out.push_str(style.ansi());
-}
-
-fn pop_style(out: &mut String, styles: &mut Vec<MdStyle>) {
-    styles.pop();
-    out.push_str(RESET);
-    for style in styles.iter() {
-        out.push_str(style.ansi());
-    }
-}
-
-fn push_styles(out: &mut String, styles: &mut Vec<MdStyle>, applied: &[MdStyle]) {
-    for style in applied {
-        push_style(out, styles, *style);
-    }
-}
-
-fn pop_styles(out: &mut String, styles: &mut Vec<MdStyle>, count: usize) {
-    for _ in 0..count {
-        pop_style(out, styles);
-    }
 }
 
 fn normalize_table_cell(cell: &str) -> String {
@@ -3082,9 +2538,8 @@ fn render_table(table: &TableState, max_width: Option<usize>) -> String {
     let widths = match max_width {
         Some(max_width) => {
             let Some(widths) = allocate_table_widths(&natural_widths, max_width) else {
-                return render_stacked_table(table, max_width.max(1));
+                return render_stacked_table(table, cols, max_width.max(1));
             };
-            debug_assert!(table_grid_width(&widths) <= max_width);
             widths
         }
         None => natural_widths,
@@ -3104,62 +2559,36 @@ fn render_table_grid(table: &TableState, widths: &[usize]) -> String {
 }
 
 fn allocate_table_widths(natural_widths: &[usize], max_width: usize) -> Option<Vec<usize>> {
-    if natural_widths.is_empty() {
-        return Some(Vec::new());
-    }
-    let framing = 1usize.saturating_add(3usize.saturating_mul(natural_widths.len()));
-    let minimum_content = MIN_TABLE_COLUMN_WIDTH.saturating_mul(natural_widths.len());
-    if max_width < framing.saturating_add(minimum_content) {
+    // A grid needs a leading bar plus two spaces and a bar per column.
+    let framing = 1 + 3 * natural_widths.len();
+    let content_budget = max_width.checked_sub(framing)?;
+    if content_budget < MIN_TABLE_COLUMN_WIDTH * natural_widths.len() {
         return None;
     }
-
-    let content_budget = max_width - framing;
     let mut widths = natural_widths
         .iter()
         .map(|width| (*width).clamp(MIN_TABLE_COLUMN_WIDTH, MAX_TABLE_COLUMN_WIDTH))
         .collect::<Vec<_>>();
-    let mut total = widths.iter().sum::<usize>();
-    while total > content_budget {
-        let (idx, _) = widths
-            .iter()
-            .enumerate()
-            .filter(|(_, width)| **width > MIN_TABLE_COLUMN_WIDTH)
-            .max_by_key(|(_, width)| **width)?;
-        widths[idx] -= 1;
-        total -= 1;
+    let total = widths.iter().sum::<usize>();
+    for _ in content_budget..total {
+        *widths.iter_mut().max()? -= 1;
     }
+    debug_assert!(framing + widths.iter().sum::<usize>() <= max_width);
     Some(widths)
 }
 
-fn table_grid_width(widths: &[usize]) -> usize {
-    1usize
-        .saturating_add(3usize.saturating_mul(widths.len()))
-        .saturating_add(widths.iter().sum::<usize>())
-}
-
-fn render_stacked_table(table: &TableState, max_width: usize) -> String {
-    let cols = table
-        .header
-        .len()
-        .max(table.rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(table.alignments.len());
+fn render_stacked_table(table: &TableState, cols: usize, max_width: usize) -> String {
     let has_body = !table.rows.is_empty();
-    let labels = if has_body {
-        (0..cols)
-            .map(|idx| {
-                table
-                    .header
-                    .get(idx)
-                    .filter(|label| !label.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("Column {}", idx + 1))
-            })
-            .collect::<Vec<_>>()
-    } else {
-        (1..=cols)
-            .map(|idx| format!("Column {idx}"))
-            .collect::<Vec<_>>()
-    };
+    let labels: Vec<_> = (0..cols)
+        .map(|idx| {
+            table
+                .header
+                .get(idx)
+                .filter(|label| has_body && !label.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Column {}", idx + 1))
+        })
+        .collect();
     let records: &[Vec<String>] = if has_body {
         &table.rows
     } else {
@@ -3179,55 +2608,38 @@ fn render_stacked_table(table: &TableState, max_width: usize) -> String {
         .max()
         .unwrap_or(MIN_TABLE_COLUMN_WIDTH);
 
-    if let Some(widths) = allocate_table_widths(&[label_width, value_width], max_width) {
-        let mut out = String::new();
-        for (row_idx, row) in records.iter().enumerate() {
-            for (col, label) in labels.iter().enumerate().take(cols) {
-                let cells = [label.clone(), row.get(col).cloned().unwrap_or_default()];
-                let alignments = [
-                    Alignment::Left,
-                    table
-                        .alignments
-                        .get(col)
-                        .copied()
-                        .unwrap_or(Alignment::None),
-                ];
-                out.push_str(&render_table_row(&cells, &widths, &alignments));
-            }
-            if row_idx + 1 < records.len() {
-                out.push('\n');
+    let widths = allocate_table_widths(&[label_width, value_width], max_width);
+    let mut out = String::new();
+    for row in records {
+        for (col, label) in labels.iter().enumerate() {
+            let value = row.get(col).cloned().unwrap_or_default();
+            if let Some(widths) = &widths {
+                let alignment = table
+                    .alignments
+                    .get(col)
+                    .copied()
+                    .unwrap_or(Alignment::None);
+                out.push_str(&render_table_row(
+                    &[label.clone(), value],
+                    widths,
+                    &[Alignment::Left, alignment],
+                ));
+            } else {
+                let label = if max_width > 1 {
+                    format!("{label}:")
+                } else {
+                    label.clone()
+                };
+                for cell in [label, value] {
+                    for line in wrap_table_cell(&cell, max_width) {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
             }
         }
         out.push('\n');
-        return out;
     }
-
-    render_linear_table(&labels, records, max_width)
-}
-
-fn render_linear_table(labels: &[String], records: &[Vec<String>], max_width: usize) -> String {
-    let mut out = String::new();
-    for (row_idx, row) in records.iter().enumerate() {
-        for (col, label) in labels.iter().enumerate() {
-            let label = if max_width > 1 {
-                format!("{label}:")
-            } else {
-                label.clone()
-            };
-            for line in wrap_table_cell(&label, max_width) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-            for line in wrap_table_cell(row.get(col).map(String::as_str).unwrap_or(""), max_width) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-        if row_idx + 1 < records.len() {
-            out.push('\n');
-        }
-    }
-    out.push('\n');
     out
 }
 
@@ -3360,7 +2772,7 @@ fn ansi_sequence_end(input: &str, start: usize) -> usize {
             }
             input.len()
         }
-        Some(_) => (start + 2).min(input.len()),
+        Some(_) => input.ceil_char_boundary(start + 2),
         None => input.len(),
     }
 }
@@ -3455,23 +2867,15 @@ fn render_styled_graphemes(units: &[StyledGrapheme]) -> String {
 fn render_table_separator(widths: &[usize], alignments: &[Alignment]) -> String {
     let mut out = String::from("|");
     for (idx, width) in widths.iter().copied().enumerate() {
-        let width = width.max(3);
         let segment = match alignments.get(idx).copied().unwrap_or(Alignment::None) {
-            Alignment::Left => format!(":{:-<width$}", "", width = width.saturating_sub(1)),
-            Alignment::Center => {
-                if width <= 2 {
-                    ":|".to_string()
-                } else {
-                    format!(":{:-<inner$}:", "", inner = width.saturating_sub(2))
-                }
-            }
-            Alignment::Right => format!("{:-<width$}:", "", width = width.saturating_sub(1)),
-            Alignment::None => format!("{:-<width$}", "", width = width),
+            Alignment::Left => format!(":{}", "-".repeat(width - 1)),
+            Alignment::Center => format!(":{}:", "-".repeat(width - 2)),
+            Alignment::Right => format!("{}:", "-".repeat(width - 1)),
+            Alignment::None => "-".repeat(width),
         };
         out.push(' ');
         out.push_str(&segment);
-        out.push(' ');
-        out.push('|');
+        out.push_str(" |");
     }
     out.push('\n');
     out
@@ -3490,41 +2894,6 @@ fn pad_table_cell(cell: &str, width: usize, alignment: Alignment) -> String {
 
 fn visible_text_width(text: &str) -> usize {
     UnicodeWidthStr::width(strip_ansi(text).as_str())
-}
-
-fn heading_styles(level: HeadingLevel) -> &'static [MdStyle] {
-    match level {
-        HeadingLevel::H1 => &[MdStyle::Bold, MdStyle::Underline, MdStyle::Cyan],
-        HeadingLevel::H2 => &[MdStyle::Bold, MdStyle::Blue],
-        HeadingLevel::H3 => &[MdStyle::Bold],
-        HeadingLevel::H4 => &[MdStyle::Underline],
-        HeadingLevel::H5 => &[MdStyle::Bold, MdStyle::Dim],
-        HeadingLevel::H6 => &[MdStyle::Italic, MdStyle::Dim],
-    }
-}
-
-fn emphasis_styles() -> &'static [MdStyle] {
-    &[MdStyle::Cyan]
-}
-
-fn strong_styles() -> &'static [MdStyle] {
-    &[MdStyle::Bold]
-}
-
-fn block_quote_styles() -> &'static [MdStyle] {
-    &[MdStyle::Dim, MdStyle::Italic]
-}
-
-fn link_styles() -> &'static [MdStyle] {
-    &[MdStyle::Underline, MdStyle::Blue]
-}
-
-fn inline_code_styles() -> &'static [MdStyle] {
-    &[MdStyle::Code]
-}
-
-fn code_block_styles() -> &'static [MdStyle] {
-    inline_code_styles()
 }
 
 fn file_target(url: &str) -> Option<reqwest::Url> {
@@ -3549,55 +2918,6 @@ fn open_hyperlink(url: &str) -> String {
     format!("{OSC8_OPEN}{uri}{OSC8_ST}")
 }
 
-struct MarkdownLink {
-    url: String,
-    label_start: usize,
-}
-
-fn start_link(
-    out: &mut String,
-    styles: &mut Vec<MdStyle>,
-    links: &mut Vec<MarkdownLink>,
-    url: &str,
-) {
-    // OSC 8 links cannot nest. A linked image uses the enclosing link's target.
-    if links.is_empty() {
-        push_styles(out, styles, link_styles());
-        out.push_str(&open_hyperlink(url));
-    }
-    links.push(MarkdownLink {
-        url: url.to_owned(),
-        label_start: out.len(),
-    });
-}
-
-fn end_link(
-    out: &mut String,
-    styles: &mut Vec<MdStyle>,
-    links: &mut Vec<MarkdownLink>,
-    image: bool,
-    format: OutputFormat,
-) {
-    let MarkdownLink { url, label_start } = links.pop().unwrap();
-    if image && out.len() == label_start {
-        let path = url.split(['?', '#']).next().unwrap();
-        let name = path.rsplit('/').next().unwrap();
-        out.push_str(if name.is_empty() { &url } else { name });
-    }
-    if !links.is_empty() {
-        return;
-    }
-    out.push_str(OSC8_CLOSE);
-    pop_styles(out, styles, link_styles().len());
-    if format != OutputFormat::Concise {
-        let open = open_hyperlink(&url);
-        out.push_str(&format!("{DIM} ({open}{url}{OSC8_CLOSE}){RESET}"));
-    }
-    for style in styles {
-        out.push_str(style.ansi());
-    }
-}
-
 fn format_tool(exit_code: i32, elapsed: Duration, styled: bool) -> String {
     let elapsed = format_duration(elapsed);
     if styled {
@@ -3610,66 +2930,6 @@ fn format_tool(exit_code: i32, elapsed: Duration, styled: bool) -> String {
     } else {
         let icon = if exit_code == 0 { "✓" } else { "✗" };
         format!("{icon} exit {exit_code} · {elapsed}\n")
-    }
-}
-
-fn format_concise_tool_live(
-    title: &str,
-    risk: Option<&str>,
-    styled: bool,
-    max_width: Option<usize>,
-) -> String {
-    let title = fit_title(title, "=> ", "", max_width);
-    let body = format!("=> {title}");
-    if styled {
-        format!("{}{body}{RESET}", bash_risk_color(risk))
-    } else {
-        body
-    }
-}
-
-fn format_concise_tool(
-    title: &str,
-    risk: Option<&str>,
-    outcome: ConciseToolOutcome,
-    styled: bool,
-    max_width: Option<usize>,
-) -> String {
-    let outcome = match outcome {
-        ConciseToolOutcome::Exit(code) => format!("exit {code}"),
-        ConciseToolOutcome::ToolError => "error".to_string(),
-    };
-    let suffix = format!(" · {outcome}");
-    let title = fit_title(title, "=> ", &suffix, max_width);
-    let body = format!("=> {title}{suffix}");
-    let line = if styled {
-        format!("{}{body}{RESET}\n", bash_risk_color(risk))
-    } else {
-        format!("{body}\n")
-    };
-    max_width
-        .map(|width| truncate_styled_line(&line, width))
-        .unwrap_or(line)
-}
-
-fn fit_title(title: &str, prefix: &str, suffix: &str, max_width: Option<usize>) -> String {
-    max_width
-        .map(|width| {
-            let fixed_width = UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(suffix);
-            truncate_visible_text(title, width.saturating_sub(fixed_width))
-        })
-        .unwrap_or_else(|| title.to_string())
-}
-
-fn format_risk_label(risk: &str, styled: bool) -> String {
-    if !styled {
-        return format!("[{risk}]");
-    }
-    match risk {
-        "readonly" => format!("{CYAN}[{risk}]{RESET}"),
-        "reversible" => format!("{BRIGHT_YELLOW}[{risk}]{RESET}"),
-        "destructive" => format!("{RED}[{risk}]{RESET}"),
-        _ => format!("{DIM}[{risk}]{RESET}"),
     }
 }
 
@@ -3687,14 +2947,6 @@ fn format_duration(duration: Duration) -> String {
         return format!("{}ms", duration.as_millis());
     }
     format!("{:.1}s", duration.as_secs_f64())
-}
-
-fn format_table_live(output_tokens: u64, styled: bool) -> String {
-    if styled {
-        format!("{GRAY}[table ~{output_tokens} tokens]{RESET}")
-    } else {
-        format!("[table ~{output_tokens} tokens]")
-    }
 }
 
 fn format_stdin_summary(bytes: usize, styled: bool) -> String {
@@ -3719,12 +2971,7 @@ fn should_render_bash_cwd(raw_cwd: &str) -> bool {
         return true;
     }
     let pwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let raw_path = PathBuf::from(raw_cwd);
-    let resolved = if raw_path.is_absolute() {
-        raw_path
-    } else {
-        pwd.join(raw_path)
-    };
+    let resolved = pwd.join(raw_cwd);
     crate::paths::lexical_normalize(&resolved) != crate::paths::lexical_normalize(&pwd)
 }
 
@@ -3789,7 +3036,7 @@ fn truncate_visible_text(text: &str, max_width: usize) -> String {
         return String::new();
     }
     let budget = max_width.saturating_sub(UnicodeWidthStr::width(ELLIPSIS));
-    let mut out = trim_to_first_cells(text, budget);
+    let mut out = trim_to_first_cells(text, budget).to_owned();
     out.push_str(ELLIPSIS);
     out
 }
@@ -3841,54 +3088,34 @@ fn approx_tokens_from_chars(chars: usize) -> u64 {
 
 fn terminal_trim_committed_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut pending = String::new();
-    for ch in text.chars() {
-        if ch == '\n' {
-            while pending.ends_with(' ') || pending.ends_with('\t') {
-                pending.pop();
-            }
-            out.push_str(&pending);
+    for line in text.split_inclusive('\n') {
+        if let Some(body) = line.strip_suffix('\n') {
+            out.push_str(body.trim_end_matches([' ', '\t']));
             out.push('\n');
-            pending.clear();
         } else {
-            pending.push(ch);
+            out.push_str(line);
         }
     }
-    out.push_str(&pending);
     out
 }
 
-fn preview_first_line(text: &str, max_bytes: usize) -> String {
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let mut preview = truncate_prefix(first, max_bytes, None, false).rendered;
-    if preview.is_empty() {
-        return preview;
-    }
-    if lines.next().is_some() || first.len() > preview.len() {
-        append_ellipsis_in_place(&mut preview, max_bytes);
-    }
-    preview
-}
-
 fn preview_first_line_for_width(text: &str, max_bytes: usize, max_cells: Option<usize>) -> String {
-    let Some(max_cells) = max_cells else {
-        return preview_first_line(text, max_bytes);
-    };
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
-    let needs_ellipsis = lines.next().is_some() || UnicodeWidthStr::width(first) > max_cells;
-    if !needs_ellipsis {
-        return first.to_string();
-    }
-    if max_cells == 0 {
-        return String::new();
-    }
-
-    let budget = max_cells.saturating_sub(UnicodeWidthStr::width(ELLIPSIS));
-    let mut preview = trim_to_first_cells(first, budget);
-    preview.push_str(ELLIPSIS);
-    preview
+    let multiline = lines.next().is_some();
+    let prefix = match max_cells {
+        Some(0) if multiline || UnicodeWidthStr::width(first) > 0 => return String::new(),
+        Some(width) if multiline || UnicodeWidthStr::width(first) > width => {
+            trim_to_first_cells(first, width - UnicodeWidthStr::width(ELLIPSIS))
+        }
+        None if first.len() > max_bytes
+            || (multiline && !first.is_empty() && !first.ends_with(ELLIPSIS)) =>
+        {
+            &first[..first.floor_char_boundary(max_bytes - ELLIPSIS.len())]
+        }
+        _ => return first.to_owned(),
+    };
+    format!("{prefix}{ELLIPSIS}")
 }
 
 fn compute_bash_preview_snapshot(
@@ -3896,354 +3123,144 @@ fn compute_bash_preview_snapshot(
     finalizing: bool,
     max_cells: Option<usize>,
 ) -> BashPreviewSnapshot {
-    let mut complete_lines = Vec::new();
-    let mut trailing = String::new();
-    for part in text.split_inclusive('\n') {
-        if part.ends_with('\n') {
-            complete_lines.push(trim_complete_terminal_line(part));
-        } else {
-            trailing.push_str(part);
+    let (complete, trailing) = text.split_at(text.rfind('\n').map_or(0, |idx| idx + 1));
+    let trailing = if finalizing || trailing.trim().is_empty() {
+        trailing.trim_end()
+    } else {
+        trailing
+    };
+    let complete = terminal_trim_committed_text(complete);
+    let mut lines: Vec<_> = complete
+        .split_inclusive('\n')
+        .skip_while(|line| line.trim().is_empty())
+        .collect();
+    if trailing.is_empty() {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
         }
     }
 
-    while complete_lines
-        .first()
-        .is_some_and(|line| line.trim().is_empty())
-    {
-        complete_lines.remove(0);
-    }
-
-    let trimmed_trailing = normalize_trailing_fragment(&trailing, finalizing);
-    if trimmed_trailing.is_empty() {
-        while complete_lines
-            .last()
-            .is_some_and(|line| line.trim().is_empty())
-        {
-            complete_lines.pop();
-        }
-    }
-
-    let mut head_rendered = String::new();
-    let mut head_count = 0usize;
-    let mut head_bytes = 0usize;
-    let mut hidden_head_bytes = 0usize;
-    for line in &complete_lines {
-        if head_count >= BASH_HEAD_LINE_BUDGET {
+    let mut snapshot = BashPreviewSnapshot::default();
+    let mut head_count = 0;
+    for &line in lines.iter().take(BASH_HEAD_LINE_BUDGET) {
+        let (rendered, kept) = preview_line(line, max_cells, PreviewEdge::Head);
+        if snapshot.head_rendered.len() + rendered.len() > BASH_HEAD_BYTE_BUDGET {
             break;
         }
-        let preview = truncate_prefix(line, BASH_HEAD_LINE_CAP_BYTES, max_cells, true);
-        let next_bytes = head_bytes + preview.rendered.len();
-        if next_bytes > BASH_HEAD_BYTE_BUDGET {
-            break;
-        }
-        head_bytes = next_bytes;
-        hidden_head_bytes += line.len().saturating_sub(preview.raw_kept_bytes);
-        head_rendered.push_str(&preview.rendered);
+        snapshot.omitted_bytes += line.len() - kept;
+        snapshot.head_rendered.push_str(&rendered);
         head_count += 1;
     }
 
-    let mut tail_start = if finalizing {
-        complete_lines
-            .len()
-            .saturating_sub(BASH_TAIL_LINE_RESERVE)
-            .max(head_count)
+    let remaining = &lines[head_count..];
+    // If reserving the tail would hide just one complete line, show it instead.
+    snapshot.omitted_lines = if !finalizing {
+        remaining.len()
+    } else if remaining.len() <= BASH_TAIL_LINE_RESERVE + 1 {
+        0
     } else {
-        complete_lines.len()
+        remaining.len() - BASH_TAIL_LINE_RESERVE
     };
-    // Do not put a marker between the head and tail for a single complete line:
-    // rendering that line is clearer than saying it was omitted.
-    if finalizing && tail_start.saturating_sub(head_count) == 1 {
-        tail_start = head_count;
-    }
-    let omitted_complete = &complete_lines[head_count..tail_start];
-    let omitted_lines = omitted_complete.len();
-    let omitted_line_bytes = omitted_complete
-        .iter()
-        .map(|line| line.len())
-        .sum::<usize>();
-    let reserved_complete = &complete_lines[tail_start..];
-
-    let mut head_fragment_kept = 0usize;
-    if finalizing && head_count == 0 && !trimmed_trailing.is_empty() {
-        let preview = truncate_prefix(
-            &trimmed_trailing,
-            BASH_HEAD_LINE_CAP_BYTES,
-            max_cells,
-            false,
-        );
-        head_fragment_kept = preview.raw_kept_bytes;
-        head_rendered.push_str(&preview.rendered);
-    }
-    let fallback_reserved =
-        if !trimmed_trailing.is_empty() && head_fragment_kept < trimmed_trailing.len() {
-            trim_to_last_bytes(&trimmed_trailing, BASH_TAIL_FALLBACK_BYTES)
-        } else {
-            String::new()
-        };
-
+    let (omitted, tail) = remaining.split_at(snapshot.omitted_lines);
+    snapshot.omitted_bytes += omitted.iter().map(|line| line.len()).sum::<usize>();
     if !finalizing {
-        return BashPreviewSnapshot {
-            head_rendered,
-            tail_rendered: String::new(),
-            omitted_lines,
-            omitted_bytes: omitted_line_bytes + hidden_head_bytes + trimmed_trailing.len(),
-        };
+        snapshot.omitted_bytes += trailing.len();
+        return snapshot;
     }
 
-    let mut tail_segments = Vec::new();
-    let mut hidden_tail_bytes = 0usize;
-    for line in reserved_complete {
-        let (rendered, kept) = cap_tail_line(line, true, max_cells);
-        hidden_tail_bytes += line.len().saturating_sub(kept);
-        tail_segments.push(rendered);
+    for &line in tail {
+        let (rendered, kept) = preview_line(line, max_cells, PreviewEdge::Tail);
+        snapshot.omitted_bytes += line.len() - kept;
+        snapshot.tail_rendered.push_str(&rendered);
     }
-    if !fallback_reserved.is_empty() {
-        let (rendered, kept) = cap_tail_line(&fallback_reserved, false, max_cells);
-        let overlap = head_fragment_kept
-            .saturating_add(kept)
-            .saturating_sub(trimmed_trailing.len());
-        hidden_tail_bytes += trimmed_trailing
-            .len()
-            .saturating_sub(head_fragment_kept)
-            .saturating_sub(kept.saturating_sub(overlap));
-        tail_segments.push(rendered);
+    let mut head_kept = 0;
+    if head_count == 0 && !trailing.is_empty() {
+        (snapshot.head_rendered, head_kept) = preview_line(trailing, max_cells, PreviewEdge::Head);
     }
-    BashPreviewSnapshot {
-        head_rendered,
-        tail_rendered: tail_segments.concat(),
-        omitted_lines,
-        omitted_bytes: omitted_line_bytes + hidden_head_bytes + hidden_tail_bytes,
+    if head_kept < trailing.len() {
+        let fallback = trim_to_last_bytes(&trailing[head_kept..], BASH_TAIL_FALLBACK_BYTES);
+        let (rendered, kept) = preview_line(fallback, max_cells, PreviewEdge::Tail);
+        snapshot.omitted_bytes += trailing.len() - head_kept - kept;
+        snapshot.tail_rendered.push_str(&rendered);
     }
+    snapshot
 }
 
-fn trim_complete_terminal_line(line: &str) -> String {
-    let line = line.trim_suffix('\n');
-    let trimmed = line.trim_end_matches([' ', '\t']);
-    format!("{trimmed}\n")
+enum PreviewEdge {
+    Head,
+    Tail,
 }
 
-fn normalize_trailing_fragment(fragment: &str, finalizing: bool) -> String {
-    if fragment.trim().is_empty() {
-        return String::new();
-    }
-    if finalizing {
-        return fragment.trim_end().to_string();
-    }
-    fragment.to_string()
-}
-
-fn trim_to_last_bytes(text: &str, max_bytes: usize) -> String {
-    text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..].to_owned()
-}
-
-fn cap_tail_line(line: &str, complete_line: bool, max_cells: Option<usize>) -> (String, usize) {
-    let newline = complete_line && line.ends_with('\n');
-    let body = if newline {
-        line.trim_suffix('\n')
-    } else {
-        line
+// Return the rendered line and the number of source bytes it represents,
+// including the newline but excluding any added ellipsis.
+fn preview_line(line: &str, max_cells: Option<usize>, edge: PreviewEdge) -> (String, usize) {
+    let (body, ending) = split_line_ending(line);
+    let fits = match max_cells {
+        Some(width) => UnicodeWidthStr::width(body) <= width,
+        None => body.len() <= BASH_LINE_CAP_BYTES,
     };
-    if let Some(max_cells) = max_cells {
-        if UnicodeWidthStr::width(body) <= max_cells {
-            let mut out = body.to_string();
-            if newline {
-                out.push('\n');
-            }
-            return (out, body.len() + usize::from(newline));
-        }
-        if max_cells == 0 {
-            return (
-                if newline {
-                    "\n".to_string()
-                } else {
-                    String::new()
-                },
-                usize::from(newline),
-            );
-        }
-        let kept_width = max_cells.saturating_sub(UnicodeWidthStr::width(ELLIPSIS));
-        let suffix = trim_to_last_cells(body, kept_width);
-        let mut out = String::from(ELLIPSIS);
-        out.push_str(&suffix);
-        if newline {
-            out.push('\n');
-        }
-        return (out, suffix.len() + usize::from(newline));
+    if fits {
+        return (line.to_owned(), line.len());
     }
-
-    let body_bytes = body.len();
-    if body_bytes <= BASH_TAIL_LINE_CAP_BYTES {
-        let mut out = body.to_string();
-        if newline {
-            out.push('\n');
-        }
-        return (out, body_bytes + usize::from(newline));
-    }
-    let kept = BASH_TAIL_LINE_CAP_BYTES
-        .saturating_sub(ELLIPSIS.len())
-        .saturating_sub(usize::from(newline));
-    let suffix = trim_to_last_bytes(body, kept);
-    let mut out = String::from(ELLIPSIS);
-    out.push_str(&suffix);
-    if newline {
-        out.push('\n');
-    }
-    (out, suffix.len() + usize::from(newline))
-}
-
-fn truncate_prefix(
-    text: &str,
-    max_bytes: usize,
-    max_cells: Option<usize>,
-    preserve_newline: bool,
-) -> LinePreview {
-    let newline = preserve_newline && text.ends_with('\n');
-    let body = if newline {
-        text.trim_suffix('\n')
-    } else {
-        text
-    };
-    if let Some(max_cells) = max_cells {
-        if UnicodeWidthStr::width(body) <= max_cells {
-            let mut rendered = body.to_string();
-            if newline {
-                rendered.push('\n');
-            }
-            return LinePreview {
-                rendered,
-                raw_kept_bytes: body.len() + usize::from(newline),
+    let cells = max_cells.map(|width| width - UnicodeWidthStr::width(ELLIPSIS));
+    let bytes = BASH_LINE_CAP_BYTES - ELLIPSIS.len();
+    match edge {
+        PreviewEdge::Head => {
+            let prefix = match cells {
+                Some(width) => trim_to_first_cells(body, width),
+                None => &body[..body.floor_char_boundary(bytes)],
             };
+            (
+                format!("{prefix}{ELLIPSIS}{ending}"),
+                prefix.len() + ending.len(),
+            )
         }
-        if max_cells == 0 {
-            return LinePreview {
-                rendered: if newline {
-                    "\n".to_string()
-                } else {
-                    String::new()
-                },
-                raw_kept_bytes: usize::from(newline),
+        PreviewEdge::Tail => {
+            let suffix = match cells {
+                Some(width) => trim_to_last_cells(body, width),
+                None => trim_to_last_bytes(body, bytes - ending.len()),
             };
+            (
+                format!("{ELLIPSIS}{suffix}{ending}"),
+                suffix.len() + ending.len(),
+            )
         }
-        let kept_width = max_cells.saturating_sub(UnicodeWidthStr::width(ELLIPSIS));
-        let prefix = trim_to_first_cells(body, kept_width);
-        let mut rendered = prefix.clone();
-        rendered.push_str(ELLIPSIS);
-        if newline {
-            rendered.push('\n');
+    }
+}
+
+fn trim_to_last_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
+}
+
+pub(crate) fn trim_to_first_cells(text: &str, max_cells: usize) -> &str {
+    let mut width = 0;
+    for (idx, grapheme) in text.grapheme_indices(true) {
+        width += UnicodeWidthStr::width(grapheme);
+        if width > max_cells {
+            return &text[..idx];
         }
-        return LinePreview {
-            rendered,
-            raw_kept_bytes: prefix.len() + usize::from(newline),
-        };
     }
+    text
+}
 
-    if body.len() <= max_bytes {
-        let mut rendered = body.to_string();
-        if newline {
-            rendered.push('\n');
+fn trim_to_last_cells(text: &str, max_cells: usize) -> &str {
+    let mut width = 0;
+    for (idx, grapheme) in text.grapheme_indices(true).rev() {
+        width += UnicodeWidthStr::width(grapheme);
+        if width > max_cells {
+            return &text[idx + grapheme.len()..];
         }
-        return LinePreview {
-            rendered,
-            raw_kept_bytes: body.len() + usize::from(newline),
-        };
     }
-
-    let kept = max_bytes.saturating_sub(ELLIPSIS.len());
-    let prefix = trim_to_first_bytes(body, kept);
-    let mut rendered = prefix.clone();
-    rendered.push_str(ELLIPSIS);
-    if newline {
-        rendered.push('\n');
-    }
-    LinePreview {
-        rendered,
-        raw_kept_bytes: prefix.len() + usize::from(newline),
-    }
+    text
 }
 
-fn trim_to_first_cells(text: &str, max_cells: usize) -> String {
-    let mut width = 0usize;
-    let end = text
-        .grapheme_indices(true)
-        .take_while(|(_, grapheme)| {
-            let next = UnicodeWidthStr::width(*grapheme);
-            let fits = width.saturating_add(next) <= max_cells;
-            if fits {
-                width = width.saturating_add(next);
-            }
-            fits
-        })
-        .last()
-        .map(|(idx, grapheme)| idx + grapheme.len())
-        .unwrap_or(0);
-    text[..end].to_string()
-}
-
-fn trim_to_last_cells(text: &str, max_cells: usize) -> String {
-    let mut width = 0usize;
-    let start = text
-        .grapheme_indices(true)
-        .rev()
-        .take_while(|(_, grapheme)| {
-            let next = UnicodeWidthStr::width(*grapheme);
-            let fits = width.saturating_add(next) <= max_cells;
-            if fits {
-                width = width.saturating_add(next);
-            }
-            fits
-        })
-        .last()
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
-    text[start..].to_string()
-}
-
-fn trim_to_first_bytes(text: &str, max_bytes: usize) -> String {
-    text[..text.floor_char_boundary(max_bytes)].to_owned()
-}
-
-fn append_ellipsis_in_place(text: &mut String, max_bytes: usize) {
-    if text.is_empty() {
-        return;
-    }
-    if text.ends_with(ELLIPSIS) {
-        return;
-    }
-    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
-    if text.len() > budget {
-        *text = trim_to_first_bytes(text, budget);
-    }
-    text.push_str(ELLIPSIS);
-}
-
-fn strip_ansi(input: &str) -> String {
+fn strip_ansi(mut input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                let mut escape = false;
-                for next in chars.by_ref() {
-                    if next == '\x07' || (escape && next == '\\') {
-                        break;
-                    }
-                    escape = next == '\x1b';
-                }
-            }
-            Some(_) | None => {}
-        }
+    while let Some(start) = input.find('\x1b') {
+        out.push_str(&input[..start]);
+        input = &input[ansi_sequence_end(input, start)..];
     }
+    out.push_str(input);
     out
 }
 
@@ -4325,11 +3342,6 @@ fn format_number(number: u64) -> String {
     grouped
 }
 
-struct LinePreview {
-    rendered: String,
-    raw_kept_bytes: usize,
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -4361,7 +3373,7 @@ mod tests {
                 (2, " · 2 later commands pending"),
             ] {
                 let (mut renderer, stdout, stderr) =
-                    Renderer::with_test_output(format, false, false, None);
+                    Renderer::with_test_output(format, false, false);
                 renderer
                     .trapped_bash(&args, crate::bash::TrapLevel::Destructive, later_pending)
                     .unwrap();
@@ -4381,36 +3393,20 @@ mod tests {
 
     #[test]
     fn markdown_renderer_bounds_complete_grid_to_terminal_width() {
+        let markdown = format!(
+            "| First | Second | Third |\n| --- | --- | --- |\n\
+             | {} | short | {} |\n| {} | another value | tail |\n",
+            "a".repeat(90),
+            "x".repeat(50),
+            "b".repeat(70),
+        );
         for max_width in [40, 60, 80] {
-            let header = ["First", "Second", "Third"];
-            let separator = ["---", "---", "---"];
-            let first_row = ["a".repeat(90), "short".into(), "x".repeat(50)];
-            let second_row = ["b".repeat(70), "another value".into(), "tail".into()];
-            let markdown = format!(
-                "| {} |\n| {} |\n| {} |\n| {} |\n",
-                header.join(" | "),
-                separator.join(" | "),
-                first_row.join(" | "),
-                second_row.join(" | ")
-            );
-
             let plain = strip_ansi(&render_markdown(
                 &markdown,
                 Some(max_width),
                 OutputFormat::Detail,
             ));
-            let table_lines = plain
-                .lines()
-                .filter(|line| line.starts_with('|') && line.ends_with('|'))
-                .collect::<Vec<_>>();
-
-            assert!(!table_lines.is_empty(), "{plain:?}");
-            assert!(
-                table_lines
-                    .iter()
-                    .all(|line| UnicodeWidthStr::width(*line) <= max_width),
-                "max_width={max_width}: {plain:?}"
-            );
+            assert_visible_lines_fit(&plain, max_width);
             assert_table_grid_aligned(&plain);
         }
     }
@@ -4425,13 +3421,8 @@ mod tests {
         assert_eq!(split, whole);
         assert_visible_lines_fit(&whole, 12);
         assert_eq!(
-            whole
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>(),
-            text.chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>()
+            whole.replace(char::is_whitespace, ""),
+            text.replace(char::is_whitespace, "")
         );
     }
 
@@ -4447,33 +3438,20 @@ mod tests {
         assert_eq!(wrapped.matches(&open).count(), 1);
         assert_eq!(wrapped.matches(OSC8_CLOSE).count(), 1);
         assert_eq!(
-            plain
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>(),
+            plain.replace(char::is_whitespace, ""),
             "alphawonderfullinkedtext"
         );
     }
 
     #[test]
     fn wrapped_table_cells_close_and_reopen_styles_and_links() {
-        let styled = format!("{BOLD}abcdefgh{RESET}");
-        let styled_lines = wrap_table_cell(&styled, 4);
-        assert_eq!(styled_lines.len(), 2);
-        for line in &styled_lines {
-            assert!(line.starts_with(BOLD), "{line:?}");
-            assert!(line.ends_with(RESET), "{line:?}");
-            assert_eq!(visible_text_width(line), 4);
-        }
-
-        let open = open_hyperlink("https://example.com");
-        let linked = format!("{open}abcdefgh{OSC8_CLOSE}");
-        let linked_lines = wrap_table_cell(&linked, 4);
-        assert_eq!(linked_lines.len(), 2);
-        for line in &linked_lines {
-            assert!(line.starts_with(&open), "{line:?}");
-            assert!(line.ends_with(OSC8_CLOSE), "{line:?}");
-            assert_eq!(visible_text_width(line), 4);
+        let link = open_hyperlink("https://example.com");
+        for (open, close) in [(BOLD, RESET), (link.as_str(), OSC8_CLOSE)] {
+            let cell = format!("{open}abcdefgh{close}");
+            assert_eq!(
+                wrap_table_cell(&cell, 4),
+                [format!("{open}abcd{close}"), format!("{open}efgh{close}")]
+            );
         }
     }
 
@@ -4561,6 +3539,7 @@ mod tests {
                 BOLD,
             ),
             ("Keep ~~old~~ for now.\n", "Keep old for now.\n", STRIKE),
+            ("- [x] **done**\n", "• [✓] done\n", BOLD),
             ("Show \\*literal\\* here.\n", "Show *literal* here.\n", ""),
             (
                 "The literal [ marker and **bold** example.\n",
@@ -4624,7 +3603,7 @@ mod tests {
     fn concise_markdown_links_keep_the_target_hidden_but_clickable() {
         let url = "https://example.com/docs";
         let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Concise, true, true, None);
+            Renderer::with_test_output(OutputFormat::Concise, true, true);
         renderer.assistant_text("[docs](").unwrap();
         renderer.assistant_text(url).unwrap();
         renderer.assistant_text(")\n").unwrap();
@@ -4632,16 +3611,6 @@ mod tests {
         let transcript = output.transcript();
         assert_eq!(strip_ansi(&transcript), "docs\n");
         assert!(transcript.contains(&open_hyperlink(url)), "{transcript:?}");
-
-        let detail = strip_ansi(&render_markdown(
-            "[docs](https://example.com/docs)",
-            None,
-            OutputFormat::Detail,
-        ));
-        assert!(
-            detail.contains("docs (https://example.com/docs)"),
-            "{detail:?}"
-        );
 
         let concise_table = strip_ansi(&render_markdown(
             "| Name |\n| --- |\n| [docs](https://example.com/docs) |\n",
@@ -4653,31 +3622,33 @@ mod tests {
     }
 
     #[test]
-    fn markdown_stream_buffers_tables_until_table_ends() {
-        let mut stream = MarkdownStream::default();
-        let (mut renderer, _, _) =
-            Renderer::with_test_output(OutputFormat::Detail, true, true, None);
+    fn terminal_markdown_streams_lists_and_code_but_buffers_tables() {
+        let (mut renderer, output, _) =
+            Renderer::with_test_output(OutputFormat::Detail, true, true);
+        renderer.assistant_text("- one\n").unwrap();
+        assert_eq!(strip_ansi(&output.transcript()), "• one\n");
+        renderer.assistant_text("```sh\n").unwrap();
+        renderer.assistant_text("echo hi\n").unwrap();
+        assert_eq!(strip_ansi(&output.transcript()), "• one\necho hi\n");
+        renderer.assistant_text("```\n").unwrap();
 
-        assert_eq!(stream.push("| Name | Value |\n").concat(), "");
-        assert!(stream.table_live().is_none());
-        renderer.sync_table_live_line(stream.table_live()).unwrap();
+        renderer.assistant_text("| Name | Value |\n").unwrap();
+        assert!(renderer.markdown.table_live().is_none());
         assert!(renderer.format_live_line().is_none());
-
-        assert_eq!(stream.push("| --- | ---: |\n").concat(), "");
-        let live = stream.table_live().expect("confirmed table should be live");
-        assert!(approx_tokens_from_chars(live) > 0);
-        renderer.sync_table_live_line(Some(live)).unwrap();
+        renderer.assistant_text("| --- | ---: |\n").unwrap();
+        let live = renderer.markdown.table_live().unwrap();
+        assert!(live > 0);
         let indicator = renderer.format_live_line().unwrap();
         assert!(indicator.contains("[table ~") && indicator.contains("tokens"));
+        renderer.assistant_text("| a | 1 |\n").unwrap();
+        assert!(renderer.markdown.table_live().unwrap() > live);
+        let before = output.transcript();
+        assert!(!before.contains("Name") && !before.contains("```"));
 
-        assert_eq!(stream.push("| a | 1 |\n").concat(), "");
-        assert!(stream.table_live().unwrap() > live);
-        let rendered = stream.push("\n").concat();
-        assert!(stream.table_live().is_none());
-        renderer.sync_table_live_line(None).unwrap();
+        renderer.assistant_text("\n").unwrap();
+        assert!(renderer.markdown.table_live().is_none());
         assert!(renderer.format_live_line().is_none());
-
-        let plain = strip_ansi(&rendered);
+        let plain = strip_ansi(&output.transcript()[before.len()..]).replace('\r', "");
         assert!(plain.contains("| Name | Value |"), "{plain:?}");
         assert!(plain.contains("| a    |     1 |"), "{plain:?}");
         assert_table_grid_aligned(&plain);
@@ -4693,41 +3664,11 @@ mod tests {
             let mut stream = MarkdownStream::default();
             let mut rendered = String::new();
             for chunk in chunks {
-                rendered.push_str(&stream.push(chunk).concat());
+                rendered.extend(stream.push(chunk));
             }
-            rendered.push_str(&stream.finish().concat());
-
-            assert_eq!(strip_ansi(&rendered), "CAP_SYS_ADMIN\n");
-            assert!(!rendered.contains(ITALIC), "{rendered:?}");
-            assert!(!rendered.contains(BOLD), "{rendered:?}");
-            assert!(!rendered.contains(CYAN), "{rendered:?}");
+            rendered.extend(stream.finish());
+            assert_eq!(rendered, "CAP_SYS_ADMIN\n");
         }
-    }
-
-    #[test]
-    fn terminal_markdown_streaming_commits_only_stable_constructs() {
-        let raw = capture_markdown_stream_transcript();
-        let normalized = strip_ansi(&raw.replace('\r', ""));
-
-        assert!(
-            normalized.contains("• one\n<after-list>\n"),
-            "{normalized:?}"
-        );
-        assert!(
-            normalized.contains("echo hi\n<after-code-body>\n"),
-            "{normalized:?}"
-        );
-        assert!(!normalized.contains("```"), "{normalized:?}");
-
-        let after_table_row = normalized
-            .find("<after-table-row>")
-            .expect("table-row marker missing");
-        let table = normalized.find("| Name | Value |").expect("table missing");
-        let after_table_flush = normalized
-            .find("<after-table-flush>")
-            .expect("table-flush marker missing");
-        assert!(after_table_row < table, "{normalized:?}");
-        assert!(table < after_table_flush, "{normalized:?}");
     }
 
     fn assert_table_grid_aligned(rendered: &str) {
@@ -4743,26 +3684,6 @@ mod tests {
             assert_eq!(bar_columns(line), first_bar_columns, "{rendered:?}");
             assert_eq!(UnicodeWidthStr::width(line), first_width, "{rendered:?}");
         }
-    }
-
-    fn capture_markdown_stream_transcript() -> String {
-        let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Detail, true, true, None);
-
-        renderer.assistant_text("- one\n").unwrap();
-        output.write_raw("<after-list>\n");
-        renderer.assistant_text("```sh\n").unwrap();
-        renderer.assistant_text("echo hi\n").unwrap();
-        output.write_raw("<after-code-body>\n");
-        renderer.assistant_text("```\n").unwrap();
-        renderer.assistant_text("| Name | Value |\n").unwrap();
-        renderer.assistant_text("| --- | ---: |\n").unwrap();
-        renderer.assistant_text("| a | 1 |\n").unwrap();
-        output.write_raw("<after-table-row>\n");
-        renderer.assistant_text("\n").unwrap();
-        output.write_raw("<after-table-flush>\n");
-
-        output.transcript()
     }
 
     fn bar_columns(line: &str) -> Vec<usize> {
@@ -4795,41 +3716,34 @@ mod tests {
 
     #[test]
     fn opaque_reasoning_commits_title_or_timer_without_tokens() {
-        // With summary: title extracted, no token count
-        let (mut renderer, output, _stderr) =
-            Renderer::with_test_output(OutputFormat::Detail, false, false, None);
-        renderer
-            .reasoning_start(ReasoningVisibility::Opaque)
-            .unwrap();
-        renderer
-            .reasoning_summary_delta(0, "**Inspecting renderer state**\n\nDetails")
-            .unwrap();
-        renderer.reasoning_end(Some((20, 7))).unwrap();
-        let transcript = output.transcript();
-        assert!(
-            transcript.contains("] Inspecting renderer state\n"),
-            "{transcript:?}"
-        );
-        assert!(!transcript.contains("Details"), "{transcript:?}");
-        assert!(!transcript.contains("token"), "{transcript:?}");
-
-        // Without summary: timer only, still no token count
-        let (mut renderer, output, _stderr) =
-            Renderer::with_test_output(OutputFormat::Detail, false, false, None);
-        renderer
-            .reasoning_start(ReasoningVisibility::Opaque)
-            .unwrap();
-        renderer.reasoning_end(Some((20, 7))).unwrap();
-        let transcript = output.transcript();
-        assert!(transcript.starts_with("[thought "), "{transcript:?}");
-        assert!(transcript.ends_with("]\n"), "{transcript:?}");
-        assert!(!transcript.contains("token"), "{transcript:?}");
+        for (summary, suffix) in [
+            (None, "]\n"),
+            (
+                Some("**Inspecting renderer state**\n\nDetails"),
+                "] Inspecting renderer state\n",
+            ),
+        ] {
+            let (mut renderer, output, _) =
+                Renderer::with_test_output(OutputFormat::Detail, false, false);
+            renderer
+                .reasoning_start(ReasoningVisibility::Opaque)
+                .unwrap();
+            if let Some(summary) = summary {
+                renderer.reasoning_summary_delta(0, summary).unwrap();
+            }
+            renderer.reasoning_end(Some((20, 7))).unwrap();
+            let transcript = output.transcript();
+            assert!(transcript.starts_with("[thought "), "{transcript:?}");
+            assert!(transcript.ends_with(suffix), "{transcript:?}");
+            assert!(!transcript.contains("Details"), "{transcript:?}");
+            assert!(!transcript.contains("token"), "{transcript:?}");
+        }
     }
 
     #[test]
     fn compaction_trigger_and_result_are_separate_committed_lines() {
         let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Detail, true, true, None);
+            Renderer::with_test_output(OutputFormat::Detail, true, true);
 
         renderer
             .compaction_trigger(CompactionTrigger::Hard, 170_800, Some(200_000), None)
@@ -4863,13 +3777,13 @@ mod tests {
     #[test]
     fn interruption_reports_reason_and_unsaved_output_only_when_present() {
         let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Detail, false, false, None);
+            Renderer::with_test_output(OutputFormat::Detail, false, false);
 
         renderer.turn_interrupted("cancelled").unwrap();
         assert_eq!(output.transcript(), "[mu] interrupted: cancelled\n");
 
         let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Detail, false, false, None);
+            Renderer::with_test_output(OutputFormat::Detail, false, false);
         renderer.assistant_text("partial output\n").unwrap();
         renderer.turn_interrupted("cancelled").unwrap();
 
@@ -4883,36 +3797,52 @@ mod tests {
 
     #[test]
     fn full_tool_keeps_complete_command_stdin_and_output() {
-        let (mut renderer, output, _) =
-            Renderer::with_test_output(OutputFormat::Full, false, false, None);
-        let args = json!({
-            "title": "Run script",
-            "risk": "readonly",
-            "command": "printf one\nprintf two",
-            "stdin": "alpha\nbeta",
-        });
         let command_output = (1..=8)
             .map(|line| format!("line{line}\n"))
             .collect::<String>();
+        for (tty, risk, ending) in [(false, "[readonly] ", ""), (true, "", "\n")] {
+            let (mut renderer, output, _) =
+                Renderer::with_test_output(OutputFormat::Full, tty, tty);
+            renderer
+                .bash_header_full(&json!({
+                    "title": "Run script",
+                    "risk": "readonly",
+                    "command": format!("printf one\nprintf two{ending}"),
+                    "stdin": "alpha\nbeta",
+                }))
+                .unwrap();
+            renderer.tool_start().unwrap();
+            renderer.bash_output(&command_output).unwrap();
+            renderer.tool_finished(0, Duration::from_millis(5)).unwrap();
+            let expected = format!(
+                "# Run script\n$ {risk}printf one\nprintf two\n< alpha\nbeta\n{command_output}✓ exit 0 · 5ms\n"
+            );
+            let transcript = strip_ansi(&output.transcript());
+            assert!(transcript.ends_with(&expected), "{transcript:?}");
+            assert!(!transcript.contains("omitted"));
+        }
+    }
 
-        renderer.bash_header_full(&args).unwrap();
-        renderer.tool_start().unwrap();
-        renderer.bash_output(&command_output).unwrap();
-        renderer.tool_finished(0, Duration::from_millis(5)).unwrap();
-
-        let transcript = output.transcript();
-        assert!(transcript.contains("# Run script\n$ [readonly] printf one\nprintf two\n"));
-        assert!(transcript.contains("< alpha\nbeta\n"));
-        assert!(transcript.contains("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"));
-        assert!(!transcript.contains("omitted"));
-        assert!(transcript.ends_with("✓ exit 0 · 5ms\n"));
+    #[test]
+    fn detail_preview_counts_hidden_bytes_without_rewriting_streamed_head() {
+        let text = "\nab界cd\nb\nc\nd\ne\nf\ng\n";
+        let live = compute_bash_preview_snapshot(text, false, Some(4));
+        let done = compute_bash_preview_snapshot(text, true, Some(4));
+        assert_eq!(live.head_rendered, "ab…\nb\nc\n");
+        assert_eq!(done.head_rendered, live.head_rendered);
+        assert_eq!(done.tail_rendered, "f\ng\n");
+        assert_eq!(done.omitted_lines, 2);
+        let short = compute_bash_preview_snapshot("abcdef", true, Some(4));
+        assert_eq!(short.head_rendered, "abc…");
+        assert_eq!(short.tail_rendered, "def");
+        assert_eq!(short.omitted_bytes, 0);
+        assert_eq!(done.omitted_bytes, "界cd".len() + "d\ne\n".len());
     }
 
     #[test]
     fn processing_summary_reports_downgrades_and_unknown_without_final_output() {
         for format in [OutputFormat::Detail, OutputFormat::Final] {
-            let (mut renderer, stdout, stderr) =
-                Renderer::with_test_output(format, false, true, None);
+            let (mut renderer, stdout, stderr) = Renderer::with_test_output(format, false, true);
             renderer.provider_tier(Some("fast"), Some("default"));
             renderer.provider_tier(Some("fast"), None);
             renderer

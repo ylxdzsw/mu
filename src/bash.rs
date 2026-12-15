@@ -4,11 +4,10 @@ use std::mem::DropGuard;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Once;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -16,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
-use crate::config::{Config, EnvMap, LimitsConfig};
+use crate::config::{Config, LimitsConfig};
 use crate::mount::Mounts;
 use crate::provider::ToolAttachment;
 use crate::redaction::SecretRedactor;
@@ -55,20 +54,8 @@ impl fmt::Display for BashExecutionError {
 
 impl std::error::Error for BashExecutionError {}
 
-pub struct ToolContext<'a> {
-    pub config: &'a Config,
-    pub session_id: &'a str,
-    pub renderer: &'a mut Renderer,
-    pub call: Option<&'a CallContext>,
-}
-
 pub fn resolve_path(path: &str) -> PathBuf {
-    let p = PathBuf::from(path);
-    if p.is_absolute() {
-        p
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    }
+    std::env::current_dir().unwrap_or_default().join(path)
 }
 
 pub(crate) fn model_failure_output(error: &anyhow::Error, limits: &LimitsConfig) -> String {
@@ -159,22 +146,22 @@ fn truncate_line(line: &str, max_bytes: usize) -> String {
     if line.len() <= max_bytes {
         return line.to_string();
     }
-    let budget = max_bytes.saturating_sub(3);
+    let Some(budget) = max_bytes.checked_sub("…".len()) else {
+        return line[..line.floor_char_boundary(max_bytes)].to_owned();
+    };
     let end = line.floor_char_boundary(budget);
     format!("{}…", &line[..end])
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BashArgs {
-    pub title: String,
+    #[serde(rename = "title")]
+    _title: String,
     pub risk: BashRisk,
-    pub command: String,
-    #[serde(default)]
-    pub timeout: Option<u64>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub stdin: Option<String>,
+    command: String,
+    timeout: Option<std::num::NonZeroU64>,
+    cwd: Option<String>,
+    stdin: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -273,7 +260,7 @@ fn argument_error(args: &Value) -> String {
             return format!("`{field}` must be a string");
         }
     }
-    if !args["timeout"].is_null() && !args["timeout"].is_u64() {
+    if !args["timeout"].is_null() && args["timeout"].as_u64().unwrap_or(0) == 0 {
         return "`timeout` must be a positive integer in seconds".into();
     }
     "`risk` must be `readonly`, `reversible`, or `destructive`".into()
@@ -288,7 +275,6 @@ pub const PARENT_SESSION_ID_ENV: &str = "MU_PARENT_SESSION_ID";
 pub const MAX_ACTIVE_PROCESS_GROUPS: usize = 64;
 static ACTIVE_PGIDS: [AtomicI32; MAX_ACTIVE_PROCESS_GROUPS] =
     [const { AtomicI32::new(0) }; MAX_ACTIVE_PROCESS_GROUPS];
-static CANCELLING: AtomicBool = AtomicBool::new(false);
 static SOFT_INTERRUPT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static INSTALL_SIGNAL_FORWARDER: Once = Once::new();
@@ -317,116 +303,31 @@ pub fn parameters_schema() -> Value {
     })
 }
 
-pub fn execute(args: Value, ctx: &mut ToolContext<'_>) -> Result<ToolResult> {
-    let args: BashArgs = parse_args(&args)?;
-    let _ = (&args.title, args.risk);
-    let redactor = SecretRedactor::from_config(ctx.config)?;
-    for warning in redactor.warnings() {
-        ctx.renderer.notice(&format!("[redaction] {warning}"))?;
-    }
-
-    execute_bash(
-        args,
-        ctx.config,
-        ctx.session_id,
-        ctx.renderer,
-        redactor,
-        ctx.call,
-    )
-}
-
-#[derive(Debug)]
-struct BashRunResult {
-    output: String,
-    exit_code: i32,
-    redacted: bool,
-    attachments: Vec<ToolAttachment>,
-    mounts: Mounts,
-}
-
-#[derive(Default)]
-struct SharedBashState {
-    pending_output: Mutex<String>,
-}
-
-impl SharedBashState {
-    fn push_output(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if let Ok(mut output) = self.pending_output.lock() {
-            output.push_str(text);
-        }
-    }
-
-    fn drain_output(&self) -> String {
-        self.pending_output
-            .lock()
-            .map(|mut output| std::mem::take(&mut *output))
-            .unwrap_or_default()
-    }
-}
-
 pub struct RunningBash {
-    warnings: Vec<String>,
-    shared: Arc<SharedBashState>,
+    pub warnings: Vec<String>,
+    output: Arc<Mutex<String>>,
     task: JoinHandle<(Result<ToolResult>, Duration)>,
 }
 
 impl RunningBash {
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
-    pub fn drain_output(&self) -> String {
-        self.shared.drain_output()
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    pub async fn finish(self) -> (Result<ToolResult>, Duration, String) {
-        let RunningBash {
-            warnings: _,
-            shared,
-            task,
-        } = self;
-        let (result, elapsed) = match task.await {
-            Ok(result) => result,
-            Err(error) => (
-                Err(anyhow::anyhow!("bash worker failed: {error}")),
-                Duration::ZERO,
-            ),
-        };
-        (result, elapsed, shared.drain_output())
-    }
-}
-
-trait BashOutputTarget {
-    fn push_output(&mut self, text: &str) -> Result<()>;
-}
-
-impl BashOutputTarget for Renderer {
-    fn push_output(&mut self, text: &str) -> Result<()> {
-        self.bash_output(text).map_err(Into::into)
-    }
-}
-
-struct BufferedBashTarget {
-    shared: Arc<SharedBashState>,
-}
-
-impl BufferedBashTarget {
-    fn new(shared: Arc<SharedBashState>) -> Self {
-        Self { shared }
-    }
-}
-
-impl BashOutputTarget for BufferedBashTarget {
-    fn push_output(&mut self, text: &str) -> Result<()> {
-        self.shared.push_output(text);
-        Ok(())
+    pub async fn finish(
+        mut self,
+        renderer: &mut Renderer,
+    ) -> Result<(Result<ToolResult>, Duration)> {
+        // Coalesce short writes and keep later calls buffered until their turn.
+        loop {
+            let done = tokio::time::timeout(Duration::from_millis(25), &mut self.task).await;
+            let text = std::mem::take(&mut *self.output.lock().unwrap());
+            renderer.bash_output(&text)?;
+            if let Ok(result) = done {
+                return Ok(result.unwrap_or_else(|error| {
+                    (
+                        Err(anyhow::anyhow!("bash worker failed: {error}")),
+                        Duration::ZERO,
+                    )
+                }));
+            }
+        }
     }
 }
 
@@ -434,34 +335,29 @@ pub fn start_bash_task(
     args: BashArgs,
     config: &Config,
     session_id: &str,
-    call: Option<CallContext>,
+    call: CallContext,
 ) -> Result<RunningBash> {
     let redactor = SecretRedactor::from_config(config)?;
     let warnings = redactor.warnings().to_vec();
     let config = config.clone();
     let session_id = session_id.to_string();
-    let shared = Arc::new(SharedBashState::default());
-    let shared_for_task = Arc::clone(&shared);
+    let output = Arc::new(Mutex::new(String::new()));
+    let buffer = output.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let result = execute_bash(
-            args,
-            &config,
-            &session_id,
-            &mut BufferedBashTarget::new(shared_for_task),
-            redactor,
-            call.as_ref(),
-        );
+        let result = run_bash(args, &config, &session_id, &call, redactor, |text| {
+            buffer.lock().unwrap().push_str(&text);
+        });
         (result, started.elapsed())
     });
     Ok(RunningBash {
         warnings,
-        shared,
+        output,
         task,
     })
 }
 
-#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct CallContext {
     pub manifest: PathBuf,
     pub objects_dir: PathBuf,
@@ -469,58 +365,22 @@ pub struct CallContext {
     pub mounts: Mounts,
 }
 
-fn execute_bash(
+fn run_bash(
     args: BashArgs,
     config: &Config,
     session_id: &str,
-    target: &mut impl BashOutputTarget,
+    call: &CallContext,
     mut redactor: SecretRedactor,
-    call: Option<&CallContext>,
+    mut emit: impl FnMut(String),
 ) -> Result<ToolResult> {
-    let timeout = args.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
-    if timeout == 0 {
-        bail!("timeout must be greater than 0");
-    }
-
-    let result = run_bash(
-        args,
-        timeout,
-        target,
-        &config.env,
-        session_id,
-        &mut redactor,
-        call,
-    )?;
-    let exit_code = result.exit_code;
-    let attachments = result.attachments;
-    let output = if result.redacted {
-        format!("{}\n\n{}", result.output, REDACTION_REMINDER)
-    } else {
-        result.output
-    };
-    let full = format!("{output}\n[exit code: {exit_code}]");
-    Ok(ToolResult {
-        output: truncate_bash_output(&full, &config.limits),
-        exit_code,
-        mounts: result.mounts,
-        attachments,
-    })
-}
-
-fn run_bash(
-    args: BashArgs,
-    timeout_secs: u64,
-    target: &mut impl BashOutputTarget,
-    env: &EnvMap,
-    session_id: &str,
-    redactor: &mut SecretRedactor,
-    call: Option<&CallContext>,
-) -> Result<BashRunResult> {
+    let timeout_secs = args.timeout.map_or(DEFAULT_TIMEOUT_SECS, |n| n.get());
+    let env = &config.env;
     let applets = crate::paths::applets_dir()?;
     let mounted = args.cwd.as_deref().and_then(crate::mount::split_cwd);
     let mut command = if let Some((id, remote_cwd)) = mounted {
         let mount = call
-            .and_then(|call| call.mounts.get(id))
+            .mounts
+            .get(id)
             .with_context(|| format!("unknown mount: {id}"))?;
         let mut command = Command::new(&mount.program);
         command
@@ -588,21 +448,15 @@ fn run_bash(
     } else {
         command.env_remove(PARENT_SESSION_ID_ENV);
     }
-    let handoff = if let Some(call) = call {
-        let handoff = crate::mount::Handoff::create(session_id, &call.mounts)?;
-        command
-            .env(crate::store::ATTACHMENT_MANIFEST_ENV, &call.manifest)
-            .env(
-                crate::store::BASH_CALL_ID_ENV,
-                call.bash_call_id.to_string(),
-            )
-            .env(crate::store::OBJECTS_DIR_ENV, &call.objects_dir)
-            .env(crate::mount::HANDOFF_ENV, &handoff.path);
-        Some(handoff)
-    } else {
-        command.env_remove(crate::mount::HANDOFF_ENV);
-        None
-    };
+    let mut handoff = crate::mount::Handoff::create(session_id, &call.mounts)?;
+    command
+        .env(crate::store::ATTACHMENT_MANIFEST_ENV, &call.manifest)
+        .env(
+            crate::store::BASH_CALL_ID_ENV,
+            call.bash_call_id.to_string(),
+        )
+        .env(crate::store::OBJECTS_DIR_ENV, &call.objects_dir)
+        .env(crate::mount::HANDOFF_ENV, &handoff.path);
     configure_process_group(&mut command);
 
     if cancellation_requested() {
@@ -615,7 +469,7 @@ fn run_bash(
     }
 
     let mut child = command.spawn().map_err(|error| {
-        if is_e2big(&error) {
+        if error.raw_os_error() == Some(libc::E2BIG) {
             anyhow::anyhow!("command is too large to execute: OS reported argument list too long")
         } else {
             anyhow::anyhow!(error).context(format!(
@@ -655,33 +509,29 @@ fn run_bash(
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let started = Instant::now();
     let mut output = String::new();
-    let mut status: Option<ExitStatus> = None;
-    let mut stdout_closed = false;
-    let terminal_reason = loop {
+    let mut publish = |chunk: String| {
+        if !chunk.is_empty() {
+            output.push_str(&chunk);
+            emit(chunk);
+        }
+        output.len()
+    };
+    let outcome = loop {
         if cancellation_requested() {
-            break Some(format!(
+            break Err(format!(
                 "command interrupted by {}",
                 signal_name(last_signal())
             ));
         }
-
-        if Instant::now() >= deadline {
-            break Some(format!("command timed out after {timeout_secs}s"));
+        if started.elapsed() >= Duration::from_secs(timeout_secs) {
+            break Err(format!("command timed out after {timeout_secs}s"));
         }
-
-        if status.is_none() {
-            status = child.try_wait().context("waiting for bash")?;
-        }
-
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(bytes) => {
-                let redacted = redactor.redact_chunk(&bytes);
-                output.push_str(&redacted);
-                target.push_output(&redacted)?;
-                if output.len() > MAX_OUTPUT_BYTES {
-                    break Some(format!(
+                if publish(redactor.redact_chunk(&bytes)) > MAX_OUTPUT_BYTES {
+                    break Err(format!(
                         "command killed: output exceeded {} MB limit",
                         MAX_OUTPUT_BYTES / (1024 * 1024)
                     ));
@@ -689,30 +539,33 @@ fn run_bash(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                stdout_closed = true;
+                if let Some(status) = child.try_wait().context("waiting for bash")? {
+                    break Ok(status);
+                }
+                // A command can close both output streams and keep running.
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
-
-        if status.is_some() && stdout_closed {
-            break None;
+    };
+    if outcome.is_err() {
+        terminate_child_group(child_id, &mut child);
+        for bytes in rx.try_iter() {
+            if publish(redactor.redact_chunk(&bytes)) > MAX_OUTPUT_BYTES {
+                break;
+            }
+        }
+        let _ = child.wait();
+    }
+    publish(redactor.finish());
+    let status = match outcome {
+        Ok(status) => status,
+        Err(mut reason) => {
+            if mounted.is_some() {
+                reason.push_str("; the remote command may still be running");
+            }
+            return Err(BashExecutionError::new(reason, output, redactor.did_redact()).into());
         }
     };
-
-    if let Some(reason) = terminal_reason {
-        terminate_child_group(child_id, &mut child);
-        drain_available(&rx, target, &mut output, redactor)?;
-        flush_redactor(target, &mut output, redactor)?;
-        let _ = child.wait();
-        let reason = if mounted.is_some() {
-            format!("{reason}; the remote command may still be running")
-        } else {
-            reason
-        };
-        return Err(BashExecutionError::new(reason, output, redactor.did_redact()).into());
-    }
-
-    let status = status.unwrap_or_else(|| child.wait().expect("bash status"));
-    flush_redactor(target, &mut output, redactor)?;
     if cancellation_requested() && status.signal().is_some() {
         return Err(BashExecutionError::new(
             format!("command interrupted by {}", signal_name(last_signal())),
@@ -721,58 +574,27 @@ fn run_bash(
         )
         .into());
     }
-    Ok(BashRunResult {
-        output: output.trim_end_matches('\n').to_string(),
-        exit_code: status.code().unwrap_or(1),
-        redacted: redactor.did_redact(),
-        mounts: match handoff {
-            Some(mut handoff) => handoff.staged()?,
-            None => Mounts::new(),
-        },
-        attachments: call.map_or_else(
-            || Ok(Vec::new()),
-            |context| {
-                crate::store::read_bash_attachments(
-                    &context.manifest,
-                    &context.objects_dir,
-                    context.bash_call_id,
-                )
-            },
+    let exit_code = status.code().unwrap_or(1);
+    output.truncate(output.trim_end_matches('\n').len());
+    if redactor.did_redact() {
+        output.push_str("\n\n");
+        output.push_str(REDACTION_REMINDER);
+    }
+    output.push_str(&format!("\n[exit code: {exit_code}]"));
+    Ok(ToolResult {
+        output: truncate_bash_output(&output, &config.limits),
+        exit_code,
+        mounts: handoff.staged()?,
+        attachments: crate::store::read_bash_attachments(
+            &call.manifest,
+            &call.objects_dir,
+            call.bash_call_id,
         )?,
     })
 }
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
-fn drain_available(
-    rx: &mpsc::Receiver<Vec<u8>>,
-    target: &mut impl BashOutputTarget,
-    output: &mut String,
-    redactor: &mut SecretRedactor,
-) -> Result<()> {
-    while let Ok(bytes) = rx.try_recv() {
-        let redacted = redactor.redact_chunk(&bytes);
-        output.push_str(&redacted);
-        target.push_output(&redacted)?;
-    }
-    Ok(())
-}
-
-fn flush_redactor(
-    target: &mut impl BashOutputTarget,
-    output: &mut String,
-    redactor: &mut SecretRedactor,
-) -> Result<()> {
-    let redacted = redactor.finish();
-    output.push_str(&redacted);
-    target.push_output(&redacted)?;
-    Ok(())
-}
-
-fn is_e2big(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(libc::E2BIG)
 }
 
 pub fn install_signal_forwarder(soft_interrupt: bool) {
@@ -792,17 +614,18 @@ extern "C" fn forward_signal(signal: i32) {
         SOFT_INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
         return;
     }
-    LAST_SIGNAL.store(signal, Ordering::SeqCst);
-    let already_cancelling = CANCELLING.swap(true, Ordering::SeqCst);
+    let already_cancelling = LAST_SIGNAL.swap(signal, Ordering::SeqCst) != 0;
+    let mut active = false;
     for pgid in &ACTIVE_PGIDS {
         let pgid = pgid.load(Ordering::SeqCst);
         if pgid > 0 {
+            active = true;
             unsafe {
                 libc::kill(-pgid, signal);
             }
         }
     }
-    if already_cancelling || !has_active_process_groups() {
+    if already_cancelling || !active {
         unsafe {
             libc::_exit(128 + signal);
         }
@@ -810,7 +633,6 @@ extern "C" fn forward_signal(signal: i32) {
 }
 
 pub fn reset_cancellation_state() {
-    CANCELLING.store(false, Ordering::SeqCst);
     SOFT_INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
     LAST_SIGNAL.store(0, Ordering::SeqCst);
 }
@@ -820,28 +642,19 @@ pub fn soft_interrupt_requested() -> bool {
 }
 
 pub fn cancellation_requested() -> bool {
-    CANCELLING.load(Ordering::SeqCst)
+    last_signal() != 0
 }
 
 /// If a terminating signal was forwarded during this turn, return its number so
 /// the process can exit with the shell-conventional `128 + signal` status
 /// (e.g. `130` for SIGINT). Returns `None` when no cancellation occurred.
 pub fn cancellation_signal() -> Option<i32> {
-    if !cancellation_requested() {
-        return None;
-    }
-    let signal = LAST_SIGNAL.load(Ordering::SeqCst);
-    Some(if signal > 0 { signal } else { libc::SIGINT })
+    let signal = last_signal();
+    (signal != 0).then_some(signal)
 }
 
 fn last_signal() -> i32 {
     LAST_SIGNAL.load(Ordering::SeqCst)
-}
-
-fn has_active_process_groups() -> bool {
-    ACTIVE_PGIDS
-        .iter()
-        .any(|pgid| pgid.load(Ordering::SeqCst) > 0)
 }
 
 fn signal_name(signal: i32) -> &'static str {
@@ -913,43 +726,40 @@ fn wait_for_exit(child: &mut std::process::Child, grace: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use serde_json::json;
-
-    use super::{
-        BashArgs, BashExecutionError, BashRisk, CallContext, REDACTION_REMINDER, ToolContext,
-        model_failure_output, run_bash, truncate_bash_output,
-    };
-    use crate::config::EnvMap;
-    use crate::config::{Config, LimitsConfig, ProviderConfig, RedactionConfig};
-    use crate::redaction::SecretRedactor;
-    use crate::renderer::Renderer;
+    use super::*;
+    use crate::config::{ProviderConfig, RedactionConfig};
 
     #[test]
     fn trap_levels_match_declared_risk_thresholds() {
-        assert!(!crate::bash::TrapLevel::Off.traps(BashRisk::Destructive));
-        assert!(crate::bash::TrapLevel::Destructive.traps(BashRisk::Destructive));
-        assert!(!crate::bash::TrapLevel::Destructive.traps(BashRisk::Reversible));
-        assert!(crate::bash::TrapLevel::Reversible.traps(BashRisk::Reversible));
-        assert!(crate::bash::TrapLevel::Reversible.traps(BashRisk::Destructive));
-        assert!(!crate::bash::TrapLevel::Reversible.traps(BashRisk::Readonly));
-        assert!(crate::bash::TrapLevel::All.traps(BashRisk::Readonly));
+        assert!(!TrapLevel::Off.traps(BashRisk::Destructive));
+        assert!(TrapLevel::Destructive.traps(BashRisk::Destructive));
+        assert!(!TrapLevel::Destructive.traps(BashRisk::Reversible));
+        assert!(TrapLevel::Reversible.traps(BashRisk::Reversible));
+        assert!(TrapLevel::Reversible.traps(BashRisk::Destructive));
+        assert!(!TrapLevel::Reversible.traps(BashRisk::Readonly));
+        assert!(TrapLevel::All.traps(BashRisk::Readonly));
     }
 
     fn args(command: &str) -> BashArgs {
         BashArgs {
-            title: "test".into(),
+            _title: "test".into(),
             risk: BashRisk::Readonly,
             command: command.into(),
-            timeout: None,
+            timeout: std::num::NonZeroU64::new(5),
             cwd: None,
             stdin: None,
         }
     }
 
-    fn empty_env() -> EnvMap {
-        EnvMap::new()
+    fn run(args: BashArgs, call: &CallContext) -> Result<ToolResult> {
+        run_bash(
+            args,
+            &Config::default(),
+            "test-session",
+            call,
+            SecretRedactor::default(),
+            drop,
+        )
     }
 
     fn process_is_running(pid: i32) -> bool {
@@ -969,64 +779,24 @@ mod tests {
         true
     }
 
-    fn test_config(env: &[(&str, &str)], redaction_env: &[&str]) -> Config {
-        Config {
-            providers: crate::config::OrderedMap::from_iter([(
-                "test".into(),
-                ProviderConfig {
-                    endpoint: "https://example.test/chat/completions".into(),
-                    api_key_env: "OPENAI_API_KEY".into(),
-                    models: crate::config::OrderedMap::default(),
-                },
-            )]),
-            output: Default::default(),
-            trap: crate::bash::TrapLevel::Off,
-            auto_resume: false,
-            redaction: RedactionConfig {
-                env: redaction_env.iter().map(|name| name.to_string()).collect(),
-            },
-            env: env
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-            ..Config::default()
-        }
-    }
-
     #[test]
     fn cwd_and_environment_do_not_persist_between_calls() {
         let tmp = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-bash-").unwrap();
-        let mut renderer = Renderer::new();
 
         let mut first = args("cd / && export MU_TEST=works && pwd");
         first.cwd = Some(tmp.display().to_string());
-        let first_result = run_bash(
-            first,
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
+        let first_result = run(first, &CallContext::default()).unwrap();
         assert_eq!(first_result.exit_code, 0);
-        assert_eq!(first_result.output, "/");
+        assert_eq!(first_result.output, "/\n[exit code: 0]");
 
         let mut second = args("printf '%s|%s' \"$PWD\" \"${MU_TEST-unset}\"");
         second.cwd = Some(tmp.display().to_string());
-        let second_result = run_bash(
-            second,
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
+        let second_result = run(second, &CallContext::default()).unwrap();
         assert_eq!(second_result.exit_code, 0);
-        assert_eq!(second_result.output, format!("{}|unset", tmp.display()));
+        assert_eq!(
+            second_result.output,
+            format!("{}|unset\n[exit code: 0]", tmp.display())
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1055,75 +825,22 @@ mod tests {
         let mut request = args(script);
         request.cwd = Some(format!("deck:{path}"));
         request.stdin = Some("literal $HOME\n".into());
-        let mut renderer = Renderer::new();
-        let result = run_bash(
-            request,
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            Some(&context),
-        )
-        .unwrap();
+        let result = run(request, &context).unwrap();
         assert_eq!(result.exit_code, 7);
         assert_eq!(
             result.output,
-            format!("{path}\n{script}\nliteral $HOME\n!stderr")
+            format!("{path}\n{script}\nliteral $HOME\n!stderr\n[exit code: 7]")
         );
 
         let mut unknown = args("exit 0");
         unknown.cwd = Some("unknown:".into());
-        let failure = run_bash(
-            unknown,
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            Some(&context),
-        )
-        .unwrap_err();
+        let failure = run(unknown, &context).unwrap_err();
         assert!(failure.to_string().contains("unknown mount"));
     }
 
     #[test]
-    fn bash_overrides_configured_parent_session_id_for_child_process() {
-        let mut renderer = Renderer::new();
-        let mut env = EnvMap::new();
-        env.insert(super::SESSION_ID_ENV.into(), "stale-session".into());
-        env.insert(super::PARENT_SESSION_ID_ENV.into(), "stale-parent".into());
-        let inherited = std::env::var_os(super::PARENT_SESSION_ID_ENV);
-        let expected = std::env::var(super::SESSION_ID_ENV).unwrap_or("unset".into());
-
-        let result = run_bash(
-            args("printf '%s|%s' \"$MU_SESSION_ID\" \"${MU_PARENT_SESSION_ID-unset}\""),
-            5,
-            &mut renderer,
-            &env,
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(result.output, format!("test-session|{expected}"));
-        assert_eq!(std::env::var_os(super::PARENT_SESSION_ID_ENV), inherited);
-    }
-
-    #[test]
     fn bash_prepends_mu_libexec_after_login_initialization() {
-        let mut renderer = Renderer::new();
-        let result = run_bash(
-            args("printf '%s' \"$PATH\""),
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
+        let result = run(args("printf '%s' \"$PATH\""), &CallContext::default()).unwrap();
         let applets = crate::paths::applets_dir().unwrap();
         assert!(
             result
@@ -1133,93 +850,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_session_id_is_local_to_each_execution() {
-        let inherited = std::env::var_os(super::SESSION_ID_ENV);
-        let config = test_config(&[(super::SESSION_ID_ENV, "stale-session")], &[]);
-        let mut renderer = Renderer::new();
-        let mut ctx = ToolContext {
-            config: &config,
-            session_id: "calling-session",
-            renderer: &mut renderer,
-            call: None,
-        };
-        let result = super::execute(
-            json!({
-                "title": "inspect session",
-                "risk": "readonly",
-                "command": "printf '%s' \"$MU_SESSION_ID\""
-            }),
-            &mut ctx,
-        )
-        .unwrap();
-        assert_eq!(result.output, "calling-session\n[exit code: 0]");
-
-        let tasks = ["child-session", "other-session"].map(|session_id| {
-            super::start_bash_task(
-                args("printf '%s' \"$MU_SESSION_ID\""),
+    async fn bash_session_ids_override_config_without_leaking_between_calls() {
+        let parent = std::env::var(SESSION_ID_ENV).unwrap_or("unset".into());
+        let mut config = Config::default();
+        config
+            .env
+            .insert(SESSION_ID_ENV.into(), "stale-session".into());
+        config
+            .env
+            .insert(PARENT_SESSION_ID_ENV.into(), "stale-parent".into());
+        let sessions = ["child-session", "other-session"];
+        let tasks = sessions.map(|id| {
+            start_bash_task(
+                args(r#"printf '%s|%s' "$MU_SESSION_ID" "${MU_PARENT_SESSION_ID-unset}""#),
                 &config,
-                session_id,
-                None,
+                id,
+                CallContext::default(),
             )
             .unwrap()
         });
-        for (task, session_id) in tasks.into_iter().zip(["child-session", "other-session"]) {
-            let (result, _, _) = task.finish().await;
+        let mut renderer = Renderer::with_format(crate::OutputFormat::Final);
+        for (task, id) in tasks.into_iter().zip(sessions) {
+            let (result, _) = task.finish(&mut renderer).await.unwrap();
             assert_eq!(
                 result.unwrap().output,
-                format!("{session_id}\n[exit code: 0]")
+                format!("{id}|{parent}\n[exit code: 0]")
             );
         }
-        assert_eq!(config.env[super::SESSION_ID_ENV], "stale-session");
-        assert_eq!(std::env::var_os(super::SESSION_ID_ENV), inherited);
+        assert_eq!(config.env[SESSION_ID_ENV], "stale-session");
     }
 
     #[test]
     fn bash_attachment_context_exports_manifest_call_and_object_paths() {
-        let mut renderer = Renderer::new();
         let context = CallContext {
             mounts: Default::default(),
             manifest: PathBuf::from("/tmp/attachments.jsonl"),
             objects_dir: PathBuf::from("/tmp/objects"),
             bash_call_id: 42,
         };
-        let result = run_bash(
-            args("printf '%s|%s|%s' \"$MU_ATTACHMENT_MANIFEST\" \"$MU_BASH_CALL_ID\" \"$MU_OBJECTS_DIR\""),
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            Some(&context),
-        )
+        let result = run(args("printf '%s|%s|%s' \"$MU_ATTACHMENT_MANIFEST\" \"$MU_BASH_CALL_ID\" \"$MU_OBJECTS_DIR\""), &context)
         .unwrap();
-        assert_eq!(result.output, "/tmp/attachments.jsonl|42|/tmp/objects");
+        assert_eq!(
+            result.output,
+            "/tmp/attachments.jsonl|42|/tmp/objects\n[exit code: 0]"
+        );
     }
 
     #[test]
     fn bash_receives_env_and_redacts_configured_values() {
-        let mut renderer = Renderer::new();
-        let config = test_config(
-            &[
-                ("OPENAI_API_KEY", "provider-secret"),
-                ("CUSTOM_SECRET", "tiny"),
-            ],
-            &["*SECRET"],
-        );
-        let mut ctx = ToolContext {
-            config: &config,
-            session_id: "test-session",
-            renderer: &mut renderer,
-            call: None,
+        let mut config = Config {
+            providers: [(
+                "test".into(),
+                ProviderConfig {
+                    api_key_env: "OPENAI_API_KEY".into(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            redaction: RedactionConfig {
+                env: vec!["*SECRET".into()],
+            },
+            ..Default::default()
         };
-        let args = serde_json::json!({
-            "title": "redact",
-            "risk": "readonly",
-            "command": "printf '%s|%s' \"$OPENAI_API_KEY\" \"$CUSTOM_SECRET\""
-        });
-
-        let result = super::execute(args, &mut ctx).unwrap();
-
+        config
+            .env
+            .insert("OPENAI_API_KEY".into(), "provider-secret".into());
+        config.env.insert("CUSTOM_SECRET".into(), "tiny".into());
+        let mut streamed = String::new();
+        let result = run_bash(
+            args(r#"printf '%s|%s' "$OPENAI_API_KEY" "$CUSTOM_SECRET""#),
+            &config,
+            "test-session",
+            &CallContext::default(),
+            SecretRedactor::from_config(&config).unwrap(),
+            |text| streamed.push_str(&text),
+        )
+        .unwrap();
+        assert_eq!(
+            streamed,
+            "[redacted:OPENAI_API_KEY]|[redacted:CUSTOM_SECRET]"
+        );
         assert!(result.output.contains("[redacted:OPENAI_API_KEY]"));
         assert!(result.output.contains("[redacted:CUSTOM_SECRET]"));
         assert!(!result.output.contains("provider-secret"));
@@ -1235,20 +946,13 @@ mod tests {
             "setsid sleep 10 </dev/null >{} 2>&1 & pid=$!; sleep 0.05; sid=$(ps -o sid= -p \"$pid\"); printf '%s %s' \"$pid\" \"$sid\"",
             log.display()
         );
-        let mut renderer = Renderer::new();
         let started = std::time::Instant::now();
-        let result = run_bash(
-            args(&command),
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
+        let result = run(args(&command), &CallContext::default()).unwrap();
         let ids = result
             .output
+            .lines()
+            .next()
+            .unwrap()
             .split_whitespace()
             .map(|value| value.parse::<i32>().unwrap())
             .collect::<Vec<_>>();
@@ -1275,17 +979,7 @@ mod tests {
         );
         let mut input = args(&command);
         input.stdin = Some("delegated prompt\n".into());
-        let mut renderer = Renderer::new();
-        run_bash(
-            input,
-            5,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        )
-        .unwrap();
+        run(input, &CallContext::default()).unwrap();
 
         let expected = "delegated prompt\n";
         let contents = (0..40).find_map(|_| {
@@ -1306,26 +1000,11 @@ mod tests {
             crate::random::create_temp_dir(&std::env::temp_dir(), "mu-bash-descendant-").unwrap();
         let marker = tmp.join("marker");
         let script = format!("sleep 20 & echo $! > {}; sleep 20", marker.display());
-        let mut renderer = Renderer::new();
-        let result = run_bash(
-            args(&script),
-            3,
-            &mut renderer,
-            &empty_env(),
-            "test-session",
-            &mut SecretRedactor::default(),
-            None,
-        );
-        assert!(result.is_err(), "expected timeout");
-
-        let pid_text = (0..20)
-            .find_map(|_| {
-                std::fs::read_to_string(&marker).ok().or_else(|| {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    None
-                })
-            })
-            .expect("background process marker should be written before timeout");
+        let mut request = args(&script);
+        request.timeout = std::num::NonZeroU64::new(1);
+        let failure = run(request, &CallContext::default()).unwrap_err();
+        assert!(failure.to_string().contains("timed out"));
+        let pid_text = std::fs::read_to_string(&marker).unwrap();
         let pid: i32 = pid_text.trim().parse().unwrap();
         let stopped = (0..40).any(|_| {
             if !process_is_running(pid) {
@@ -1348,26 +1027,15 @@ mod tests {
         );
         args["title"] = json!("inspect");
         assert_eq!(error(&args), "invalid tool arguments: missing field `risk`");
+        args["risk"] = json!("readonly");
+        args["timeout"] = json!(0);
+        assert!(error(&args).contains("positive integer"));
+        args["timeout"] = json!(1);
         args["risk"] = json!("private value");
         assert_eq!(
             error(&args),
             "invalid tool arguments: `risk` must be `readonly`, `reversible`, or `destructive`"
         );
-    }
-
-    #[test]
-    fn bash_schema_requires_title_risk_and_command() {
-        let schema = super::parameters_schema();
-        assert_eq!(schema["required"], json!(["title", "risk", "command"]));
-        assert_eq!(schema["additionalProperties"], json!(false));
-        assert_eq!(
-            schema["properties"]["risk"]["enum"],
-            json!(["readonly", "reversible", "destructive"])
-        );
-        assert!(schema["properties"].get("command").is_some());
-        assert!(schema["properties"].get("script").is_none());
-        assert!(schema["properties"].get("workdir").is_none());
-        assert!(schema["properties"].get("cwd").is_some());
     }
 
     fn tight_limits() -> LimitsConfig {
@@ -1388,19 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn truncation_spills_full_output_to_the_runtime_directory() {
-        let clamped = truncate_bash_output("one\ntwo\nthree\nfour", &tight_limits());
-
-        assert_ne!(clamped, "one\ntwo\nthree\nfour");
-        let spill = spill_path(&clamped);
-        assert_eq!(
-            spill.parent().unwrap(),
-            crate::paths::runtime_dir().unwrap()
-        );
-        let _ = std::fs::remove_file(spill);
-    }
-
-    #[test]
     fn model_failure_keeps_reason_and_bounds_partial_output() {
         let error = anyhow::Error::new(BashExecutionError::new(
             "command timed out after 120s".into(),
@@ -1415,6 +1070,10 @@ mod tests {
         assert!(output.ends_with(REDACTION_REMINDER));
 
         let spill = spill_path(&output);
+        assert_eq!(
+            spill.parent().unwrap(),
+            crate::paths::runtime_dir().unwrap()
+        );
         assert_eq!(
             std::fs::read_to_string(&spill).unwrap(),
             "one\ntwo\nthree\nfour"

@@ -525,7 +525,8 @@ impl Config {
 
     pub fn validate_runtime(&self) -> Result<()> {
         self.validate_structure()?;
-        crate::models::validate_config(self)
+        crate::models::first_model_choice(self)?;
+        Ok(())
     }
 
     pub fn replay_key(&self, provider_id: &str, model_id: &str) -> String {
@@ -607,7 +608,7 @@ fn ensure_starter_config(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-fn config_from_value(value: serde_json::Value) -> Result<Config> {
+pub(crate) fn config_from_value(value: serde_json::Value) -> Result<Config> {
     let config = deserialize_config(value, false)?;
     config.validate_structure()?;
     Ok(config)

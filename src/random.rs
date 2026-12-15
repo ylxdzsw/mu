@@ -1,6 +1,5 @@
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-#[cfg(test)]
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// Mu only targets Unix-like systems today, and `/dev/urandom` is available
 /// on the supported platforms, including macOS. Keeping this small wrapper
 /// here avoids using an application-level UUID as a pathname primitive.
-pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
     let mut source = File::open("/dev/urandom").context("opening OS random source")?;
     source
@@ -39,11 +38,17 @@ pub fn session_id() -> Result<String> {
     Ok(format!("ses_{}", String::from_utf8_lossy(&suffix)))
 }
 
-fn random_hex<const N: usize>() -> Result<String> {
-    Ok(random_bytes::<N>()?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+pub fn random_hex<const N: usize>() -> Result<String> {
+    Ok(hex(&random_bytes::<N>()?))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(result, "{byte:02x}").unwrap();
+    }
+    result
 }
 
 /// Create a private, unpredictably named file in `directory`.
@@ -75,7 +80,6 @@ pub fn create_temp_file(directory: &Path, prefix: &str, suffix: &str) -> Result<
 }
 
 /// Create a private, unpredictably named directory in `directory`.
-#[cfg(test)]
 pub fn create_temp_dir(directory: &Path, prefix: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(directory)
         .with_context(|| format!("creating temporary directory {}", directory.display()))?;

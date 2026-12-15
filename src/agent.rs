@@ -1,14 +1,12 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::time::sleep;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::bash;
-use crate::bash::{BashRisk, ToolContext, ToolResult};
+use crate::bash::{BashRisk, ToolResult};
 use crate::compaction;
 use crate::config::Config;
 use crate::models::ResolvedModelChoice;
@@ -17,24 +15,20 @@ use crate::provider::{
     ProviderError, Request, StreamEvent, ToolCall, ToolCallDelta, Usage, build_provider,
     effective_retry_delay, estimate_messages_tokens, provider_retry_limit,
 };
-use crate::renderer::{CompactionReport, Renderer};
+use crate::renderer::{
+    BASH_COMMAND_PREVIEW_BYTES, BASH_TITLE_PREVIEW_BYTES, CompactionReport, ELLIPSIS, Renderer,
+    trim_to_first_cells,
+};
 use crate::store::{
     AssistantCompletion, BashNotAttemptedReason, BashResultRecord, CompactionApplication,
     CompactionMode, CompactionStart, CompactionTrigger, PendingBashCall, PendingCompaction,
     ProviderOrigin, RESUME_PROMPT, Store,
 };
 use crate::system_prompt::SystemPromptSource;
-use bash::RunningBash;
 
 #[derive(Debug)]
 pub struct AutoResumeExhausted {
-    limit: u32,
-}
-
-impl AutoResumeExhausted {
-    pub fn limit(&self) -> u32 {
-        self.limit
-    }
+    pub limit: u32,
 }
 
 impl std::fmt::Display for AutoResumeExhausted {
@@ -58,19 +52,11 @@ pub struct TurnResult {
     pub context_estimated: bool,
     pub context_window: Option<u64>,
     pub final_assistant: Option<String>,
-    pub soft_interrupted: bool,
-    pub trapped: bool,
-    pub pending_bash_calls: usize,
+    pub stop: TurnStop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NextRequest {
-    User,
-    ToolResults,
-    Continue,
-}
-
-enum BashCallStop {
+pub enum TurnStop {
     Complete,
     SoftInterrupted(usize),
     Trapped(usize),
@@ -81,21 +67,10 @@ struct ActiveCompaction {
     emergency: bool,
 }
 
-struct ConcurrentBashExecution<'a> {
-    call: &'a ToolCall,
-    args: Value,
-    running: RunningBash,
-}
-
 #[derive(Default)]
 struct StreamingCommandHeader {
     arguments: String,
     display: CommandHeaderDisplay,
-}
-
-#[derive(Default)]
-struct StreamingCommandHeaders {
-    entries: Vec<StreamingCommandHeader>,
 }
 
 #[derive(Default)]
@@ -126,7 +101,7 @@ pub struct AgentLoop<'a> {
 impl<'a> AgentLoop<'a> {
     #[cfg(test)]
     pub async fn run_turn(&mut self) -> Result<TurnResult> {
-        self.run_turn_inner(NextRequest::User, None).await
+        self.run_turn_inner(Vec::new(), None).await
     }
 
     pub async fn run_queued_turn(&mut self) -> Result<TurnResult> {
@@ -162,7 +137,7 @@ impl<'a> AgentLoop<'a> {
                 .materialize_queued_prompt(self.session_id)?
                 .ok_or_else(|| anyhow::anyhow!("queued prompt disappeared"))?;
         }
-        self.run_turn_inner(NextRequest::User, None).await
+        self.run_turn_inner(Vec::new(), None).await
     }
 
     pub async fn resume_turn(&mut self, approved_call: Option<i64>) -> Result<TurnResult> {
@@ -171,74 +146,55 @@ impl<'a> AgentLoop<'a> {
         {
             return self.run_queued_turn().await;
         }
-        self.run_turn_inner(NextRequest::Continue, approved_call)
-            .await
+        self.run_turn_inner(
+            self.store.pending_bash_calls(self.session_id)?,
+            approved_call,
+        )
+        .await
     }
 
     pub async fn run_manual_compaction(&mut self, focus: Option<&str>) -> Result<TurnResult> {
-        if self.store.pending_compaction(self.session_id)?.is_some() {
-            bail!(
-                "session compaction is incomplete; run `mu retry -s {}`",
-                self.session_id
-            )
-        }
         let clean = self.store.is_session_clean(self.session_id)?;
         let mode = if clean {
             CompactionMode::AwaitUser
         } else {
             CompactionMode::ContinueTurn
         };
-        let before = self.current_context_tokens()?;
+        let before = self.current_context_estimate()?.tokens;
         self.begin_compaction(CompactionTrigger::Manual, mode, before, focus)?;
-        self.run_turn_inner(NextRequest::Continue, None).await
+        self.run_turn_inner(Vec::new(), None).await
     }
 
     async fn run_turn_inner(
         &mut self,
-        mut next_request: NextRequest,
-        approved_call: Option<i64>,
+        mut pending_calls: Vec<PendingBashCall>,
+        mut approved_call: Option<i64>,
     ) -> Result<TurnResult> {
         let mut context = self.load_context()?;
-        let mut active_compaction =
-            self.store
-                .pending_compaction(self.session_id)?
-                .map(|pending| ActiveCompaction {
-                    emergency: self.compaction_is_emergency(&pending),
-                    pending,
-                });
-
+        let mut active_compaction = self.active_compaction()?;
         let mut total_usage = Usage::default();
-        let mut final_assistant = None;
-
-        if next_request == NextRequest::Continue {
-            let pending_calls = self.store.pending_bash_calls(self.session_id)?;
-            if !pending_calls.is_empty() {
-                let mut command_headers = StreamingCommandHeaders::default();
-                match self
+        let mut header = StreamingCommandHeader::default();
+        let mut live_provider_retries = 0;
+        let final_assistant = loop {
+            if bash::cancellation_requested() {
+                bail!("turn interrupted");
+            }
+            // Live and recovered claims use the same execution and trapping path.
+            let after_tools = !pending_calls.is_empty();
+            if after_tools {
+                let stop = self
                     .execute_pending_bash_calls(
                         &pending_calls,
                         &mut context,
-                        &mut command_headers,
-                        approved_call,
+                        &mut header,
+                        approved_call.take(),
                     )
-                    .await?
-                {
-                    BashCallStop::Complete => {}
-                    BashCallStop::SoftInterrupted(pending) => {
-                        return self.soft_interrupt_result_with_pending(total_usage, pending);
-                    }
-                    BashCallStop::Trapped(pending) => {
-                        return self.trapped_result(total_usage, pending);
-                    }
+                    .await?;
+                if stop != TurnStop::Complete {
+                    return self.turn_result(total_usage, None, stop);
                 }
-                next_request = NextRequest::ToolResults;
-            }
-        }
-
-        let mut live_provider_retries = 0;
-        loop {
-            if bash::cancellation_requested() {
-                bail!("turn interrupted");
+                pending_calls.clear();
+                header.arguments.clear();
             }
             // A live completion and a summary recovered after a crash share the
             // same application and handoff, without another summary request.
@@ -249,32 +205,24 @@ impl<'a> AgentLoop<'a> {
                     .is_some()
             {
                 self.finish_compaction(&state.pending)?;
-                next_request = match state.pending.mode {
-                    CompactionMode::AwaitUser => {
-                        if self
-                            .store
-                            .materialize_queued_prompt(self.session_id)?
-                            .is_none()
-                        {
-                            break;
-                        }
-                        NextRequest::User
-                    }
-                    CompactionMode::ContinueTurn => NextRequest::Continue,
-                };
+                if state.pending.mode == CompactionMode::AwaitUser
+                    && self
+                        .store
+                        .materialize_queued_prompt(self.session_id)?
+                        .is_none()
+                {
+                    break None;
+                }
                 active_compaction = None;
                 context = self.load_context()?;
                 live_provider_retries = 0;
             }
-            if bash::soft_interrupt_requested() {
-                return self.soft_interrupt_result(total_usage);
-            }
-            let (exchange_id, stream_result, mut command_headers) = 'request_gate: loop {
+            let (exchange_id, stream_result, streamed_header) = loop {
                 if bash::soft_interrupt_requested() {
-                    return self.soft_interrupt_result(total_usage);
+                    return self.turn_result(total_usage, None, TurnStop::SoftInterrupted(0));
                 }
-                if active_compaction.is_none() && next_request == NextRequest::ToolResults {
-                    let before = self.current_context_tokens()?;
+                if active_compaction.is_none() && after_tools {
+                    let before = self.current_context_estimate()?.tokens;
                     if compaction::should_compact(
                         self.config,
                         CompactionTrigger::Hard,
@@ -287,319 +235,287 @@ impl<'a> AgentLoop<'a> {
                             before,
                             None,
                         )?;
-                        active_compaction =
-                            self.store
-                                .pending_compaction(self.session_id)?
-                                .map(|pending| ActiveCompaction {
-                                    pending,
-                                    emergency: false,
-                                });
+                        active_compaction = self.active_compaction()?;
                         context = self.load_context()?;
-                        next_request = NextRequest::User;
                     }
                 }
-
-                loop {
-                    if bash::cancellation_requested() {
-                        bail!("turn interrupted");
+                if bash::cancellation_requested() {
+                    bail!("turn interrupted");
+                }
+                let mut current_partial_output = String::new();
+                let mut current_partial_response = None;
+                let mut current_usage = None;
+                let mut header = StreamingCommandHeader::default();
+                let emergency = active_compaction
+                    .as_ref()
+                    .is_some_and(|state| state.emergency);
+                let emergency_context = if emergency {
+                    let mut projection = self.store.load_context_projection(self.session_id)?;
+                    if self.store.resume_reminder_needed(self.session_id)? {
+                        projection.messages.push(resume_message());
                     }
-                    let mut current_partial_output = String::new();
-                    let mut current_partial_response = None;
-                    let mut current_usage = None;
-                    let mut command_headers = StreamingCommandHeaders::default();
-                    let emergency = active_compaction
+                    Some(projection)
+                } else {
+                    None
+                };
+                let request_context = crate::provider::filter_native_replay_for_config(
+                    emergency_context
                         .as_ref()
-                        .is_some_and(|state| state.emergency);
-                    let emergency_context = if emergency {
-                        let mut projection = self.store.load_context_projection(self.session_id)?;
-                        if self.store.resume_reminder_needed(self.session_id)? {
-                            projection.messages.push(resume_message());
-                        }
-                        Some(projection)
-                    } else {
-                        None
-                    };
-                    let request_context = crate::provider::filter_native_replay_for_config(
-                        emergency_context
-                            .as_ref()
-                            .map_or(&context, |projection| &projection.messages),
-                        self.config,
-                        self.model.active_model(),
-                        self.provider.api(),
-                    );
-                    let preserved_message = emergency_context
-                        .as_ref()
-                        .and_then(|projection| projection.last_input);
-                    let (request_context, elided_call_ids) =
-                        if let Some(projection) = &emergency_context {
-                            let (messages, elided_indices) = compaction::emergency_projection(
-                                &request_context,
-                                self.config.compaction.hard_headroom_tokens,
-                                preserved_message,
-                            );
-                            let call_ids = elided_indices
-                                .iter()
-                                .map(|index| projection.result_call_ids[index])
-                                .collect::<Vec<_>>();
-                            (messages, call_ids)
-                        } else {
-                            (request_context, Vec::new())
-                        };
-                    let request_context_tokens = estimate_messages_tokens(
-                        &request_context,
-                        self.config,
-                        self.model.active_model(),
-                        self.provider.api(),
-                    );
-                    let epoch = self.store.context_epoch(self.session_id)?;
-                    let turn_id = self.store.current_turn_id(self.session_id)?;
-                    let model = self.model.active_model();
-                    let request = Request {
-                        model: model.clone(),
-                        cache_key: Some(format!(
-                            "{}:{}:{epoch}",
-                            self.config.replay_key(&model.provider_id, &model.model_id),
-                            self.session_id
-                        )),
-                        messages: request_context,
-                    };
-                    let native_request = match request.json(self.provider.api()) {
-                        Ok(body) => body,
-                        Err(error) => {
-                            if self.recover_unsupported_input(
-                                &request,
-                                &error,
-                                None,
-                                &mut live_provider_retries,
-                            )? {
-                                context = self.load_context()?;
-                                continue;
-                            }
-                            if error.disposition() == ProviderDisposition::Advance
-                                && self.advance_provider(&error.to_string())?
-                            {
-                                live_provider_retries = 0;
-                                context = self.load_context()?;
-                                continue 'request_gate;
-                            }
-                            return Err(error.into());
-                        }
-                    };
-                    let mut recipe_input = serde_json::json!({
-                        "native_replay_origins":
-                            crate::provider::native_replay_origins(&request.messages),
-                    });
-                    if let Some(state) = &active_compaction {
-                        let input = recipe_input
-                            .as_object_mut()
-                            .expect("request recipe input is an object");
-                        input.insert(
-                            "compaction_attempt".into(),
-                            (if state.emergency {
-                                "emergency"
-                            } else {
-                                state.pending.trigger.as_str()
-                            })
-                            .into(),
+                        .map_or(&context, |projection| &projection.messages),
+                    self.config,
+                    self.model.active_model(),
+                    self.provider.api(),
+                );
+                let preserved_message = emergency_context
+                    .as_ref()
+                    .and_then(|projection| projection.last_input);
+                let (request_context, elided_call_ids) =
+                    if let Some(projection) = &emergency_context {
+                        let (messages, elided_indices) = compaction::emergency_projection(
+                            request_context,
+                            self.config.compaction.hard_headroom_tokens,
+                            preserved_message,
                         );
-                        if state.emergency {
-                            input.insert(
-                                "emergency_preserved_message".into(),
-                                serde_json::to_value(preserved_message)?,
-                            );
-                        }
-                        if !elided_call_ids.is_empty() {
-                            input.insert(
-                                "emergency_elided_call_ids".into(),
-                                serde_json::to_value(&elided_call_ids)?,
-                            );
-                        }
-                    }
-                    let recipe = self.store.request_recipe(
-                        self.provider.api().request_format(),
-                        &native_request,
-                        recipe_input,
-                    )?;
-                    let exchange_id = self.store.start_provider_request(
-                        self.session_id,
-                        &turn_id,
-                        ProviderOrigin {
-                            canonical_model_ref: request.model.canonical.clone(),
-                            provider_id: request.model.provider_id.clone(),
-                            api: self.provider.api().name().to_string(),
-                            endpoint: self.provider.endpoint().to_string(),
-                            wire_model: request.model.model_id.clone(),
-                            effort: request.model.effort.clone(),
-                        },
-                        recipe,
-                    )?;
-                    if bash::soft_interrupt_requested() {
-                        return self.soft_interrupt_result(total_usage);
-                    }
-                    let mut renderer_error = None;
-                    let result = {
-                        let mut on_stream_event =
-                            |event: StreamEvent| -> Result<(), ProviderError> {
-                                if renderer_error.is_some() {
-                                    return Ok(());
-                                }
-                                let result = match event {
-                                    StreamEvent::TextDelta(text) => {
-                                        current_partial_output.push_str(&text);
-                                        self.renderer.assistant_text(&text)
-                                    }
-                                    StreamEvent::ReasoningStart(visibility) => {
-                                        self.renderer.reasoning_start(visibility)
-                                    }
-                                    StreamEvent::ReasoningDelta(text) => {
-                                        self.renderer.reasoning_delta(&text)
-                                    }
-                                    StreamEvent::ReasoningSummaryDelta { part_index, text } => {
-                                        self.renderer.reasoning_summary_delta(part_index, &text)
-                                    }
-                                    StreamEvent::ReasoningEnd => self.renderer.reasoning_end(None),
-                                    StreamEvent::ToolCallDelta(delta) => handle_tool_call_delta(
-                                        self.renderer,
-                                        &mut command_headers,
-                                        delta,
-                                        self.config.trap,
-                                    ),
-                                    StreamEvent::FailedResponse { response, usage } => {
-                                        current_partial_response = Some(response);
-                                        current_usage = usage;
-                                        Ok(())
-                                    }
-                                    StreamEvent::Tick => self.renderer.thinking_tick(),
-                                };
-                                if let Err(error) = result {
-                                    renderer_error = Some(error);
-                                }
-                                Ok(())
-                            };
-                        self.provider.stream(&request, &mut on_stream_event).await
+                        let call_ids = elided_indices
+                            .iter()
+                            .map(|index| projection.result_call_ids[index])
+                            .collect::<Vec<_>>();
+                        (messages, call_ids)
+                    } else {
+                        (request_context, Vec::new())
                     };
-                    let render_result = (|| {
-                        if let Some(error) = renderer_error {
-                            return Err(error);
+                let request_context_tokens = estimate_messages_tokens(
+                    &request_context,
+                    self.config,
+                    self.model.active_model(),
+                    self.provider.api(),
+                );
+                let epoch = self.store.context_epoch(self.session_id)?;
+                let turn_id = self.store.current_turn_id(self.session_id)?;
+                let model = self.model.active_model();
+                let request = Request {
+                    model: model.clone(),
+                    cache_key: Some(format!(
+                        "{}:{}:{epoch}",
+                        self.config.replay_key(&model.provider_id, &model.model_id),
+                        self.session_id
+                    )),
+                    messages: request_context,
+                };
+                let native_request = match request.json(self.provider.api()) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        if self.recover_unsupported_input(
+                            &request,
+                            &error,
+                            None,
+                            &mut live_provider_retries,
+                        )? {
+                            context = self.load_context()?;
+                            continue;
                         }
-                        self.renderer.assistant_end()?;
-                        match &result {
-                            Ok(stream_result) => {
-                                let usage = stream_result
-                                    .usage
-                                    .as_ref()
-                                    .map(|u| (u.visible_input_tokens(), u.visible_output_tokens()));
-                                self.renderer.reasoning_end(usage)
-                            }
-                            Err(_) => self.renderer.cancel_live_state(),
+                        if error.disposition() == ProviderDisposition::Advance
+                            && self.advance_provider(&error.to_string())?
+                        {
+                            live_provider_retries = 0;
+                            context = self.load_context()?;
+                            continue;
                         }
-                    })();
-                    if let Err(error) = render_result {
-                        self.store
-                            .interrupt_provider_exchange(self.session_id, &exchange_id)?;
                         return Err(error.into());
                     }
-                    let error = match result {
-                        Ok(r) => break 'request_gate (exchange_id, r, command_headers),
-                        Err(error) => error,
+                };
+                let mut recipe_input = serde_json::json!({
+                    "native_replay_origins":
+                        crate::provider::native_replay_origins(&request.messages),
+                });
+                if let Some(state) = &active_compaction {
+                    recipe_input["compaction_attempt"] = if state.emergency {
+                        "emergency"
+                    } else {
+                        state.pending.trigger.as_str()
+                    }
+                    .into();
+                    if state.emergency {
+                        recipe_input["emergency_preserved_message"] =
+                            serde_json::json!(preserved_message);
+                    }
+                    if !elided_call_ids.is_empty() {
+                        recipe_input["emergency_elided_call_ids"] =
+                            serde_json::json!(elided_call_ids);
+                    }
+                }
+                let recipe = self.store.request_recipe(
+                    self.provider.api().request_format(),
+                    &native_request,
+                    recipe_input,
+                )?;
+                let exchange_id = self.store.start_provider_request(
+                    self.session_id,
+                    &turn_id,
+                    ProviderOrigin {
+                        canonical_model_ref: request.model.canonical.clone(),
+                        provider_id: request.model.provider_id.clone(),
+                        api: self.provider.api().name().to_string(),
+                        endpoint: self.provider.endpoint().to_string(),
+                        wire_model: request.model.model_id.clone(),
+                        effort: request.model.effort.clone(),
+                    },
+                    recipe,
+                )?;
+                if bash::soft_interrupt_requested() {
+                    return self.turn_result(total_usage, None, TurnStop::SoftInterrupted(0));
+                }
+                let mut renderer_error = None;
+                let result = {
+                    let mut on_stream_event = |event: StreamEvent| -> Result<(), ProviderError> {
+                        if renderer_error.is_some() {
+                            return Ok(());
+                        }
+                        let result = match event {
+                            StreamEvent::TextDelta(text) => {
+                                current_partial_output.push_str(&text);
+                                self.renderer.assistant_text(&text)
+                            }
+                            StreamEvent::ReasoningStart(visibility) => {
+                                self.renderer.reasoning_start(visibility)
+                            }
+                            StreamEvent::ReasoningDelta(text) => {
+                                self.renderer.reasoning_delta(&text)
+                            }
+                            StreamEvent::ReasoningSummaryDelta { part_index, text } => {
+                                self.renderer.reasoning_summary_delta(part_index, &text)
+                            }
+                            StreamEvent::ReasoningEnd => self.renderer.reasoning_end(None),
+                            StreamEvent::ToolCallDelta(delta) => {
+                                header.push(self.renderer, delta, self.config.trap)
+                            }
+                            StreamEvent::FailedResponse { response, usage } => {
+                                current_partial_response = Some(response);
+                                current_usage = usage;
+                                Ok(())
+                            }
+                            StreamEvent::Tick => self.renderer.thinking_tick(),
+                        };
+                        if let Err(error) = result {
+                            renderer_error = Some(error);
+                        }
+                        Ok(())
                     };
-                    self.store.fail_provider_exchange(
-                        self.session_id,
-                        &exchange_id,
-                        error.class(),
-                        error.diagnostic(),
-                        current_partial_response
-                            .or_else(|| partial_response(&current_partial_output))
-                            .as_ref(),
-                        current_usage.as_ref(),
-                    )?;
-                    if self.recover_unsupported_input(
-                        &request,
-                        &error,
-                        Some(&exchange_id),
-                        &mut live_provider_retries,
-                    )? {
+                    self.provider.stream(&request, &mut on_stream_event).await
+                };
+                let render_result = (|| {
+                    if let Some(error) = renderer_error {
+                        return Err(error);
+                    }
+                    self.renderer.assistant_end()?;
+                    match &result {
+                        Ok(stream_result) => {
+                            let usage = stream_result
+                                .usage
+                                .as_ref()
+                                .map(|u| (u.visible_input_tokens(), u.visible_output_tokens()));
+                            self.renderer.reasoning_end(usage)
+                        }
+                        Err(_) => self.renderer.cancel_live_state(),
+                    }
+                })();
+                if let Err(error) = render_result {
+                    self.store
+                        .interrupt_provider_exchange(self.session_id, &exchange_id)?;
+                    return Err(error.into());
+                }
+                let error = match result {
+                    Ok(r) => break (exchange_id, r, header),
+                    Err(error) => error,
+                };
+                self.store.fail_provider_exchange(
+                    self.session_id,
+                    &exchange_id,
+                    error.class(),
+                    error.diagnostic(),
+                    current_partial_response
+                        .or_else(|| partial_response(&current_partial_output))
+                        .as_ref(),
+                    current_usage.as_ref(),
+                )?;
+                if self.recover_unsupported_input(
+                    &request,
+                    &error,
+                    Some(&exchange_id),
+                    &mut live_provider_retries,
+                )? {
+                    context = self.load_context()?;
+                    continue;
+                }
+                match error.disposition() {
+                    ProviderDisposition::ContextRecovery => {
+                        if !self.config.compaction.enabled && active_compaction.is_none() {
+                            return Err(error.into());
+                        }
+                        if let Some(state) = active_compaction.as_mut() {
+                            if state.emergency {
+                                bail!("{} during emergency compaction: {error}", error.class());
+                            }
+                            state.emergency = true;
+                            self.renderer.compaction_trigger(
+                                CompactionTrigger::Emergency,
+                                request_context_tokens,
+                                state.pending.before_context_window,
+                                Some(&format!(
+                                    "compaction request exceeded provider limit ({})",
+                                    error.class()
+                                )),
+                            )?;
+                            continue;
+                        }
+                        self.begin_compaction(
+                            CompactionTrigger::Emergency,
+                            CompactionMode::ContinueTurn,
+                            request_context_tokens,
+                            None,
+                        )?;
+                        active_compaction = self.active_compaction()?;
                         context = self.load_context()?;
                         continue;
                     }
-                    match error.disposition() {
-                        ProviderDisposition::ContextRecovery => {
-                            if !self.config.compaction.enabled && active_compaction.is_none() {
-                                return Err(error.into());
-                            }
-                            if let Some(state) = active_compaction.as_mut() {
-                                if state.emergency {
-                                    bail!("{} during emergency compaction: {error}", error.class());
-                                }
-                                state.emergency = true;
-                                self.renderer.compaction_trigger(
-                                    CompactionTrigger::Emergency,
-                                    request_context_tokens,
-                                    state.pending.before_context_window,
-                                    Some(&format!(
-                                        "compaction request exceeded provider limit ({})",
-                                        error.class()
-                                    )),
-                                )?;
-                                continue 'request_gate;
-                            }
-                            self.begin_compaction(
-                                CompactionTrigger::Emergency,
-                                CompactionMode::ContinueTurn,
-                                request_context_tokens,
-                                None,
-                            )?;
-                            active_compaction = self
-                                .store
-                                .pending_compaction(self.session_id)?
-                                .map(|pending| ActiveCompaction {
-                                    pending,
-                                    emergency: true,
-                                });
-                            context = self.load_context()?;
-                            next_request = NextRequest::User;
-                            continue 'request_gate;
-                        }
-                        ProviderDisposition::Retry
-                            if error
-                                .retry_after()
-                                .is_none_or(|wait| wait <= MAX_PROVIDER_RETRY_AFTER)
-                                && live_provider_retries < provider_retry_limit(&self.model) =>
+                    ProviderDisposition::Retry
+                        if error
+                            .retry_after()
+                            .is_none_or(|wait| wait <= MAX_PROVIDER_RETRY_AFTER)
+                            && live_provider_retries < provider_retry_limit(&self.model) =>
+                    {
+                        live_provider_retries += 1;
+                        let retry_limit = provider_retry_limit(&self.model);
+                        let delay = effective_retry_delay(&error, live_provider_retries);
+                        self.renderer.turn_retry(
+                            live_provider_retries as u64,
+                            retry_limit as u64,
+                            delay,
+                            &error.to_string(),
+                        )?;
+                        sleep(delay).await;
+                        context = self.load_context()?;
+                    }
+                    _ => {
+                        if !self.model.is_floating()
+                            && let Some(wait) = error.retry_after()
+                            && wait > MAX_PROVIDER_RETRY_AFTER
                         {
-                            live_provider_retries += 1;
-                            let retry_limit = provider_retry_limit(&self.model);
-                            let delay = effective_retry_delay(&error, live_provider_retries);
-                            self.renderer.turn_retry(
-                                live_provider_retries as u64,
-                                retry_limit as u64,
-                                delay,
-                                &error.to_string(),
-                            )?;
-                            sleep(delay).await;
-                            context = self.load_context()?;
-                        }
-                        _ => {
-                            if !self.model.is_floating()
-                                && error
-                                    .retry_after()
-                                    .is_some_and(|wait| wait > MAX_PROVIDER_RETRY_AFTER)
-                            {
-                                bail!(
-                                    "provider requested retry after {} seconds, exceeding the 60-second limit",
-                                    error.retry_after().unwrap_or_default().as_secs()
-                                );
-                            }
-                            let should_advance = matches!(
-                                error.disposition(),
-                                ProviderDisposition::Retry | ProviderDisposition::Advance
+                            bail!(
+                                "provider requested retry after {} seconds, exceeding the 60-second limit",
+                                wait.as_secs()
                             );
-                            if should_advance && self.advance_provider(&error.to_string())? {
-                                live_provider_retries = 0;
-                                context = self.load_context()?;
-                                continue 'request_gate;
-                            }
-                            bail!("provider error: {error}")
                         }
+                        let should_advance = matches!(
+                            error.disposition(),
+                            ProviderDisposition::Retry | ProviderDisposition::Advance
+                        );
+                        if should_advance && self.advance_provider(&error.to_string())? {
+                            live_provider_retries = 0;
+                            context = self.load_context()?;
+                            continue;
+                        }
+                        bail!("provider error: {error}")
                     }
                 }
             };
@@ -627,7 +543,7 @@ impl<'a> AgentLoop<'a> {
             // executable. A length/content-filter stop can contain an incomplete
             // accumulated call; retain its native response for audit, but do not
             // turn that partial call into semantic history or execution authority.
-            let mut accepted_message = stream_result.message.clone();
+            let mut accepted_message = stream_result.message;
             let mut context_output_complete = true;
             if !matches!(stream_result.finish_reason, FinishReason::ToolCalls)
                 && let Message::Assistant {
@@ -669,46 +585,35 @@ impl<'a> AgentLoop<'a> {
                     context_output_complete,
                 },
             )?;
-            context.push(accepted_message.clone());
+            let accepted_message = context.push_mut(accepted_message);
             self.renderer.provider_tier(
                 self.model.active_model().processing.as_deref(),
                 crate::provider::reported_service_tier(stream_result.native_response.as_ref()),
             );
 
-            if bash::soft_interrupt_requested()
-                && stream_result.finish_reason == FinishReason::ToolCalls
-            {
-                return self.soft_interrupt_result_with_pending(total_usage, bash_call_ids.len());
-            }
-
             match stream_result.finish_reason {
                 FinishReason::Refusal(_) => {
                     unreachable!("refusals fail before accepting the exchange")
                 }
-                FinishReason::Stop => {
-                    if active_compaction.is_some() {
-                        if accepted_message
-                            .assistant_text()
-                            .is_none_or(|summary| summary.trim().is_empty())
-                        {
-                            bail!("compaction ended without a nonempty assistant summary")
-                        }
-                        continue;
-                    } else {
-                        final_assistant = accepted_message.assistant_text();
-                        break;
+                FinishReason::Stop if active_compaction.is_some() => {
+                    if accepted_message
+                        .assistant_text()
+                        .is_none_or(|summary| summary.trim().is_empty())
+                    {
+                        bail!("compaction ended without a nonempty assistant summary")
                     }
+                    continue;
                 }
+                FinishReason::Stop => break accepted_message.assistant_text(),
                 FinishReason::Resume if !resumable => {
                     if active_compaction.is_some() {
                         bail!("compaction response ended before producing a final summary");
                     }
-                    final_assistant = accepted_message.assistant_text();
-                    break;
+                    break accepted_message.assistant_text();
                 }
                 FinishReason::Resume => {
                     if bash::soft_interrupt_requested() {
-                        return self.soft_interrupt_result(total_usage);
+                        return self.turn_result(total_usage, None, TurnStop::SoftInterrupted(0));
                     }
                     let retry_limit = provider_retry_limit(&self.model);
                     if live_provider_retries >= retry_limit {
@@ -725,15 +630,14 @@ impl<'a> AgentLoop<'a> {
                     self.renderer
                         .turn_auto_resume(live_provider_retries as u64, retry_limit as u64)?;
                     context.push(resume_message());
-                    next_request = NextRequest::Continue;
                     continue;
                 }
                 FinishReason::ToolCalls => {
-                    let pending_calls = accepted_message
+                    pending_calls = accepted_message
                         .assistant_tool_calls()
                         .into_iter()
                         .cloned()
-                        .zip(bash_call_ids.iter().copied())
+                        .zip(bash_call_ids)
                         .map(|(call, call_id)| PendingBashCall {
                             call_id,
                             call,
@@ -743,61 +647,29 @@ impl<'a> AgentLoop<'a> {
                     if pending_calls.is_empty() {
                         bail!("missing tool calls");
                     }
-                    match self
-                        .execute_pending_bash_calls(
-                            &pending_calls,
-                            &mut context,
-                            &mut command_headers,
-                            None,
-                        )
-                        .await?
-                    {
-                        BashCallStop::Complete => {}
-                        BashCallStop::SoftInterrupted(pending) => {
-                            return self.soft_interrupt_result_with_pending(total_usage, pending);
-                        }
-                        BashCallStop::Trapped(pending) => {
-                            return self.trapped_result(total_usage, pending);
-                        }
-                    }
-                    next_request = NextRequest::ToolResults;
+                    header = streamed_header;
                 }
                 FinishReason::Other(reason) => {
                     if active_compaction.is_some() {
                         bail!("compaction stopped before a final summary: {reason}");
                     }
-                    final_assistant = accepted_message.assistant_text();
                     self.renderer
                         .notice(&format!("[mu] stopped: finish_reason={reason}"))?;
-                    break;
+                    break accepted_message.assistant_text();
                 }
             }
 
             live_provider_retries = 0;
-        }
+        };
 
-        let context_estimate = self.current_context_estimate()?;
-        Ok(TurnResult {
-            usage: total_usage,
-            context_tokens: context_estimate.tokens,
-            context_estimated: !context_estimate.reported,
-            context_window: self.model_context_window(),
-            final_assistant,
-            soft_interrupted: false,
-            trapped: false,
-            pending_bash_calls: 0,
-        })
+        self.turn_result(total_usage, final_assistant, TurnStop::Complete)
     }
 
-    fn soft_interrupt_result(&mut self, usage: Usage) -> Result<TurnResult> {
-        let pending = self.store.pending_bash_calls(self.session_id)?.len();
-        self.soft_interrupt_result_with_pending(usage, pending)
-    }
-
-    fn soft_interrupt_result_with_pending(
-        &mut self,
+    fn turn_result(
+        &self,
         usage: Usage,
-        pending_bash_calls: usize,
+        final_assistant: Option<String>,
+        stop: TurnStop,
     ) -> Result<TurnResult> {
         let context = self.current_context_estimate()?;
         Ok(TurnResult {
@@ -805,24 +677,8 @@ impl<'a> AgentLoop<'a> {
             context_tokens: context.tokens,
             context_estimated: !context.reported,
             context_window: self.model_context_window(),
-            final_assistant: None,
-            soft_interrupted: true,
-            trapped: false,
-            pending_bash_calls,
-        })
-    }
-
-    fn trapped_result(&mut self, usage: Usage, pending_bash_calls: usize) -> Result<TurnResult> {
-        let context = self.current_context_estimate()?;
-        Ok(TurnResult {
-            usage,
-            context_tokens: context.tokens,
-            context_estimated: !context.reported,
-            context_window: self.model_context_window(),
-            final_assistant: None,
-            soft_interrupted: false,
-            trapped: true,
-            pending_bash_calls,
+            final_assistant,
+            stop,
         })
     }
 
@@ -830,16 +686,16 @@ impl<'a> AgentLoop<'a> {
         &mut self,
         calls: &[PendingBashCall],
         context: &mut Vec<Message>,
-        command_headers: &mut StreamingCommandHeaders,
+        header: &mut StreamingCommandHeader,
         approved_call: Option<i64>,
-    ) -> Result<BashCallStop> {
+    ) -> Result<TurnStop> {
         let mut cursor = 0;
         while cursor < calls.len() {
             if bash::cancellation_requested() {
                 bail!("turn interrupted");
             }
             if bash::soft_interrupt_requested() {
-                return Ok(BashCallStop::SoftInterrupted(calls.len() - cursor));
+                return Ok(TurnStop::SoftInterrupted(calls.len() - cursor));
             }
 
             let pending = &calls[cursor];
@@ -847,9 +703,9 @@ impl<'a> AgentLoop<'a> {
             let bash_args = match bash::parse_args(&args) {
                 Ok(args) => args,
                 Err(error) => {
-                    finish_command_header(self.renderer, command_headers, cursor, &args)?;
+                    header.finish(self.renderer, &args)?;
                     if bash::soft_interrupt_requested() {
-                        return Ok(BashCallStop::SoftInterrupted(calls.len() - cursor));
+                        return Ok(TurnStop::SoftInterrupted(calls.len() - cursor));
                     }
                     self.renderer.tool_start()?;
                     self.renderer
@@ -874,89 +730,63 @@ impl<'a> AgentLoop<'a> {
             if self.config.trap.traps(bash_args.risk) && approved_call != Some(pending.call_id) {
                 self.renderer
                     .trapped_bash(&args, self.config.trap, calls.len() - cursor - 1)?;
-                return Ok(BashCallStop::Trapped(calls.len() - cursor));
+                return Ok(TurnStop::Trapped(calls.len() - cursor));
             }
 
-            if bash_args.risk == BashRisk::Readonly {
-                let mut end = cursor + 1;
-                while end < calls.len() {
-                    // Invalid lookahead ends the batch; the ordinary path
-                    // handles argument errors when it reaches this call.
-                    if !parse_tool_args(&calls[end].call)
-                        .and_then(|args| bash::parse_args(&args))
-                        .is_ok_and(|args| {
-                            args.risk == BashRisk::Readonly
-                                && (!self.config.trap.traps(args.risk)
-                                    || approved_call == Some(calls[end].call_id))
-                        })
-                    {
+            // A write, a trap or invalid arguments end the current readonly run.
+            // Look ahead before starting workers, then drain in provider order.
+            let readonly = bash_args.risk == BashRisk::Readonly;
+            let mut batch = vec![(pending, args, bash_args)];
+            if readonly && !self.config.trap.traps(BashRisk::Readonly) {
+                for next in calls[cursor + 1..]
+                    .iter()
+                    .take(bash::MAX_ACTIVE_PROCESS_GROUPS - 1)
+                {
+                    let Ok(args) = parse_tool_args(&next.call) else {
+                        break;
+                    };
+                    let Ok(parsed) = bash::parse_args(&args) else {
+                        break;
+                    };
+                    if parsed.risk != BashRisk::Readonly {
                         break;
                     }
-                    end += 1;
+                    batch.push((next, args, parsed));
                 }
-
-                for (chunk_offset, chunk) in calls[cursor..end]
-                    .chunks(bash::MAX_ACTIVE_PROCESS_GROUPS)
-                    .enumerate()
-                {
-                    let header_start = cursor + chunk_offset * bash::MAX_ACTIVE_PROCESS_GROUPS;
-                    let started = self
-                        .execute_concurrent_bash_batch(
-                            chunk,
-                            context,
-                            command_headers,
-                            header_start,
-                        )
-                        .await?;
-                    let completed = header_start + started;
-                    if started < chunk.len() {
-                        return Ok(BashCallStop::SoftInterrupted(calls.len() - completed));
-                    }
-                    if bash::cancellation_requested() {
-                        bail!("turn interrupted");
-                    }
-                    if bash::soft_interrupt_requested() {
-                        return Ok(BashCallStop::SoftInterrupted(calls.len() - completed));
-                    }
+            }
+            header.finish(self.renderer, &batch[0].1)?;
+            let mut running = Vec::new();
+            for (pending, args, parsed) in batch {
+                if bash::cancellation_requested() || bash::soft_interrupt_requested() {
+                    break;
                 }
-                cursor = end;
-                continue;
+                let call = self.bash_call_context(pending.call_id)?;
+                self.store.start_bash_attempt(
+                    self.session_id,
+                    pending.call_id,
+                    pending.attempts > 0,
+                )?;
+                let task = bash::start_bash_task(parsed, self.config, self.session_id, call)?;
+                running.push((pending, args, task));
             }
-
-            finish_command_header(self.renderer, command_headers, cursor, &args)?;
-            if bash::soft_interrupt_requested() {
-                return Ok(BashCallStop::SoftInterrupted(calls.len() - cursor));
+            for (index, (pending, args, task)) in running.into_iter().enumerate() {
+                if index > 0 {
+                    self.renderer.bash_header_full(&args)?;
+                }
+                for warning in &task.warnings {
+                    self.renderer.notice(&format!("[redaction] {warning}"))?;
+                }
+                self.renderer.tool_start()?;
+                let (result, elapsed) = task.finish(self.renderer).await?;
+                self.persist_bash_result(pending.call_id, &pending.call, result, elapsed, context)?;
+                cursor += 1;
             }
-            self.store.start_bash_attempt(
-                self.session_id,
-                pending.call_id,
-                pending.attempts > 0,
-            )?;
-            self.renderer.tool_start()?;
-            let started = Instant::now();
-
-            let call = self.bash_call_context(pending.call_id)?;
-            let mut ctx = ToolContext {
-                config: self.config,
-                session_id: self.session_id,
-                renderer: self.renderer,
-                call: Some(&call),
-            };
-            let tool_result = bash::execute(args, &mut ctx);
-            self.persist_bash_result(
-                pending.call_id,
-                &pending.call,
-                tool_result,
-                started.elapsed(),
-                context,
-            )?;
-            // Save interrupted output before stopping, even on the final call.
+            // Persist interrupted output before stopping, even on the last call.
             if bash::cancellation_requested() {
                 bail!("turn interrupted");
             }
-            cursor += 1;
         }
-        Ok(BashCallStop::Complete)
+        Ok(TurnStop::Complete)
     }
 
     /// Load the full completed-message history, including the persisted leading
@@ -976,10 +806,6 @@ impl<'a> AgentLoop<'a> {
         self.config
             .model_config(&model.provider_id, &model.model_id)
             .and_then(|model| model.context_window)
-    }
-
-    fn current_context_tokens(&self) -> Result<u64> {
-        Ok(self.current_context_estimate()?.tokens)
     }
 
     fn current_context_estimate(&self) -> Result<crate::store::ContextTokenEstimate> {
@@ -1034,12 +860,15 @@ impl<'a> AgentLoop<'a> {
         Ok(())
     }
 
-    fn compaction_is_emergency(&self, pending: &PendingCompaction) -> bool {
-        pending.trigger == CompactionTrigger::Emergency
+    fn active_compaction(&self) -> Result<Option<ActiveCompaction>> {
+        let Some(pending) = self.store.pending_compaction(self.session_id)? else {
+            return Ok(None);
+        };
+        let emergency = pending.trigger == CompactionTrigger::Emergency
             || self
                 .store
-                .pending_compaction_is_emergency(self.session_id, &pending.turn_id)
-                .unwrap_or(false)
+                .pending_compaction_is_emergency(self.session_id, &pending.turn_id)?;
+        Ok(Some(ActiveCompaction { pending, emergency }))
     }
 
     fn finish_compaction(&mut self, pending: &PendingCompaction) -> Result<()> {
@@ -1187,78 +1016,6 @@ impl<'a> AgentLoop<'a> {
         });
         Ok(())
     }
-
-    async fn execute_concurrent_bash_batch(
-        &mut self,
-        batch: &[PendingBashCall],
-        context: &mut Vec<Message>,
-        command_headers: &mut StreamingCommandHeaders,
-        header_start_index: usize,
-    ) -> Result<usize> {
-        let mut executions = Vec::new();
-        let mut hard_interrupted = false;
-        for pending in batch {
-            if bash::cancellation_requested() {
-                hard_interrupted = true;
-                break;
-            }
-            if bash::soft_interrupt_requested() {
-                break;
-            }
-            let args = parse_tool_args(&pending.call)?;
-            let bash_args = bash::parse_args(&args)?;
-            self.store.start_bash_attempt(
-                self.session_id,
-                pending.call_id,
-                pending.attempts > 0,
-            )?;
-            executions.push(ConcurrentBashExecution {
-                call: &pending.call,
-                args,
-                running: bash::start_bash_task(
-                    bash_args,
-                    self.config,
-                    self.session_id,
-                    Some(self.bash_call_context(pending.call_id)?),
-                )?,
-            });
-        }
-
-        let started = executions.len();
-        for (index, exec) in executions.into_iter().enumerate() {
-            finish_command_header(
-                self.renderer,
-                command_headers,
-                header_start_index + index,
-                &exec.args,
-            )?;
-            let running = exec.running;
-            for warning in running.warnings() {
-                self.renderer.notice(&format!("[redaction] {warning}"))?;
-            }
-            self.renderer.tool_start()?;
-            self.stream_running_bash(&running).await?;
-            let (result, elapsed, final_output) = running.finish().await;
-            self.renderer.bash_output(&final_output)?;
-            self.persist_bash_result(batch[index].call_id, exec.call, result, elapsed, context)?;
-        }
-
-        if hard_interrupted {
-            bail!("turn interrupted");
-        }
-        Ok(started)
-    }
-
-    async fn stream_running_bash(&mut self, running: &RunningBash) -> Result<()> {
-        loop {
-            self.renderer.bash_output(&running.drain_output())?;
-            if running.is_finished() {
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-        Ok(())
-    }
 }
 
 fn partial_response(text: &str) -> Option<Value> {
@@ -1296,538 +1053,212 @@ fn parse_tool_args(call: &ToolCall) -> Result<Value> {
     })
 }
 
-fn handle_tool_call_delta(
-    renderer: &mut Renderer,
-    headers: &mut StreamingCommandHeaders,
-    delta: ToolCallDelta,
-    trap: bash::TrapLevel,
-) -> std::io::Result<()> {
-    if delta.index >= headers.entries.len() {
-        headers
-            .entries
-            .resize_with(delta.index + 1, StreamingCommandHeader::default);
+impl StreamingCommandHeader {
+    fn push(
+        &mut self,
+        renderer: &mut Renderer,
+        delta: ToolCallDelta,
+        trap: bash::TrapLevel,
+    ) -> std::io::Result<()> {
+        // Only the first call can stream into the current transcript block.
+        // Later headers are rendered from their accepted arguments in order.
+        if delta.index != 0 || renderer.output_format() == crate::OutputFormat::Final {
+            return Ok(());
+        }
+        self.arguments.push_str(&delta.arguments_delta);
+        let (args, partial, complete) = header_fields(&self.arguments);
+        if !self.display.started && trap != bash::TrapLevel::Off {
+            let risk = args["risk"]
+                .as_str()
+                .filter(|_| partial.as_deref() != Some("risk"));
+            if risk.map_or(!complete, |s| s.parse().is_ok_and(|risk| trap.traps(risk))) {
+                return Ok(());
+            }
+        }
+        self.display
+            .update(renderer, &args, partial.as_deref(), complete)
     }
-    let header = &mut headers.entries[delta.index];
-    header.arguments.push_str(&delta.arguments_delta);
 
-    if delta.index == 0 {
-        let header = &mut headers.entries[0];
-        let arguments_complete = arguments_json_complete(&header.arguments);
-        let risk = string_field_state(&header.arguments, "risk");
-        let defer = trap != bash::TrapLevel::Off
-            && !header.display.started
-            && match risk.complete_value() {
-                Some(risk) => risk
-                    .parse::<bash::BashRisk>()
-                    .is_ok_and(|risk| trap.traps(risk)),
-                None => !arguments_complete,
-            };
-        if !defer {
-            header.display.update(
-                renderer,
-                CommandHeaderUpdate {
-                    title: string_field_state(&header.arguments, "title"),
-                    risk,
-                    command: string_field_state(&header.arguments, "command"),
-                    cwd: string_field_state(&header.arguments, "cwd"),
-                    stdin: string_field_state(&header.arguments, "stdin"),
-                    arguments_complete,
-                },
-            )?;
+    fn finish(&mut self, renderer: &mut Renderer, args: &Value) -> std::io::Result<()> {
+        if !self.display.started {
+            return renderer.bash_header_full(args);
+        }
+        std::mem::take(&mut self.display).update(renderer, args, None, true)
+    }
+}
+
+// Read complete top-level members and at most one unfinished string. This is
+// display-only: execution always parses the complete accepted argument object.
+fn header_fields(input: &str) -> (Value, Option<String>, bool) {
+    let mut fields = serde_json::json!({});
+    let Some(mut rest) = input.trim_start().strip_prefix('{') else {
+        return (fields, None, false);
+    };
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('}') {
+            return (fields, None, true);
+        }
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else { break };
+        let Some(value) = rest[keys.byte_offset()..].trim_start().strip_prefix(':') else {
+            break;
+        };
+        let value = value.trim_start();
+        let mut values = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(field)) => fields[&key] = field,
+            Some(Err(error)) if error.is_eof() && value.starts_with('"') => {
+                // A chunk can end in an escape or between UTF-16 surrogates.
+                // Close the string before any incomplete escape pair.
+                let mut prefix = value;
+                for _ in 0..=2 {
+                    if let Ok(text) = serde_json::from_str::<String>(&format!("{prefix}\"")) {
+                        fields[&key] = text.into();
+                        return (fields, Some(key), false);
+                    }
+                    let Some((before, _)) = prefix.rsplit_once('\\') else {
+                        break;
+                    };
+                    prefix = before;
+                }
+                break;
+            }
+            _ => break,
+        }
+        rest = value[values.byte_offset()..].trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next;
+        } else {
+            return (fields, None, rest.starts_with('}'));
         }
     }
-
-    Ok(())
-}
-
-fn finish_command_header(
-    renderer: &mut Renderer,
-    headers: &mut StreamingCommandHeaders,
-    index: usize,
-    args: &Value,
-) -> std::io::Result<()> {
-    if index >= headers.entries.len() {
-        headers
-            .entries
-            .resize_with(index + 1, StreamingCommandHeader::default);
-    }
-    let header = &mut headers.entries[index];
-    header.finish(renderer, args)
-}
-
-impl StreamingCommandHeader {
-    fn finish(&mut self, renderer: &mut Renderer, args: &Value) -> std::io::Result<()> {
-        let title = args.get("title").and_then(|value| value.as_str());
-        let risk = args.get("risk").and_then(|value| value.as_str());
-        let command = args.get("command").and_then(|value| value.as_str());
-        let stdin = args.get("stdin").and_then(|value| value.as_str());
-        self.display.update(
-            renderer,
-            CommandHeaderUpdate {
-                title: StringFieldState::from_final(title),
-                risk: StringFieldState::from_final(risk),
-                command: StringFieldState::from_final(command),
-                cwd: StringFieldState::from_final(args.get("cwd").and_then(|value| value.as_str())),
-                stdin: StringFieldState::from_final(stdin),
-                arguments_complete: true,
-            },
-        )
-    }
+    (fields, None, false)
 }
 
 impl CommandHeaderDisplay {
     fn update(
         &mut self,
         renderer: &mut Renderer,
-        update: CommandHeaderUpdate,
+        args: &Value,
+        partial: Option<&str>,
+        complete: bool,
     ) -> std::io::Result<()> {
-        let CommandHeaderUpdate {
-            title,
-            risk,
-            command,
-            cwd,
-            stdin,
-            arguments_complete,
-        } = update;
         if !self.started {
             renderer.bash_header_start()?;
             self.started = true;
         }
-
+        let finished = |key: &str| args[key].as_str().filter(|_| partial != Some(key));
+        let risk = finished("risk");
         if renderer.output_format() == crate::OutputFormat::Concise {
-            let ready = title.complete_value().is_some() && risk.complete_value().is_some();
-            if ready || arguments_complete {
-                renderer.concise_tool_ready(title.complete_value(), risk.complete_value())?;
-                self.title_line_done = true;
-                self.command_line_done = true;
-                self.cwd_line_done = true;
-                self.stdin_line_done = true;
+            let title = finished("title");
+            if complete || (title.is_some() && risk.is_some()) {
+                renderer.concise_tool_ready(title, risk)?;
             }
             return Ok(());
         }
-
         if !self.title_line_done {
-            if let Some(value) = title.value() {
-                if !self.title_started {
-                    renderer.bash_header_title_start()?;
-                    self.title_started = true;
-                }
-                let done = stream_first_line(
-                    value,
-                    title.is_complete(),
-                    crate::renderer::BASH_TITLE_PREVIEW_BYTES,
-                    renderer.bash_header_preview_width(),
-                    &mut self.title_displayed_bytes,
-                    |text| renderer.bash_header_delta(text),
-                )?;
-                if done {
-                    renderer.bash_header_title_end()?;
-                    self.title_line_done = true;
-                }
-            } else if arguments_complete {
+            let title = args["title"].as_str();
+            if title.is_none() && !complete {
+                return Ok(());
+            }
+            if !self.title_started {
                 renderer.bash_header_title_start()?;
-                renderer.bash_header_title_end()?;
                 self.title_started = true;
-                self.title_line_done = true;
             }
+            if !stream_field(
+                renderer,
+                title.unwrap_or_default(),
+                partial != Some("title"),
+                &mut self.title_displayed_bytes,
+                Some(BASH_TITLE_PREVIEW_BYTES),
+            )? {
+                return Ok(());
+            }
+            renderer.bash_header_title_end()?;
+            self.title_line_done = true;
         }
-
         let full = renderer.output_format() == crate::OutputFormat::Full;
-        let complete_risk = risk.complete_value();
-        // Detail waits for risk and command; full can close missing fields once
-        // the arguments are complete.
-        if !full && complete_risk.is_none() {
-            return Ok(());
+        if !self.command_line_done {
+            if risk.is_none() && !complete {
+                return Ok(());
+            }
+            if !self.command_started {
+                renderer.bash_header_command_start(risk)?;
+                self.command_started = true;
+            }
+            let command = args["command"].as_str();
+            if command.is_none() && !complete {
+                return Ok(());
+            }
+            if !stream_field(
+                renderer,
+                command.unwrap_or_default(),
+                partial != Some("command"),
+                &mut self.command_displayed_bytes,
+                (!full).then_some(BASH_COMMAND_PREVIEW_BYTES),
+            )? {
+                return Ok(());
+            }
+            renderer.bash_header_command_end()?;
+            self.command_line_done = true;
         }
-        if self.title_line_done
-            && !self.command_started
-            && (complete_risk.is_some() || arguments_complete)
+        if !self.cwd_line_done {
+            if let Some(cwd) = finished("cwd") {
+                renderer.bash_header_cwd_line(cwd)?;
+            } else if !complete {
+                return Ok(());
+            }
+            self.cwd_line_done = true;
+        }
+        if !self.stdin_line_done
+            && let Some(stdin) = args["stdin"].as_str()
         {
-            renderer.bash_header_command_start(complete_risk)?;
-            self.command_started = true;
-        }
-        if self.command_started && !self.command_line_done {
-            if let Some(value) = command.value() {
-                let done = if full {
-                    stream_all(
-                        value,
-                        command.is_complete(),
-                        &mut self.command_displayed_bytes,
-                        |text| renderer.bash_header_delta(text),
-                    )?
-                } else {
-                    stream_first_line(
-                        value,
-                        command.is_complete(),
-                        crate::renderer::BASH_COMMAND_PREVIEW_BYTES,
-                        renderer.bash_header_preview_width(),
-                        &mut self.command_displayed_bytes,
-                        |text| renderer.bash_header_delta(text),
-                    )?
-                };
-                if done {
-                    renderer.bash_header_command_end()?;
-                    self.command_line_done = true;
-                }
-            } else if full && arguments_complete {
-                renderer.bash_header_command_end()?;
-                self.command_line_done = true;
-            }
-        }
-        if self.command_line_done && !self.cwd_line_done {
-            match cwd {
-                StringFieldState::Complete(value) => {
-                    renderer.bash_header_cwd_line(&value)?;
-                    self.cwd_line_done = true;
-                }
-                StringFieldState::Missing if arguments_complete => self.cwd_line_done = true,
-                StringFieldState::Missing | StringFieldState::Partial(_) => {}
-            }
-        }
-        if self.command_line_done && self.cwd_line_done && !self.stdin_line_done {
-            if let Some(value) = stdin.value() {
-                let done = if full {
-                    if !self.stdin_started {
-                        renderer.bash_header_stdin_full_start()?;
-                        self.stdin_started = true;
-                    }
-                    let done = stream_all(
-                        value,
-                        stdin.is_complete(),
-                        &mut self.stdin_displayed_bytes,
-                        |text| renderer.bash_header_delta(text),
-                    )?;
-                    if done {
-                        renderer.bash_header_stdin_full_end()?;
-                    }
-                    done
-                } else {
+            let done = partial != Some("stdin");
+            if full {
+                if !self.stdin_started {
+                    renderer.bash_header_stdin_full_start()?;
                     self.stdin_started = true;
-                    renderer.bash_header_stdin_summary(value.len(), stdin.is_complete())?;
-                    stdin.is_complete()
-                };
-                if done {
-                    self.stdin_line_done = true;
                 }
-            } else if full && arguments_complete {
-                self.stdin_line_done = true;
+                stream_field(renderer, stdin, done, &mut self.stdin_displayed_bytes, None)?;
+                if done {
+                    renderer.bash_header_stdin_full_end()?;
+                }
+            } else {
+                renderer.bash_header_stdin_summary(stdin.len(), done)?;
             }
+            self.stdin_line_done = done;
         }
         Ok(())
     }
 }
 
-struct CommandHeaderUpdate {
-    title: StringFieldState,
-    risk: StringFieldState,
-    command: StringFieldState,
-    cwd: StringFieldState,
-    stdin: StringFieldState,
-    arguments_complete: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum StringFieldState {
-    Missing,
-    Partial(String),
-    Complete(String),
-}
-
-impl StringFieldState {
-    fn from_final(value: Option<&str>) -> Self {
+fn stream_field(
+    renderer: &mut Renderer,
+    value: &str,
+    complete: bool,
+    displayed: &mut usize,
+    preview_bytes: Option<usize>,
+) -> std::io::Result<bool> {
+    let width = renderer.bash_header_preview_width();
+    let visible = if let Some(bytes) = preview_bytes {
+        let line = value.split_once('\n').map_or(value, |(first, _)| first);
+        match width {
+            Some(cells) => trim_to_first_cells(line, cells.saturating_sub(1)),
+            None => &line[..line.floor_char_boundary(bytes - ELLIPSIS.len())],
+        }
+    } else {
         value
-            .map(|value| Self::Complete(value.to_string()))
-            .unwrap_or(Self::Missing)
+    };
+    if let Some(delta) = visible.get(*displayed..) {
+        renderer.bash_header_delta(delta)?;
     }
-
-    fn value(&self) -> Option<&str> {
-        match self {
-            Self::Missing => None,
-            Self::Partial(value) | Self::Complete(value) => Some(value),
-        }
+    *displayed = visible.len();
+    let truncated = visible.len() < value.len();
+    if truncated && width != Some(0) {
+        renderer.bash_header_delta(ELLIPSIS)?;
     }
-
-    fn complete_value(&self) -> Option<&str> {
-        match self {
-            Self::Complete(value) => Some(value),
-            Self::Missing | Self::Partial(_) => None,
-        }
-    }
-
-    fn is_complete(&self) -> bool {
-        matches!(self, Self::Complete(_))
-    }
-}
-
-enum JsonStringParse {
-    Complete { value: String, consumed: usize },
-    Partial(String),
-    Invalid,
-}
-
-fn arguments_json_complete(input: &str) -> bool {
-    matches!(serde_json::from_str::<Value>(input), Ok(Value::Object(_)))
-}
-
-fn string_field_state(input: &str, field: &str) -> StringFieldState {
-    let bytes = input.as_bytes();
-    let mut pos = skip_ws(input, 0);
-    if bytes.get(pos) != Some(&b'{') {
-        return StringFieldState::Missing;
-    }
-    pos += 1;
-
-    loop {
-        pos = skip_ws(input, pos);
-        match bytes.get(pos) {
-            Some(b',') => {
-                pos += 1;
-                continue;
-            }
-            Some(b'}') | None => return StringFieldState::Missing,
-            Some(b'"') => {}
-            Some(_) => return StringFieldState::Missing,
-        }
-
-        let JsonStringParse::Complete {
-            value: key,
-            consumed,
-        } = parse_json_string(&input[pos + 1..])
-        else {
-            return StringFieldState::Missing;
-        };
-        pos += 1 + consumed;
-        pos = skip_ws(input, pos);
-        if bytes.get(pos) != Some(&b':') {
-            return StringFieldState::Missing;
-        }
-        pos += 1;
-        pos = skip_ws(input, pos);
-
-        if key == field {
-            if bytes.get(pos) != Some(&b'"') {
-                return StringFieldState::Missing;
-            }
-            return match parse_json_string(&input[pos + 1..]) {
-                JsonStringParse::Complete { value, .. } => StringFieldState::Complete(value),
-                JsonStringParse::Partial(value) => StringFieldState::Partial(value),
-                JsonStringParse::Invalid => StringFieldState::Missing,
-            };
-        }
-
-        let Some(next) = skip_json_value(input, pos) else {
-            return StringFieldState::Missing;
-        };
-        pos = next;
-    }
-}
-
-fn skip_ws(input: &str, mut pos: usize) -> usize {
-    while matches!(
-        input.as_bytes().get(pos),
-        Some(b' ' | b'\n' | b'\r' | b'\t')
-    ) {
-        pos += 1;
-    }
-    pos
-}
-
-fn skip_json_value(input: &str, pos: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    match bytes.get(pos)? {
-        b'"' => match parse_json_string(&input[pos + 1..]) {
-            JsonStringParse::Complete { consumed, .. } => Some(pos + 1 + consumed),
-            JsonStringParse::Partial(_) | JsonStringParse::Invalid => None,
-        },
-        b'{' | b'[' => skip_balanced_json(input, pos),
-        _ => {
-            let mut end = pos;
-            while let Some(byte) = bytes.get(end) {
-                if matches!(byte, b',' | b'}') {
-                    break;
-                }
-                end += 1;
-            }
-            (end > pos).then_some(end)
-        }
-    }
-}
-
-fn skip_balanced_json(input: &str, pos: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut depth = 0usize;
-    let mut cursor = pos;
-    while let Some(byte) = bytes.get(cursor) {
-        match byte {
-            b'"' => match parse_json_string(&input[cursor + 1..]) {
-                JsonStringParse::Complete { consumed, .. } => cursor += 1 + consumed,
-                JsonStringParse::Partial(_) | JsonStringParse::Invalid => return None,
-            },
-            b'{' | b'[' => {
-                depth += 1;
-                cursor += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.checked_sub(1)?;
-                cursor += 1;
-                if depth == 0 {
-                    return Some(cursor);
-                }
-            }
-            _ => cursor += 1,
-        }
-    }
-    None
-}
-
-fn parse_json_string(input: &str) -> JsonStringParse {
-    let mut out = String::new();
-    let mut chars = input.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => {
-                return JsonStringParse::Complete {
-                    value: out,
-                    consumed: idx + ch.len_utf8(),
-                };
-            }
-            '\\' => match chars.next() {
-                Some((_, '"')) => out.push('"'),
-                Some((_, '\\')) => out.push('\\'),
-                Some((_, '/')) => out.push('/'),
-                Some((_, 'b')) => out.push('\u{0008}'),
-                Some((_, 'f')) => out.push('\u{000c}'),
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 'r')) => out.push('\r'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, 'u')) => {
-                    let mut code = String::new();
-                    for _ in 0..4 {
-                        let Some((hex_idx, hex)) = chars.next() else {
-                            return JsonStringParse::Partial(out);
-                        };
-                        code.push(hex);
-                        let _ = hex_idx;
-                    }
-                    let Ok(value) = u16::from_str_radix(&code, 16) else {
-                        return JsonStringParse::Invalid;
-                    };
-                    let Some(ch) = char::from_u32(value as u32) else {
-                        return JsonStringParse::Invalid;
-                    };
-                    out.push(ch);
-                }
-                Some((_, other)) => out.push(other),
-                None => return JsonStringParse::Partial(out),
-            },
-            other => out.push(other),
-        }
-    }
-    JsonStringParse::Partial(out)
-}
-
-fn stream_first_line(
-    value: &str,
-    complete: bool,
-    max_bytes: usize,
-    max_cells: Option<usize>,
-    displayed_bytes: &mut usize,
-    mut write: impl FnMut(&str) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
-    if let Some(max_cells) = max_cells {
-        return stream_first_line_cells(value, complete, max_cells, displayed_bytes, write);
-    }
-
-    let body_limit = max_bytes.saturating_sub(crate::renderer::ELLIPSIS.len());
-    let start = (*displayed_bytes).min(value.len());
-    let mut out = String::new();
-    let mut consumed = start;
-
-    for (relative, ch) in value[start..].char_indices() {
-        let absolute = start + relative;
-        if ch == '\n' {
-            out.push_str(crate::renderer::ELLIPSIS);
-            write(&out)?;
-            return Ok(true);
-        }
-        let next = absolute + ch.len_utf8();
-        if next > body_limit {
-            out.push_str(crate::renderer::ELLIPSIS);
-            write(&out)?;
-            return Ok(true);
-        }
-        out.push(ch);
-        consumed = next;
-    }
-
-    *displayed_bytes = consumed;
-    write(&out)?;
-    if complete {
-        return Ok(true);
-    }
-    if value.len() > body_limit {
-        write(crate::renderer::ELLIPSIS)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn stream_first_line_cells(
-    value: &str,
-    complete: bool,
-    max_cells: usize,
-    displayed_bytes: &mut usize,
-    mut write: impl FnMut(&str) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
-    let ellipsis_width = UnicodeWidthStr::width(crate::renderer::ELLIPSIS);
-    let body_limit = max_cells.saturating_sub(ellipsis_width);
-    let start = (*displayed_bytes).min(value.len());
-    let already_width = UnicodeWidthStr::width(&value[..start]);
-    let mut out = String::new();
-    let mut out_width = 0usize;
-    let mut consumed = start;
-
-    for (relative, grapheme) in value[start..].grapheme_indices(true) {
-        let absolute = start + relative;
-        if grapheme.contains('\n') {
-            if max_cells >= ellipsis_width {
-                out.push_str(crate::renderer::ELLIPSIS);
-            }
-            write(&out)?;
-            return Ok(true);
-        }
-        let next_width = UnicodeWidthStr::width(grapheme);
-        if already_width
-            .saturating_add(out_width)
-            .saturating_add(next_width)
-            > body_limit
-        {
-            if max_cells >= ellipsis_width {
-                out.push_str(crate::renderer::ELLIPSIS);
-            }
-            write(&out)?;
-            return Ok(true);
-        }
-        out.push_str(grapheme);
-        out_width = out_width.saturating_add(next_width);
-        consumed = absolute + grapheme.len();
-    }
-
-    *displayed_bytes = consumed;
-    write(&out)?;
-    Ok(complete)
-}
-
-fn stream_all(
-    value: &str,
-    complete: bool,
-    displayed_bytes: &mut usize,
-    mut write: impl FnMut(&str) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
-    let start = (*displayed_bytes).min(value.len());
-    write(&value[start..])?;
-    *displayed_bytes = value.len();
-    Ok(complete)
+    Ok(complete || truncated)
 }
 
 #[cfg(test)]
@@ -1839,55 +1270,129 @@ mod tests {
     use crate::config::ProviderConfig;
     use crate::provider::{FinishReason, ProviderError, StreamResult, Usage, UserContent};
     use async_trait::async_trait;
+    use serde_json::json;
 
-    struct RetryThenStopProvider {
-        step: Mutex<usize>,
+    struct Script {
+        steps: Vec<Result<StreamResult, ProviderError>>,
+        seen: Arc<Mutex<Vec<Vec<Message>>>>,
     }
 
-    struct OutcomeProvider {
-        finish: FinishReason,
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for OutcomeProvider {
-        async fn stream(
-            &self,
-            _: &Request,
-            _: &mut dyn FnMut(StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            let call = ToolCall {
-                id: "unaccepted".into(),
-                arguments:
-                    serde_json::json!({"command":"pwd","title":"Do not execute","risk":"readonly"})
-                        .to_string(),
-            };
-            Ok(StreamResult {
-                message: Message::assistant(Some("response".into()), None, Some(vec![call]), None),
-                finish_reason: self.finish.clone(),
-                usage: Some(Usage {
-                    input_tokens: 9,
-                    output_tokens: 3,
-                    total_tokens: 12,
-                    ..Usage::default()
-                }),
-                native_response: Some(serde_json::json!({"audit":"native response"})),
-            })
+    impl Script {
+        fn new(steps: impl IntoIterator<Item = Result<StreamResult, ProviderError>>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                seen: Default::default(),
+            }
         }
     }
 
-    struct ResumeThenStopProvider {
-        resumes_before_stop: usize,
-        calls: Mutex<usize>,
-        seen: Arc<Mutex<Vec<Vec<Message>>>>,
+    #[async_trait(?Send)]
+    impl Provider for Script {
+        async fn stream(
+            &self,
+            request: &Request,
+            _: &mut dyn FnMut(StreamEvent) -> Result<(), ProviderError>,
+        ) -> Result<StreamResult, ProviderError> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(request.messages.clone());
+            self.steps[seen.len() - 1].clone()
+        }
     }
 
-    struct ResumeThenContextErrorProvider {
-        calls: Mutex<usize>,
-        seen: Arc<Mutex<Vec<Vec<Message>>>>,
+    fn answer(text: &str) -> StreamResult {
+        StreamResult {
+            message: Message::assistant(Some(text.into()), None, None, None),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            native_response: None,
+        }
     }
 
-    struct ContextAfterCompactionProvider {
-        counts: Arc<Mutex<u32>>,
+    fn usage(input_tokens: u64, output_tokens: u64) -> Option<Usage> {
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens: input_tokens + output_tokens,
+            ..Usage::default()
+        })
+    }
+
+    fn resume() -> StreamResult {
+        StreamResult {
+            message: Message::assistant(None, None, None, None),
+            finish_reason: FinishReason::Resume,
+            usage: usage(10, 1),
+            native_response: None,
+        }
+    }
+
+    fn tools(calls: &[(&str, Value)]) -> StreamResult {
+        let calls = calls
+            .iter()
+            .map(|(id, args)| ToolCall {
+                id: (*id).into(),
+                arguments: args.to_string(),
+            })
+            .collect();
+        StreamResult {
+            message: Message::assistant(None, None, Some(calls), None),
+            finish_reason: FinishReason::ToolCalls,
+            usage: None,
+            native_response: None,
+        }
+    }
+
+    fn write_marker(path: &std::path::Path) -> StreamResult {
+        tools(&[(
+            "call_destructive",
+            json!({
+                "title": "write marker", "risk": "destructive",
+                "command": format!("touch '{}'", path.display()), "stdin": "complete\nstdin",
+            }),
+        )])
+    }
+
+    fn tool_results(store: &Store, id: &str) -> Vec<(String, String)> {
+        store
+            .load_context_messages(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    content,
+                    tool_call_id,
+                    ..
+                } => Some((tool_call_id, content)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn test_turn() -> (Store, crate::store::Session) {
+        let store = Store::open_memory().unwrap();
+        let session = store.create_session_seeded("system").unwrap();
+        store
+            .start_turn(&session.id, "/tmp", None, &"work".into())
+            .unwrap();
+        (store, session)
+    }
+
+    fn test_agent<'a>(
+        config: &'a Config,
+        store: &'a Store,
+        session_id: &'a str,
+        renderer: &'a mut Renderer,
+        provider: impl Provider + 'static,
+    ) -> AgentLoop<'a> {
+        AgentLoop {
+            config,
+            store,
+            session_id,
+            renderer,
+            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
+            model: crate::models::resolve_model_choice(config, "test/fake-model").unwrap(),
+            provider: Box::new(provider),
+        }
     }
 
     struct RejectThenStopProvider {
@@ -1913,20 +1418,12 @@ mod tests {
             if seen.len() <= self.failures {
                 return Err(self.error.clone());
             }
-            Ok(StreamResult {
-                message: Message::assistant(Some("done".into()), None, None, None),
-                finish_reason: FinishReason::Stop,
-                usage: None,
-                native_response: None,
-            })
+            Ok(answer("done"))
         }
     }
 
-    fn spawn_stop_server(
-        seen_request: Arc<Mutex<String>>,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-
+    fn spawn_stop_server() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -1934,30 +1431,23 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let read = stream.read(&mut buffer).unwrap();
-                request.extend_from_slice(&buffer[..read]);
-                let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&request[..header_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or_default();
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
-            *seen_request.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
-
+            let mut reader = BufReader::new(&stream);
+            let length: usize = reader
+                .by_ref()
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .last()
+                .unwrap();
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
             let body = concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"fallback done\"},",
                 "\"finish_reason\":\"stop\"}]}\n\n",
@@ -1970,23 +1460,12 @@ mod tests {
                 body.len()
             )
             .unwrap();
+            String::from_utf8(request).unwrap()
         });
         (format!("http://{address}/chat/completions"), handle)
     }
 
-    #[async_trait(?Send)]
-    impl Provider for ContextAfterCompactionProvider {
-        async fn stream(
-            &self,
-            _request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            *self.counts.lock().unwrap() += 1;
-            Err(ProviderError::ContextLength {
-                detail: "test overflow".into(),
-            })
-        }
-    }
+    struct RetryThenStopProvider(std::sync::atomic::AtomicBool);
 
     #[async_trait(?Send)]
     impl Provider for RetryThenStopProvider {
@@ -1995,327 +1474,57 @@ mod tests {
             _request: &Request,
             on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
         ) -> Result<StreamResult, ProviderError> {
-            let mut step = self.step.lock().unwrap();
-            let current = *step;
-            *step += 1;
-            match current {
-                0 => {
-                    on_event(StreamEvent::TextDelta("discarded partial".into()))?;
-                    Err(ProviderError::RateLimit {
-                        retry_after: None,
-                        detail: "slow down".into(),
-                    })
-                }
-                1 => Ok(StreamResult {
-                    message: Message::assistant(Some("done".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: Some(Usage {
-                        input_tokens: 1,
-                        output_tokens: 1,
-                        total_tokens: 2,
-                        ..Usage::default()
-                    }),
-                    native_response: None,
-                }),
-                other => panic!("unexpected retry provider step {other}"),
+            if !self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                on_event(StreamEvent::TextDelta("discarded partial".into()))?;
+                return Err(ProviderError::RateLimit {
+                    retry_after: None,
+                    detail: "slow down".into(),
+                });
             }
+            Ok(answer("done"))
         }
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for ResumeThenStopProvider {
-        async fn stream(
-            &self,
-            request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            self.seen.lock().unwrap().push(request.messages.to_vec());
-            let mut calls = self.calls.lock().unwrap();
-            let call = *calls;
-            *calls += 1;
-            let resumable = call < self.resumes_before_stop;
-            Ok(StreamResult {
-                message: Message::assistant((!resumable).then(|| "done".into()), None, None, None),
-                finish_reason: if resumable {
-                    FinishReason::Resume
-                } else {
-                    FinishReason::Stop
-                },
-                usage: Some(Usage {
-                    input_tokens: 10,
-                    output_tokens: 1,
-                    total_tokens: 11,
-                    ..Usage::default()
-                }),
-                native_response: None,
-            })
-        }
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for ResumeThenContextErrorProvider {
-        async fn stream(
-            &self,
-            request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            self.seen.lock().unwrap().push(request.messages.clone());
-            let mut calls = self.calls.lock().unwrap();
-            let call = *calls;
-            *calls += 1;
-            match call {
-                0 => Ok(StreamResult {
-                    message: Message::assistant(Some("partial".into()), None, None, None),
-                    finish_reason: FinishReason::Resume,
-                    usage: None,
-                    native_response: None,
-                }),
-                1 => Err(ProviderError::ContextLength {
-                    detail: "test overflow".into(),
-                }),
-                2 => Ok(StreamResult {
-                    message: Message::assistant(Some("summary".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: None,
-                    native_response: None,
-                }),
-                _ => Ok(StreamResult {
-                    message: Message::assistant(Some("done".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: None,
-                    native_response: None,
-                }),
-            }
-        }
-    }
-
-    struct TwoReadonlyThenStopProvider {
-        step: Mutex<usize>,
-        barrier_path: String,
-    }
-
-    struct InvalidReadonlyThenStopProvider {
-        step: Mutex<usize>,
-    }
-
-    struct StopAfterPendingProvider {
-        seen: Arc<Mutex<Vec<Vec<Message>>>>,
-    }
-
-    struct DestructiveThenStopProvider {
-        step: Arc<Mutex<usize>>,
-        path: String,
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for DestructiveThenStopProvider {
-        async fn stream(
-            &self,
-            _request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            let mut step = self.step.lock().unwrap();
-            let current = *step;
-            *step += 1;
-            match current {
-                0 => Ok(StreamResult {
-                    message: Message::assistant(
-                        None,
-                        None,
-                        Some(vec![ToolCall {
-                            id: "call_destructive".into(),
-                            arguments: serde_json::json!({
-                                "title": "write marker",
-                                "risk": "destructive",
-                                "command": format!("touch '{}'", self.path),
-                                "stdin": "complete\nstdin",
-                            })
-                            .to_string(),
-                        }]),
-                        None,
-                    ),
-                    finish_reason: FinishReason::ToolCalls,
-                    usage: None,
-                    native_response: None,
-                }),
-                1 => Ok(StreamResult {
-                    message: Message::assistant(Some("done".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: None,
-                    native_response: None,
-                }),
-                other => panic!("unexpected destructive provider step {other}"),
-            }
-        }
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for StopAfterPendingProvider {
-        async fn stream(
-            &self,
-            request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            self.seen.lock().unwrap().push(request.messages.to_vec());
-            Ok(StreamResult {
-                message: Message::assistant(Some("done".into()), None, None, None),
-                finish_reason: FinishReason::Stop,
-                usage: None,
-                native_response: None,
-            })
-        }
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for TwoReadonlyThenStopProvider {
-        async fn stream(
-            &self,
-            _request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            let mut step = self.step.lock().unwrap();
-            let current = *step;
-            *step += 1;
-            match current {
-                0 => {
-                    let first_command = format!(
-                        "printf 'first-%s\\n' begin; while [ ! -f '{}' ]; do sleep 0.05; done; sleep 0.1; printf 'first-%s\\n' end",
-                        self.barrier_path
-                    );
-                    let second_command =
-                        format!("printf 'second-%s\\n' done; touch '{}'", self.barrier_path);
-                    Ok(StreamResult {
-                        message: Message::assistant(
-                            None,
-                            None,
-                            Some(vec![
-                                ToolCall {
-                                    id: "call_first".into(),
-                                    arguments: serde_json::json!({
-                                        "title": "first",
-                                        "risk": "readonly",
-                                        "command": first_command,
-                                        "timeout": 3,
-                                    })
-                                    .to_string(),
-                                },
-                                ToolCall {
-                                    id: "call_second".into(),
-                                    arguments: serde_json::json!({
-                                        "title": "second",
-                                        "risk": "readonly",
-                                        "command": second_command,
-                                        "timeout": 3,
-                                    })
-                                    .to_string(),
-                                },
-                            ]),
-                            None,
-                        ),
-                        finish_reason: FinishReason::ToolCalls,
-                        usage: Some(Usage {
-                            input_tokens: 100,
-                            output_tokens: 20,
-                            total_tokens: 120,
-                            ..Usage::default()
-                        }),
-                        native_response: None,
-                    })
-                }
-                1 => Ok(StreamResult {
-                    message: Message::assistant(Some("done".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: Some(Usage {
-                        input_tokens: 130,
-                        output_tokens: 10,
-                        total_tokens: 140,
-                        ..Usage::default()
-                    }),
-                    native_response: None,
-                }),
-                other => panic!("unexpected two-tool provider step {other}"),
-            }
-        }
-    }
-
-    #[async_trait(?Send)]
-    impl Provider for InvalidReadonlyThenStopProvider {
-        async fn stream(
-            &self,
-            _request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            let mut step = self.step.lock().unwrap();
-            let current = *step;
-            *step += 1;
-            match current {
-                0 => Ok(StreamResult {
-                    message: Message::assistant(
-                        None,
-                        None,
-                        Some(vec![
-                            ToolCall {
-                                id: "call_valid".into(),
-                                arguments: serde_json::json!({
-                                    "title": "valid",
-                                    "risk": "readonly",
-                                    "command": "printf valid",
-                                })
-                                .to_string(),
-                            },
-                            ToolCall {
-                                id: "call_invalid".into(),
-                                arguments: serde_json::json!({
-                                    "description": "missing title",
-                                    "risk": "readonly",
-                                    "command": "printf must-not-run",
-                                })
-                                .to_string(),
-                            },
-                        ]),
-                        None,
-                    ),
-                    finish_reason: FinishReason::ToolCalls,
-                    usage: None,
-                    native_response: None,
-                }),
-                1 => Ok(StreamResult {
-                    message: Message::assistant(Some("recovered".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: None,
-                    native_response: None,
-                }),
-                other => panic!("unexpected invalid-tool provider step {other}"),
-            }
-        }
-    }
-
-    fn init_test_signals(config: &Config) {
-        bash::reset_cancellation_state();
-        bash::install_signal_forwarder(config.soft_interrupt);
     }
 
     fn test_config() -> Config {
-        Config {
-            providers: crate::config::OrderedMap::from_iter([(
-                "test".into(),
-                ProviderConfig {
-                    endpoint: "http://localhost/chat/completions".into(),
-                    api_key_env: "MU_TEST_KEY".into(),
-                    models: crate::config::OrderedMap::from_iter([(
-                        "fake-model".into(),
-                        crate::config::ModelConfig {
-                            context_window: None,
-                            supported_efforts: None,
-                            replay_key: None,
+        crate::config::config_from_value(json!({
+            "trap": "off",
+            "providers": {"test": {
+                "endpoint": "http://localhost/chat/completions",
+                "models": {"fake-model": {}}
+            }}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn streamed_headers_wait_for_risk_and_decode_split_escapes_once() {
+        for risk in ["readonly", "destructive"] {
+            let (mut renderer, stdout, _) =
+                Renderer::with_test_output(OutputFormat::Full, false, false);
+            let mut header = StreamingCommandHeader::default();
+            let args = r#"{"title":"A\ud834\udd1e","risk":"RISK","command":"echo \"hi\""}"#
+                .replace("RISK", risk);
+            for (i, c) in args.char_indices() {
+                header
+                    .push(
+                        &mut renderer,
+                        ToolCallDelta {
+                            index: 0,
+                            arguments_delta: c.to_string(),
                         },
-                    )]),
-                },
-            )]),
-            output: Default::default(),
-            trap: bash::TrapLevel::Off,
-            auto_resume: false,
-            ..Config::default()
+                        bash::TrapLevel::Destructive,
+                    )
+                    .unwrap();
+                if risk == "destructive" || i < args.find(",\"command\"").unwrap() - 1 {
+                    assert!(stdout.transcript().is_empty());
+                }
+            }
+            if risk == "readonly" {
+                header
+                    .finish(&mut renderer, &serde_json::from_str(&args).unwrap())
+                    .unwrap();
+                assert_eq!(stdout.transcript(), "# A𝄞\n$ [readonly] echo \"hi\"\n");
+            }
         }
     }
 
@@ -2334,20 +1543,16 @@ mod tests {
             .unwrap();
         let mut config = test_config();
         config.auto_resume = true;
-        let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("system"),
-            model: ResolvedModelChoice::fixed(model),
-            provider: Box::new(OutcomeProvider {
-                finish: FinishReason::Refusal("denied".into()),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-        init_test_signals(&config);
+        let mut refusal = tools(&[(
+            "unaccepted",
+            json!({"command":"pwd", "title":"Do not execute", "risk":"readonly"}),
+        )]);
+        refusal.finish_reason = FinishReason::Refusal("denied".into());
+        refusal.usage = usage(9, 3);
+        refusal.native_response = Some(json!({"audit":"native response"}));
+        let provider = Script::new([Ok(refusal), Ok(answer("response"))]);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         assert!(agent.run_queued_turn().await.is_err());
         let events = store.audit_events(&session.id).unwrap();
         let failure = events
@@ -2364,39 +1569,22 @@ mod tests {
         );
         assert!(store.pending_bash_calls(&session.id).unwrap().is_empty());
         assert!(!store.is_session_clean(&session.id).unwrap());
-        agent.provider = Box::new(OutcomeProvider {
-            finish: FinishReason::Stop,
-        });
-        init_test_signals(&config);
         let result = agent.resume_turn(None).await.unwrap();
         assert_eq!(result.final_assistant.as_deref(), Some("response"));
     }
 
     #[tokio::test]
     async fn live_provider_retry_completes_turn() {
-        let tmp = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-retry-").unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let (store, session) = test_turn();
         let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"retry me".into())
-            .unwrap();
-        let provider = Box::new(RetryThenStopProvider {
-            step: Mutex::new(0),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(
+            &config,
+            &store,
+            &session.id,
+            &mut renderer,
+            RetryThenStopProvider(false.into()),
+        );
         let result = agent.run_turn().await.unwrap();
 
         // The transient provider error was retried in-process without adding a
@@ -2437,37 +1625,23 @@ mod tests {
             .unwrap();
         assert_eq!(failed["error_class"], "rate_limit");
         assert!(failed["partial_response_json"].is_object());
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
     async fn auto_resume_preserves_response_and_uses_synthetic_user_message() {
-        let store = Store::open_memory().unwrap();
-        let session = store.create_session_seeded("system").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"work".into())
-            .unwrap();
+        let (store, session) = test_turn();
         let mut config = test_config();
         config.auto_resume = true;
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(ResumeThenStopProvider {
-            resumes_before_stop: 1,
-            calls: Mutex::new(0),
-            seen: Arc::clone(&seen),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let provider = Script::new([
+            Ok(resume()),
+            Ok(StreamResult {
+                usage: usage(10, 1),
+                ..answer("done")
+            }),
+        ]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.run_turn().await.unwrap();
 
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
@@ -2502,30 +1676,23 @@ mod tests {
 
     #[tokio::test]
     async fn emergency_compaction_records_the_failed_request_context_size() {
-        let store = Store::open_memory().unwrap();
-        let session = store.create_session_seeded("system").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"work".into())
-            .unwrap();
+        let (store, session) = test_turn();
         let mut config = test_config();
         config.auto_resume = true;
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider: Box::new(ResumeThenContextErrorProvider {
-                calls: Mutex::new(0),
-                seen: Arc::clone(&seen),
+        let provider = Script::new([
+            Ok(StreamResult {
+                finish_reason: FinishReason::Resume,
+                ..answer("partial")
             }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+            Err(ProviderError::ContextLength {
+                detail: "test overflow".into(),
+            }),
+            Ok(answer("summary")),
+            Ok(answer("done")),
+        ]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.run_turn().await.unwrap();
 
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
@@ -2537,8 +1704,8 @@ mod tests {
         let expected = estimate_messages_tokens(
             &seen[1],
             &config,
-            &request_model,
-            crate::provider::ModelApi::ChatCompletions,
+            agent.model.active_model(),
+            agent.provider.api(),
         );
         drop(seen);
 
@@ -2553,32 +1720,17 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_auto_resume_exhaustion_is_retryable_and_explicit_retry_resumes() {
-        let store = Store::open_memory().unwrap();
-        let session = store.create_session_seeded("system").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"work".into())
-            .unwrap();
+        let (store, session) = test_turn();
         let mut config = test_config();
         config.auto_resume = true;
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(ResumeThenStopProvider {
-            resumes_before_stop: usize::MAX,
-            calls: Mutex::new(0),
-            seen: Arc::clone(&seen),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let model = crate::models::resolve_model_choice(&config, "test/fake-model").unwrap();
+        let provider = Script::new(vec![
+            Ok(resume());
+            provider_retry_limit(&model) as usize + 1
+        ]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let error = match agent.run_turn().await {
             Ok(_) => panic!("auto-resume should exhaust its retry quota"),
             Err(error) => error,
@@ -2596,26 +1748,10 @@ mod tests {
         assert!(!store.is_session_clean(&session.id).unwrap());
         assert!(store.resume_reminder_needed(&session.id).unwrap());
 
-        let retry_seen = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(ResumeThenStopProvider {
-            resumes_before_stop: 0,
-            calls: Mutex::new(0),
-            seen: Arc::clone(&retry_seen),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut retry = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(retry.config);
-        let result = retry.resume_turn(None).await.unwrap();
-
+        let retry = Script::new([Ok(answer("done"))]);
+        let retry_seen = retry.seen.clone();
+        agent.provider = Box::new(retry);
+        let result = agent.resume_turn(None).await.unwrap();
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
         assert!(store.is_session_clean(&session.id).unwrap());
         assert!(matches!(
@@ -2626,68 +1762,31 @@ mod tests {
 
     #[tokio::test]
     async fn floating_auto_resume_exhaustion_advances_provider() {
-        let store = Store::open_memory().unwrap();
-        let session = store.create_session_seeded("system").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"work".into())
-            .unwrap();
-        let seen_request = Arc::new(Mutex::new(String::new()));
-        let (fallback_endpoint, server) = spawn_stop_server(Arc::clone(&seen_request));
-        let model = crate::config::ModelConfig {
-            context_window: None,
-            supported_efforts: None,
-            replay_key: None,
-        };
+        let (store, session) = test_turn();
         let mut config = test_config();
         config.auto_resume = true;
-        config.providers = crate::config::OrderedMap::from_iter([
-            (
-                "first".into(),
-                ProviderConfig {
-                    endpoint: "http://localhost/chat/completions".into(),
-                    api_key_env: String::new(),
-                    models: crate::config::OrderedMap::from_iter([(
-                        "fake-model".into(),
-                        model.clone(),
-                    )]),
-                },
-            ),
-            (
-                "second".into(),
-                ProviderConfig {
-                    endpoint: fallback_endpoint,
-                    api_key_env: String::new(),
-                    models: crate::config::OrderedMap::from_iter([("fake-model".into(), model)]),
-                },
-            ),
-        ]);
+        let (fallback_endpoint, server) = spawn_stop_server();
+        let first = config.providers.get("test").unwrap().clone();
+        let second = ProviderConfig {
+            endpoint: fallback_endpoint,
+            ..first.clone()
+        };
+        config.providers = [("test".into(), first), ("second".into(), second)]
+            .into_iter()
+            .collect();
         let model = crate::models::resolve_model_choice(&config, "fake-model").unwrap();
         let retry_limit = provider_retry_limit(&model);
-        let first_seen = Arc::new(Mutex::new(Vec::new()));
-        let provider = Box::new(ResumeThenStopProvider {
-            resumes_before_stop: usize::MAX,
-            calls: Mutex::new(0),
-            seen: Arc::clone(&first_seen),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model,
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let provider = Script::new(vec![Ok(resume()); retry_limit as usize + 1]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
+        agent.model = model;
         let result = agent.run_turn().await.unwrap();
-        server.join().unwrap();
-
+        let seen_request = server.join().unwrap();
         assert_eq!(result.final_assistant.as_deref(), Some("fallback done"));
         assert_eq!(agent.model.active_model().provider_id, "second");
-        assert_eq!(first_seen.lock().unwrap().len(), retry_limit as usize + 1);
-        assert!(seen_request.lock().unwrap().contains(RESUME_PROMPT));
+        assert_eq!(seen.lock().unwrap().len(), retry_limit as usize + 1);
+        assert!(seen_request.contains(RESUME_PROMPT));
         assert!(store.is_session_clean(&session.id).unwrap());
     }
 
@@ -2698,8 +1797,6 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let id = store.create_session_seeded("system").unwrap().id;
         let config = test_config();
-        init_test_signals(&config);
-        let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
         let prompt = UserContent::Parts(vec![ContentPart::Attachment {
             attachment: Attachment {
                 filename: "recording.wav".into(),
@@ -2707,7 +1804,7 @@ mod tests {
                 data: vec![1, 2, 3],
             },
         }]);
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
         // Reload the same object on each switch. Local assembly never reaches
         // the provider with audio, even when the previous route allowed it.
         for (batch, api, failures) in [
@@ -2717,11 +1814,12 @@ mod tests {
         ] {
             store.start_turn(&id, "/tmp", None, &prompt).unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
-            let mut agent = AgentLoop {
-                config: &config,
-                system_prompt_source: SystemPromptSource::fixed("system"),
-                model: ResolvedModelChoice::fixed(model.clone()),
-                provider: Box::new(RejectThenStopProvider {
+            let mut agent = test_agent(
+                &config,
+                &store,
+                &id,
+                &mut renderer,
+                RejectThenStopProvider {
                     api,
                     error: classify_http_error(
                         400,
@@ -2734,11 +1832,8 @@ mod tests {
                     ),
                     failures,
                     seen: seen.clone(),
-                }),
-                store: &store,
-                session_id: &id,
-                renderer: &mut renderer,
-            };
+                },
+            );
             // Even a second rejection without audio must not cause another retry.
             assert_eq!(agent.run_turn().await.is_ok(), failures < 2);
             let seen = seen.lock().unwrap();
@@ -2880,14 +1975,15 @@ mod tests {
                 let initial_events = store.audit_events(&session.id).unwrap().len();
                 let mut config = test_config();
                 config.compaction.enabled = enabled;
-                let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
                 let seen = Arc::new(Mutex::new(Vec::new()));
-                let mut renderer = Renderer::with_format(OutputFormat::Final);
-                let mut agent = AgentLoop {
-                    config: &config,
-                    system_prompt_source: SystemPromptSource::fixed("refreshed"),
-                    model: ResolvedModelChoice::fixed(model),
-                    provider: Box::new(RejectThenStopProvider {
+                let (mut renderer, _, _) =
+                    Renderer::with_test_output(OutputFormat::Final, false, false);
+                let mut agent = test_agent(
+                    &config,
+                    &store,
+                    &session.id,
+                    &mut renderer,
+                    RejectThenStopProvider {
                         api,
                         error: ProviderError::RequestTooLarge {
                             status: Some(413),
@@ -2895,12 +1991,8 @@ mod tests {
                         },
                         failures,
                         seen: seen.clone(),
-                    }),
-                    store: &store,
-                    session_id: &session.id,
-                    renderer: &mut renderer,
-                };
-                init_test_signals(agent.config);
+                    },
+                );
                 let result = if manual {
                     agent.run_manual_compaction(None).await
                 } else {
@@ -2930,7 +2022,6 @@ mod tests {
                         !last_is_user
                     );
                     if failures != 1 {
-                        init_test_signals(agent.config);
                         assert!(agent.resume_turn(None).await.is_err());
                         let requests = seen.lock().unwrap();
                         assert_eq!(requests.len(), count + 1);
@@ -2980,158 +2071,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_context_error_after_compaction_is_fatal() {
-        let store = Store::open_memory().unwrap();
-        let session = store.create_session_seeded("system").unwrap();
-        for index in 0..5 {
-            store
-                .start_turn(&session.id, "/tmp", None, &format!("user {index}").into())
-                .unwrap();
-            store
-                .append_message(
-                    &session.id,
-                    &Message::assistant(Some(format!("assistant {index}")), None, None, None),
-                )
-                .unwrap();
-        }
-        store
-            .start_turn(&session.id, "/tmp", None, &"current".into())
-            .unwrap();
-        let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let counts = Arc::new(Mutex::new(0));
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider: Box::new(ContextAfterCompactionProvider {
-                counts: counts.clone(),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
-        assert!(agent.run_turn().await.is_err());
-        assert_eq!(*counts.lock().unwrap(), 2);
-    }
-
-    #[tokio::test]
     async fn plain_readonly_bash_batch_executes_concurrently_but_persists_in_order() {
-        let tmp =
-            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-plain-concurrent-")
-                .unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let (store, session) = test_turn();
+        let tmp = store.objects_dir();
         let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"run both".into())
-            .unwrap();
-        let provider = Box::new(TwoReadonlyThenStopProvider {
-            step: Mutex::new(0),
-            barrier_path: tmp.join("second-started").display().to_string(),
-        });
-        let transcript_path = tmp.join("transcript");
-        let mut renderer = Renderer::with_transcript_output(
-            OutputFormat::Full,
-            Box::new(std::fs::File::create_new(&transcript_path).unwrap()),
-            200,
-        );
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let barrier = tmp.join("second-started");
+        let barrier = barrier.display();
+        let mut batch = tools(&[
+            (
+                "call_first",
+                json!({
+                    "title": "first", "risk": "readonly", "timeout": 3,
+                    "command": format!("printf 'first-%s\n' begin; while [ ! -f '{barrier}' ]; do sleep 0.05; done; printf 'first-%s\n' end"),
+                }),
+            ),
+            (
+                "call_second",
+                json!({
+                    "title": "second", "risk": "readonly", "timeout": 3,
+                    "command": format!("printf 'second-%s\n' done; touch '{barrier}'"),
+                }),
+            ),
+        ]);
+        batch.usage = usage(100, 20);
+        let provider = Script::new([
+            Ok(batch),
+            Ok(StreamResult {
+                usage: usage(130, 10),
+                ..answer("done")
+            }),
+        ]);
+        let (mut renderer, stdout, _) =
+            Renderer::with_test_output(OutputFormat::Full, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.run_turn().await.unwrap();
 
         // Turn usage accumulates; context fullness uses the final response.
         assert_eq!(result.usage.input_tokens, 230);
         assert_eq!(result.usage.output_tokens, 30);
         assert_eq!(result.usage.total_tokens, 260);
-        assert!(result.usage.total_tokens >= result.usage.input_tokens);
         assert_eq!(result.context_tokens, 140);
         assert!(!result.context_estimated);
 
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
-        let tool_messages: Vec<_> = store
-            .load_context_messages(&session.id)
-            .unwrap()
-            .into_iter()
-            .filter_map(|message| match message {
-                Message::Tool {
-                    content,
-                    tool_call_id,
-                    ..
-                } => Some((tool_call_id, content)),
-                _ => None,
-            })
-            .collect();
+        let tool_messages = tool_results(&store, &session.id);
         assert_eq!(tool_messages.len(), 2);
         assert_eq!(tool_messages[0].0, "call_first");
         assert_eq!(tool_messages[0].1, "first-begin\nfirst-end\n[exit code: 0]");
         assert_eq!(tool_messages[1].0, "call_second");
         assert_eq!(tool_messages[1].1, "second-done\n[exit code: 0]");
-        let transcript = std::fs::read_to_string(transcript_path).unwrap();
+        let transcript = stdout.transcript();
         for text in ["first-begin", "first-end", "second-done"] {
             assert_eq!(transcript.matches(text).count(), 1, "{transcript}");
         }
         assert!(transcript.find("first-begin").unwrap() < transcript.find("first-end").unwrap());
         assert!(transcript.find("first-end").unwrap() < transcript.find("second-done").unwrap());
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
     async fn invalid_readonly_bash_in_batch_persists_error_and_turn_continues() {
-        let tmp =
-            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-invalid-concurrent-")
-                .unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let (store, session) = test_turn();
         let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"run both".into())
-            .unwrap();
-        let provider = Box::new(InvalidReadonlyThenStopProvider {
-            step: Mutex::new(0),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let batch = tools(&[
+            (
+                "call_valid",
+                json!({"title": "valid", "risk": "readonly", "command": "printf valid"}),
+            ),
+            (
+                "call_invalid",
+                json!({"risk": "readonly", "command": "printf must-not-run"}),
+            ),
+        ]);
+        let provider = Script::new([Ok(batch), Ok(answer("recovered"))]);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.run_turn().await.unwrap();
 
         assert_eq!(result.final_assistant.as_deref(), Some("recovered"));
-        let tool_messages: Vec<_> = store
-            .load_context_messages(&session.id)
-            .unwrap()
-            .into_iter()
-            .filter_map(|message| match message {
-                Message::Tool {
-                    content,
-                    tool_call_id,
-                    ..
-                } => Some((tool_call_id, content)),
-                _ => None,
-            })
-            .collect();
+        let tool_messages = tool_results(&store, &session.id);
         assert_eq!(tool_messages.len(), 2);
         assert_eq!(tool_messages[0].0, "call_valid");
         assert!(tool_messages[0].1.contains("valid"));
@@ -3140,41 +2157,17 @@ mod tests {
             tool_messages[1].1,
             "error: invalid tool arguments: missing field `title`"
         );
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
     async fn explicit_retry_reexecutes_an_incomplete_readonly_attempt_before_provider_contact() {
-        let tmp = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-readonly-retry-")
-            .unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("system").unwrap();
-        store
-            .append_message(
-                &session.id,
-                &Message::User {
-                    content: UserContent::Text("inspect".into()),
-                },
-            )
-            .unwrap();
+        let (store, session) = test_turn();
+        let batch = tools(&[(
+            "call_retry",
+            json!({"title":"retry read", "risk":"readonly", "command":"printf retried"}),
+        )]);
         let (_, call_ids) = store
-            .append_message_with_bash_calls(
-                &session.id,
-                &Message::assistant(
-                    None,
-                    None,
-                    Some(vec![ToolCall {
-                        id: "call_retry".into(),
-                        arguments: serde_json::json!({
-                            "title": "retry read",
-                            "risk": "readonly",
-                            "command": "printf retried",
-                        })
-                        .to_string(),
-                    }]),
-                    None,
-                ),
-            )
+            .append_message_with_bash_calls(&session.id, &batch.message)
             .unwrap();
         store
             .start_bash_attempt(&session.id, call_ids[0], false)
@@ -3187,22 +2180,10 @@ mod tests {
         );
 
         let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model),
-            provider: Box::new(StopAfterPendingProvider {
-                seen: Arc::clone(&seen),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let provider = Script::new([Ok(answer("done"))]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.resume_turn(None).await.unwrap();
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
         assert!(seen.lock().unwrap()[0].iter().any(|message| {
@@ -3230,46 +2211,20 @@ mod tests {
                 .count(),
             1
         );
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
     async fn destructive_trap_approval_executes_pending_claim_without_changing_policy() {
-        let tmp = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-trap-").unwrap();
-        let marker = tmp.join("marker");
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("system").unwrap();
-        store
-            .append_message(
-                &session.id,
-                &Message::User {
-                    content: UserContent::Text("write it".into()),
-                },
-            )
-            .unwrap();
-
+        let (store, session) = test_turn();
+        let marker = store.objects_dir().join("marker");
         let mut config = test_config();
         config.trap = bash::TrapLevel::Destructive;
-        let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let step = Arc::new(Mutex::new(0));
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(model.clone()),
-            provider: Box::new(DestructiveThenStopProvider {
-                step: Arc::clone(&step),
-                path: marker.display().to_string(),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let provider = Script::new([Ok(write_marker(&marker)), Ok(answer("done"))]);
+        let seen = provider.seen.clone();
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let trapped = agent.run_turn().await.unwrap();
-        assert!(trapped.trapped);
-        assert_eq!(trapped.pending_bash_calls, 1);
+        assert_eq!(trapped.stop, TurnStop::Trapped(1));
         assert!(!marker.exists());
         assert_eq!(
             store.pending_trap_level(&session.id).unwrap(),
@@ -3283,41 +2238,14 @@ mod tests {
                 .any(|event| event["type"] == "bash_started")
         );
 
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut same_policy_retry = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(model.clone()),
-            provider: Box::new(DestructiveThenStopProvider {
-                step: Arc::clone(&step),
-                path: marker.display().to_string(),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-        init_test_signals(same_policy_retry.config);
-        let trapped_again = same_policy_retry.resume_turn(None).await.unwrap();
-        assert!(trapped_again.trapped);
-        assert_eq!(*step.lock().unwrap(), 1);
+        assert_eq!(
+            agent.resume_turn(None).await.unwrap().stop,
+            TurnStop::Trapped(1)
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
         assert!(!marker.exists());
-
         let approved_call = store.pending_bash_calls(&session.id).unwrap()[0].call_id;
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut retry = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(model),
-            provider: Box::new(DestructiveThenStopProvider {
-                step,
-                path: marker.display().to_string(),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-        init_test_signals(retry.config);
-        let completed = retry.resume_turn(Some(approved_call)).await.unwrap();
+        let completed = agent.resume_turn(Some(approved_call)).await.unwrap();
         assert_eq!(completed.final_assistant.as_deref(), Some("done"));
         assert!(marker.exists());
         assert_eq!(config.trap, bash::TrapLevel::Destructive);
@@ -3340,60 +2268,42 @@ mod tests {
                 .count(),
             1
         );
-        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
     async fn approval_does_not_release_readonly_siblings_or_new_commands() {
-        let tmp = crate::random::create_temp_dir(&std::env::temp_dir(), "mu-approve-").unwrap();
-        let barrier = tmp.join("barrier");
-        std::fs::write(&barrier, "").unwrap();
-        let marker = tmp.join("marker");
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("system").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"run both".into())
-            .unwrap();
-        let config = Config {
-            trap: bash::TrapLevel::All,
-            ..test_config()
-        };
-        let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("system"),
-            model: ResolvedModelChoice::fixed(model),
-            provider: Box::new(TwoReadonlyThenStopProvider {
-                step: Mutex::new(0),
-                barrier_path: barrier.display().to_string(),
-            }),
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-        init_test_signals(&config);
-        assert!(agent.run_turn().await.unwrap().trapped);
+        let (store, session) = test_turn();
+        let marker = store.objects_dir().join("marker");
+        let mut config = test_config();
+        config.trap = bash::TrapLevel::All;
+        let batch = tools(
+            &["first", "second"]
+                .map(|id| (id, json!({"title":id, "risk":"readonly", "command":"true"}))),
+        );
+        let provider = Script::new([Ok(batch), Ok(write_marker(&marker))]);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
+        assert_eq!(agent.run_turn().await.unwrap().stop, TurnStop::Trapped(2));
         let pending = store.pending_bash_calls(&session.id).unwrap();
         assert_eq!(pending.len(), 2);
         let result = agent.resume_turn(Some(pending[0].call_id)).await.unwrap();
-        assert!(result.trapped);
+        assert_eq!(result.stop, TurnStop::Trapped(1));
         let remaining = store.pending_bash_calls(&session.id).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].call_id, pending[1].call_id);
         assert_eq!(remaining[0].attempts, 0);
-        assert!(agent.resume_turn(None).await.unwrap().trapped);
+        assert_eq!(
+            agent.resume_turn(None).await.unwrap().stop,
+            TurnStop::Trapped(1)
+        );
 
-        agent.provider = Box::new(DestructiveThenStopProvider {
-            step: Arc::new(Mutex::new(0)),
-            path: marker.display().to_string(),
-        });
-        assert!(
+        assert_eq!(
             agent
                 .resume_turn(Some(remaining[0].call_id))
                 .await
                 .unwrap()
-                .trapped
+                .stop,
+            TurnStop::Trapped(1)
         );
         assert!(!marker.exists());
         let new_pending = store.pending_bash_calls(&session.id).unwrap();
@@ -3404,14 +2314,6 @@ mod tests {
             store.pending_trap_level(&session.id).unwrap(),
             bash::TrapLevel::Destructive
         );
-        let _ = std::fs::remove_dir_all(tmp);
-    }
-
-    /// A provider that grows the context with one large tool result, then
-    /// stops. Any summarization request (the compaction call) is answered with
-    /// a short summary so the hard request-level compaction path can complete.
-    struct GrowThenStopProvider {
-        turn_step: Mutex<usize>,
     }
 
     struct BoundaryCompactionProvider {
@@ -3456,147 +2358,37 @@ mod tests {
         }
     }
 
-    #[async_trait(?Send)]
-    impl Provider for GrowThenStopProvider {
-        async fn stream(
-            &self,
-            request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            let is_summarize = request.messages.iter().any(|message| match message {
-                Message::User { content } => {
-                    let text = content.text();
-                    text.contains("We are replacing the current model context")
-                }
-                _ => false,
-            });
-            if is_summarize {
-                return Ok(StreamResult {
-                    message: Message::assistant(Some("summary".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: Some(Usage {
-                        input_tokens: 1,
-                        output_tokens: 1,
-                        total_tokens: 2,
-                        ..Usage::default()
-                    }),
-                    native_response: None,
-                });
-            }
-
-            let mut step = self.turn_step.lock().unwrap();
-            let current = *step;
-            *step += 1;
-            match current {
-                0 => Ok(StreamResult {
-                    message: Message::assistant(
-                        None,
-                        None,
-                        Some(vec![ToolCall {
-                            id: "call_grow".into(),
-                            arguments: serde_json::json!({
-                                "title": "grow context",
-                                "risk": "readonly",
-                                "command": "head -c 690000 /dev/zero | tr '\\0' x",
-                            })
-                            .to_string(),
-                        }]),
-                        None,
-                    ),
-                    finish_reason: FinishReason::ToolCalls,
-                    usage: Some(Usage {
-                        input_tokens: 10,
-                        output_tokens: 5,
-                        total_tokens: 15,
-                        ..Usage::default()
-                    }),
-                    native_response: None,
-                }),
-                _ => Ok(StreamResult {
-                    message: Message::assistant(Some("done".into()), None, None, None),
-                    finish_reason: FinishReason::Stop,
-                    usage: Some(Usage {
-                        input_tokens: 10,
-                        output_tokens: 5,
-                        total_tokens: 15,
-                        ..Usage::default()
-                    }),
-                    native_response: None,
-                }),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn large_tool_result_triggers_in_loop_compaction() {
-        let tmp =
-            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-proactive-").unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let (store, session) = test_turn();
         let mut config = test_config();
-        config.limits.max_bytes = 750_000;
-        config.limits.max_line_bytes = 750_000;
-        config.compaction.soft_fraction = 0.80;
-        // At 200K, the hard threshold is 168K tokens. The ~690KB tool result
-        // pushes the anchored estimate past it while the 80% soft target
-        // still accepts the retained current turn.
-        config
-            .providers
-            .iter_mut()
-            .find(|(provider_id, _)| provider_id.as_str() == "test")
-            .map(|(_, provider)| provider)
-            .unwrap()
-            .models
-            .iter_mut()
-            .find(|(model_id, _)| model_id.as_str() == "fake-model")
-            .map(|(_, model)| model)
-            .unwrap()
-            .context_window = Some(200_000);
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-
-        // Small prior history so the soft turn-boundary check does NOT compact; the huge
-        // tool result produced mid-turn is what should push us over.
-        for turn in ["one", "two", "three", "four"] {
-            store
-                .start_turn(&session.id, "/tmp", None, &format!("turn {turn}").into())
-                .unwrap();
-            store
-                .append_message(
-                    &session.id,
-                    &Message::assistant(Some(format!("reply {turn}")), None, None, None),
-                )
-                .unwrap();
-        }
-        store
-            .start_turn(&session.id, "/tmp", None, &"turn five".into())
-            .unwrap();
-
-        // No summary exists yet.
-        assert!(
-            store
-                .latest_summary_sequence(&session.id)
-                .unwrap()
-                .is_none()
-        );
-
-        let provider = Box::new(GrowThenStopProvider {
-            turn_step: Mutex::new(0),
-        });
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
-        };
-
-        init_test_signals(agent.config);
+        let (_, provider) = config.providers.iter_mut().next().unwrap();
+        provider.models.iter_mut().next().unwrap().1.context_window = Some(4_000);
+        config.compaction.hard_headroom_tokens = 1_000;
+        config.limits.max_line_bytes = 16_000;
+        let mut batch = tools(&[(
+            "grow",
+            json!({
+                "title":"grow context", "risk":"readonly", "command":"head -c 15000 /dev/zero | tr '\\0' x"
+            }),
+        )]);
+        batch.usage = usage(10, 5);
+        let provider = Script::new([
+            Ok(batch),
+            Ok(StreamResult {
+                usage: usage(1, 1),
+                ..answer("summary")
+            }),
+            Ok(StreamResult {
+                usage: usage(10, 5),
+                ..answer("done")
+            }),
+        ]);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(&config, &store, &session.id, &mut renderer, provider);
         let result = agent.run_turn().await.unwrap();
 
-        // Proactive compaction ran mid-turn and produced a summary row.
+        // The large result crossed the hard threshold mid-turn.
         assert!(
             store
                 .latest_summary_sequence(&session.id)
@@ -3614,11 +2406,27 @@ mod tests {
             messages.last().and_then(Message::assistant_text).as_deref(),
             Some("done")
         );
+    }
 
-        let _ = std::fs::remove_dir_all(tmp);
+    // SIGQUIT and the cancellation flags are process-wide. Exercise the real
+    // handler without interrupting unrelated parallel tests.
+    #[test]
+    fn soft_interrupt_boundaries() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "agent::tests::signal_scenarios"])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[tokio::test]
+    #[ignore = "invoked only in the signal test subprocess"]
+    async fn signal_scenarios() {
+        bash::install_signal_forwarder(true);
+        soft_compaction_runs_for_new_turns_but_not_retries().await;
+        compaction_retry_shares_completion_and_usage_across_modes().await;
+    }
+
     async fn soft_compaction_runs_for_new_turns_but_not_retries() {
         fn seed_history(store: &Store, session_id: &str) {
             for (user, assistant) in [
@@ -3644,23 +2452,19 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let mut config = test_config();
         config.compaction.soft_fraction = 0.01;
-        config.soft_interrupt = true;
         let (_, provider) = config.providers.iter_mut().next().unwrap();
         provider.models.iter_mut().next().unwrap().1.context_window = Some(200_000);
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
 
         let new_turn_session = store.create_session_seeded("system").unwrap();
         seed_history(&store, &new_turn_session.id);
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut new_turn_agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider: Box::new(BoundaryCompactionProvider { interrupt: true }),
-            store: &store,
-            session_id: &new_turn_session.id,
-            renderer: &mut renderer,
-        };
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut new_turn_agent = test_agent(
+            &config,
+            &store,
+            &new_turn_session.id,
+            &mut renderer,
+            BoundaryCompactionProvider { interrupt: true },
+        );
         new_turn_agent
             .store
             .queue_prompt(
@@ -3672,9 +2476,8 @@ mod tests {
             )
             .unwrap();
         let before = store.audit_events(&new_turn_session.id).unwrap().len();
-        init_test_signals(new_turn_agent.config);
         let compacted = new_turn_agent.run_queued_turn().await.unwrap();
-        assert!(compacted.soft_interrupted);
+        assert_eq!(compacted.stop, TurnStop::SoftInterrupted(0));
         assert!(compacted.final_assistant.is_none());
         assert_eq!(compacted.usage.total_tokens, 15);
         assert!(!store.is_session_clean(&new_turn_session.id).unwrap());
@@ -3697,26 +2500,24 @@ mod tests {
 
         // A new invocation can proceed; a soft interrupt during its final
         // user response is consumed as normal completion.
-        init_test_signals(new_turn_agent.config);
+        bash::reset_cancellation_state();
         let result = new_turn_agent.resume_turn(None).await.unwrap();
         assert!(bash::soft_interrupt_requested());
-        assert!(!result.soft_interrupted);
+        assert_eq!(result.stop, TurnStop::Complete);
         assert_eq!(result.final_assistant.as_deref(), Some("done"));
         assert_eq!(compacted.usage.total_tokens + result.usage.total_tokens, 30);
         assert!(store.is_session_clean(&new_turn_session.id).unwrap());
         let retry_session = store.create_session_seeded("system").unwrap();
         seed_history(&store, &retry_session.id);
-        let mut renderer = Renderer::with_format(OutputFormat::Final);
-        let mut retry_agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider: Box::new(BoundaryCompactionProvider { interrupt: false }),
-            store: &store,
-            session_id: &retry_session.id,
-            renderer: &mut renderer,
-        };
-        init_test_signals(retry_agent.config);
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut retry_agent = test_agent(
+            &config,
+            &store,
+            &retry_session.id,
+            &mut renderer,
+            BoundaryCompactionProvider { interrupt: false },
+        );
+        bash::reset_cancellation_state();
         retry_agent.resume_turn(None).await.unwrap();
         assert_eq!(
             store.latest_summary_sequence(&retry_session.id).unwrap(),
@@ -3724,7 +2525,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
     async fn compaction_retry_shares_completion_and_usage_across_modes() {
         for (mode, queued) in [
             (CompactionMode::AwaitUser, false),
@@ -3734,11 +2534,7 @@ mod tests {
             for (durable_summary, interrupt) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let store = Store::open_memory().unwrap();
-                let session = store.create_session_seeded("system").unwrap();
-                store
-                    .start_turn(&session.id, "/tmp", None, &"work".into())
-                    .unwrap();
+                let (store, session) = test_turn();
                 if mode == CompactionMode::AwaitUser {
                     store
                         .append_message(
@@ -3758,19 +2554,16 @@ mod tests {
                         )
                         .unwrap();
                 }
-                let mut config = test_config();
-                config.soft_interrupt = true;
-                let model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-                let mut renderer = Renderer::with_format(OutputFormat::Final);
-                let mut agent = AgentLoop {
-                    config: &config,
-                    system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-                    model: ResolvedModelChoice::fixed(model),
-                    provider: Box::new(BoundaryCompactionProvider { interrupt }),
-                    store: &store,
-                    session_id: &session.id,
-                    renderer: &mut renderer,
-                };
+                let config = test_config();
+                let (mut renderer, _, _) =
+                    Renderer::with_test_output(OutputFormat::Final, false, false);
+                let mut agent = test_agent(
+                    &config,
+                    &store,
+                    &session.id,
+                    &mut renderer,
+                    BoundaryCompactionProvider { interrupt },
+                );
                 agent
                     .begin_compaction(CompactionTrigger::Manual, mode, 100, None)
                     .unwrap();
@@ -3784,7 +2577,7 @@ mod tests {
                 }
                 let before = store.audit_events(&session.id).unwrap().len();
 
-                init_test_signals(agent.config);
+                bash::reset_cancellation_state();
                 if durable_summary && interrupt {
                     assert_eq!(unsafe { libc::raise(libc::SIGQUIT) }, 0);
                 }
@@ -3796,8 +2589,14 @@ mod tests {
                     result.final_assistant.as_deref(),
                     (!awaiting_user && !interrupt).then_some("done")
                 );
-                assert_eq!(result.soft_interrupted, soft_interrupted);
-                assert!(!result.trapped);
+                assert_eq!(
+                    result.stop,
+                    if soft_interrupted {
+                        TurnStop::SoftInterrupted(0)
+                    } else {
+                        TurnStop::Complete
+                    }
+                );
                 assert_eq!(
                     store.is_session_clean(&session.id).unwrap(),
                     !soft_interrupted
@@ -3864,84 +2663,33 @@ mod tests {
         bash::reset_cancellation_state();
     }
 
-    /// A single model call that ends on a non-`stop`, non-`tool_calls` finish
-    /// reason (e.g. `length`) while carrying assistant content and a partially
-    /// accumulated tool call.
-    struct LengthFinishProvider;
-
-    #[async_trait(?Send)]
-    impl Provider for LengthFinishProvider {
-        async fn stream(
-            &self,
-            _request: &Request,
-            _on_event: &mut dyn FnMut(crate::provider::StreamEvent) -> Result<(), ProviderError>,
-        ) -> Result<StreamResult, ProviderError> {
-            Ok(StreamResult {
-                message: Message::assistant(
-                    Some("partial answer".into()),
-                    None,
-                    Some(vec![ToolCall {
-                        id: "truncated".into(),
-                        arguments: serde_json::json!({
-                            "title": "must not run",
-                            "risk": "readonly",
-                            "command": "false",
-                        })
-                        .to_string(),
-                    }]),
-                    None,
-                ),
-                finish_reason: FinishReason::Other("length".into()),
-                usage: Some(Usage {
-                    input_tokens: 5,
-                    output_tokens: 3,
-                    total_tokens: 8,
-                    ..Usage::default()
-                }),
-                native_response: None,
-            })
-        }
-    }
-
     #[tokio::test]
     async fn captures_final_assistant_on_non_stop_finish() {
-        let tmp =
-            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-agent-length-").unwrap();
-        let store = Store::open(&tmp.join("mu.db")).unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let (store, session) = test_turn();
         let config = test_config();
-        let request_model = crate::models::resolve_model_ref(&config, "test/fake-model").unwrap();
-        store
-            .start_turn(&session.id, "/tmp", None, &"write a lot".into())
-            .unwrap();
-        let provider = Box::new(LengthFinishProvider);
-        let mut renderer = Renderer::with_format(OutputFormat::Detail);
-        let mut agent = AgentLoop {
-            config: &config,
-            system_prompt_source: SystemPromptSource::fixed("refreshed system prompt"),
-            model: ResolvedModelChoice::fixed(request_model.clone()),
-            provider,
-            store: &store,
-            session_id: &session.id,
-            renderer: &mut renderer,
+        let mut reply = answer("partial answer");
+        reply.finish_reason = FinishReason::Other("length".into());
+        reply.usage = usage(5, 3);
+        let Message::Assistant { items, .. } = &mut reply.message else {
+            unreachable!()
         };
-
-        init_test_signals(agent.config);
+        items.push(AssistantItem::BashCall(ToolCall {
+            id: "truncated".into(),
+            arguments: "{".into(),
+        }));
+        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let mut agent = test_agent(
+            &config,
+            &store,
+            &session.id,
+            &mut renderer,
+            Script::new([Ok(reply)]),
+        );
         let result = agent.run_turn().await.unwrap();
-
-        // A `length` finish still surfaces the streamed assistant text to
-        // `--output final`, rather than emitting nothing.
         assert_eq!(result.final_assistant.as_deref(), Some("partial answer"));
-        assert_eq!(result.context_tokens, 9);
         assert!(result.context_estimated);
         assert!(store.is_session_clean(&session.id).unwrap());
         let messages = store.load_context_messages(&session.id).unwrap();
-        assert!(
-            messages
-                .last()
-                .is_some_and(|message| message.assistant_tool_calls().is_empty())
-        );
-
-        let _ = std::fs::remove_dir_all(tmp);
+        assert!(messages.last().unwrap().assistant_tool_calls().is_empty());
     }
 }

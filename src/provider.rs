@@ -19,7 +19,7 @@ use tokio::time::{self, MissedTickBehavior};
 use crate::config::Config;
 use crate::models::{ResolvedModelChoice, ResolvedModelRef};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     System {
         content: String,
@@ -212,12 +212,6 @@ pub enum NativeReplayPayload {
     AnthropicContent(Vec<Value>),
 }
 
-impl NativeReplay {
-    pub(crate) fn api(&self) -> ModelApi {
-        self.payload.api()
-    }
-}
-
 impl NativeReplayPayload {
     pub(crate) fn api(&self) -> ModelApi {
         match self {
@@ -231,6 +225,10 @@ impl NativeReplayPayload {
 }
 
 impl NativeReplay {
+    pub(crate) fn api(&self) -> ModelApi {
+        self.payload.api()
+    }
+
     fn origin(&self) -> ReplayOrigin {
         ReplayOrigin {
             api: self.api().name().to_string(),
@@ -376,34 +374,33 @@ impl Request {
     pub fn json(&self, api: ModelApi) -> Result<Value, ProviderError> {
         let description = crate::bash::description();
         let parameters = crate::bash::parameters_schema();
-        let tools = [match api {
-            ModelApi::ChatCompletions => serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "bash",
-                    "description": description,
-                    "parameters": parameters,
-                    "strict": false,
-                },
-            }),
-            ModelApi::Responses => serde_json::json!({
-                "type": "function",
-                "name": "bash",
-                "description": description,
-                "parameters": parameters,
-                "strict": false,
-            }),
-            ModelApi::AnthropicMessages => serde_json::json!({
-                "name": "bash",
-                "description": description,
-                "input_schema": parameters,
-            }),
-        }];
-        let mut body = match api {
-            ModelApi::ChatCompletions => crate::chat_completions::build_request_body(self, &tools),
-            ModelApi::Responses => crate::responses::build_request_body(self, &tools),
-            ModelApi::AnthropicMessages => crate::anthropic::build_request_body(self, &tools)?,
+        let function = || {
+            serde_json::json!({
+                "name": "bash", "description": description, "parameters": parameters, "strict": false,
+            })
         };
+        let mut body = match api {
+            ModelApi::ChatCompletions => {
+                let tool = serde_json::json!({"type":"function", "function":function()});
+                crate::chat_completions::build_request_body(self, &[tool])
+            }
+            ModelApi::Responses => {
+                let mut tool = function();
+                tool["type"] = "function".into();
+                crate::responses::build_request_body(self, &[tool])
+            }
+            ModelApi::AnthropicMessages => {
+                let tool = serde_json::json!({
+                    "name": "bash", "description": description, "input_schema": parameters,
+                });
+                crate::anthropic::build_request_body(self, &[tool])?
+            }
+        };
+        if api != ModelApi::AnthropicMessages
+            && let Some(key) = &self.cache_key
+        {
+            body["prompt_cache_key"] = key.clone().into();
+        }
         if let Some(tier) = &self.model.processing {
             body["service_tier"] = Value::String(tier.clone());
         }
@@ -479,8 +476,7 @@ impl HttpProvider {
         }
 
         let mut response = response;
-        let mut buffer = String::new();
-        let mut byte_buffer = Vec::new();
+        let mut buffer = Vec::new();
         let mut last_activity = std::time::Instant::now();
         let mut tick = time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -502,32 +498,10 @@ impl HttpProvider {
                 }
             };
             let Some(chunk) = chunk else { break };
-            byte_buffer.extend_from_slice(&chunk);
-            let valid_up_to = match std::str::from_utf8(&byte_buffer) {
-                Ok(text) => {
-                    buffer.push_str(text);
-                    byte_buffer.len()
-                }
-                Err(error) => {
-                    let valid = error.valid_up_to();
-                    // SAFETY: `valid_up_to` is guaranteed to end on a UTF-8 boundary.
-                    buffer
-                        .push_str(unsafe { std::str::from_utf8_unchecked(&byte_buffer[..valid]) });
-                    valid
-                }
-            };
-            byte_buffer.drain(..valid_up_to);
-            consume_sse_events(&mut buffer, on_sse)?;
+            consume_sse_events(&mut buffer, &chunk, on_sse)?;
         }
-
-        if !byte_buffer.is_empty() {
-            buffer.push_str(&String::from_utf8_lossy(&byte_buffer));
-        }
-        if !buffer.trim().is_empty() {
-            buffer.push_str("\n\n");
-            consume_sse_events(&mut buffer, on_sse)?;
-        }
-        Ok(())
+        // Flush a final event even if the gateway omitted its blank line.
+        consume_sse_events(&mut buffer, b"\n\n", on_sse)
     }
 
     fn post_request(&self, body: &Value) -> reqwest::RequestBuilder {
@@ -546,8 +520,8 @@ impl HttpProvider {
 }
 
 fn parse_endpoint(endpoint: &str) -> anyhow::Result<ParsedEndpoint> {
-    if endpoint.starts_with("http+unix://") {
-        return parse_http_unix_endpoint(endpoint);
+    if let Some(rest) = endpoint.strip_prefix("http+unix://") {
+        return parse_http_unix_endpoint(endpoint, rest);
     }
 
     let url = normalized_url(endpoint, endpoint)?;
@@ -567,10 +541,7 @@ fn parse_endpoint(endpoint: &str) -> anyhow::Result<ParsedEndpoint> {
     })
 }
 
-fn parse_http_unix_endpoint(endpoint: &str) -> anyhow::Result<ParsedEndpoint> {
-    let rest = endpoint
-        .strip_prefix("http+unix://")
-        .expect("http+unix prefix checked");
+fn parse_http_unix_endpoint(endpoint: &str, rest: &str) -> anyhow::Result<ParsedEndpoint> {
     let (encoded_socket, request_path) = rest.split_once('/').ok_or_else(|| {
         anyhow::anyhow!("invalid provider endpoint `{endpoint}`: http+unix requires a request path")
     })?;
@@ -595,15 +566,7 @@ fn parse_http_unix_endpoint(endpoint: &str) -> anyhow::Result<ParsedEndpoint> {
 
     let request_url = normalized_url(&format!("http://localhost/{request_path}"), endpoint)?;
     let api = classify_endpoint_path(endpoint, request_url.path())?;
-    let mut suffix = request_url.path().to_string();
-    if let Some(query) = request_url.query() {
-        suffix.push('?');
-        suffix.push_str(query);
-    }
-    if let Some(fragment) = request_url.fragment() {
-        suffix.push('#');
-        suffix.push_str(fragment);
-    }
+    let suffix = request_url.as_str().trim_prefix("http://localhost");
     Ok(ParsedEndpoint {
         endpoint: format!("http+unix://{encoded_socket}{suffix}"),
         request_url: request_url.to_string(),
@@ -641,7 +604,6 @@ fn normalized_url(url: &str, endpoint: &str) -> anyhow::Result<reqwest::Url> {
 }
 
 fn classify_endpoint_path(endpoint: &str, path: &str) -> anyhow::Result<ModelApi> {
-    let path = path.trim_end_matches('/');
     if path.ends_with("/chat/completions") {
         Ok(ModelApi::ChatCompletions)
     } else if path.ends_with("/responses") {
@@ -656,18 +618,23 @@ fn classify_endpoint_path(endpoint: &str, path: &str) -> anyhow::Result<ModelApi
 }
 
 fn consume_sse_events(
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
     on_sse: &mut dyn FnMut(SseEvent) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
-    while let Some((position, separator_length)) = next_event_boundary(buffer) {
-        let event = buffer[..position].to_string();
-        buffer.replace_range(..position + separator_length, "");
-        let data = event
+    // Frame bytes before decoding: a chunk can end inside a UTF-8 character.
+    for line in chunk.split_inclusive(|&byte| byte == b'\n') {
+        buffer.extend_from_slice(line);
+        if !buffer.ends_with(b"\n\n") && !buffer.ends_with(b"\n\r\n") {
+            continue;
+        }
+        let data = String::from_utf8_lossy(buffer)
             .lines()
             .filter_map(|line| line.trim().strip_prefix("data:"))
             .map(str::trim_start)
             .collect::<Vec<_>>()
             .join("\n");
+        buffer.clear();
         if !data.is_empty() {
             on_sse(SseEvent::Data(data))?;
         }
@@ -679,7 +646,7 @@ pub fn classify_endpoint(endpoint: &str) -> anyhow::Result<ModelApi> {
     Ok(parse_endpoint(endpoint)?.api)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UserContent {
     Text(String),
     Parts(Vec<ContentPart>),
@@ -714,7 +681,7 @@ impl From<&str> for UserContent {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContentPart {
     Text { text: String },
     Attachment { attachment: Attachment },
@@ -975,37 +942,28 @@ pub enum ProviderDisposition {
 
 impl fmt::Display for ProviderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(status) = self.status() {
+            write!(formatter, "HTTP {status}: ")?;
+        }
         match self {
             Self::ContextLength { detail } => {
                 write!(formatter, "context length exceeded: {detail}")
             }
-            Self::RequestTooLarge { status, detail }
-            | Self::UnsupportedInput { status, detail, .. }
-            | Self::BadRequestPermanent { status, detail } => {
-                write_status_detail(formatter, *status, detail)
-            }
-            Self::ModelUnavailable { detail } | Self::AuthFailed { detail } => {
-                formatter.write_str(detail)
-            }
             Self::Refusal { detail } => write!(formatter, "provider refusal: {detail}"),
-            Self::Overloaded {
-                status,
-                retry_after,
-                detail,
-            } => {
-                write_status_detail(formatter, *status, detail)?;
-                write_retry_after(formatter, *retry_after)
-            }
-            Self::RateLimit {
-                retry_after,
-                detail,
-            } => {
-                write!(formatter, "HTTP 429: {detail}")?;
-                write_retry_after(formatter, *retry_after)
-            }
             Self::Transport(message) => write!(formatter, "transport error: {message}"),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
+            Self::RequestTooLarge { detail, .. }
+            | Self::UnsupportedInput { detail, .. }
+            | Self::BadRequestPermanent { detail, .. }
+            | Self::ModelUnavailable { detail }
+            | Self::AuthFailed { detail }
+            | Self::Overloaded { detail, .. }
+            | Self::RateLimit { detail, .. } => formatter.write_str(detail),
+        }?;
+        if let Some(delay) = self.retry_after() {
+            write!(formatter, " (Retry-After: {}s)", delay.as_secs())?;
         }
+        Ok(())
     }
 }
 
@@ -1080,27 +1038,6 @@ impl ProviderError {
             Self::RateLimit { .. } => Some(429),
             _ => None,
         }
-    }
-}
-
-fn write_retry_after(
-    formatter: &mut fmt::Formatter<'_>,
-    retry_after: Option<Duration>,
-) -> fmt::Result {
-    if let Some(retry_after) = retry_after {
-        write!(formatter, " (Retry-After: {}s)", retry_after.as_secs())?;
-    }
-    Ok(())
-}
-
-fn write_status_detail(
-    formatter: &mut fmt::Formatter<'_>,
-    status: Option<u16>,
-    detail: &str,
-) -> fmt::Result {
-    match status {
-        Some(status) => write!(formatter, "HTTP {status}: {detail}"),
-        None => formatter.write_str(detail),
     }
 }
 
@@ -1195,17 +1132,10 @@ pub(crate) fn classify_stream_error(error: &Value) -> ProviderError {
         .get("error")
         .filter(|nested| nested.is_object())
         .unwrap_or(error);
-    let message = stream_error_message(error);
-    let status = embedded_status(error).or_else(|| bracketed_status(&message));
-    classify_provider_error(status, error, &error.to_string(), None)
-}
-
-pub(crate) fn stream_error_message(error: &Value) -> String {
-    error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| error.to_string())
+    let raw = error.to_string();
+    let message = error["message"].as_str().unwrap_or(&raw);
+    let status = embedded_status(error).or_else(|| bracketed_status(message));
+    classify_provider_error(status, error, &raw, None)
 }
 
 fn classify_provider_error(
@@ -1214,19 +1144,15 @@ fn classify_provider_error(
     raw: &str,
     retry_after: Option<Duration>,
 ) -> ProviderError {
-    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
-    let error_type = error.get("type").and_then(Value::as_str).unwrap_or("");
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or(raw)
-        .trim();
+    let code = error["code"].as_str().unwrap_or("");
+    let error_type = error["type"].as_str().unwrap_or("");
+    let message = error["message"].as_str().unwrap_or(raw).trim();
     let detail = if message.is_empty() {
         raw.trim()
     } else {
         message
     }
-    .to_string();
+    .to_owned();
     let code_is = |expected: &str| {
         code.eq_ignore_ascii_case(expected) || error_type.eq_ignore_ascii_case(expected)
     };
@@ -1249,10 +1175,7 @@ fn classify_provider_error(
     }
     // The provider's suggestion to use an API key is not an authentication failure.
     if code == "subscription_sharing_unsupported_capability"
-        && error
-            .get("param")
-            .and_then(Value::as_str)
-            .is_none_or(|p| p == "input")
+        && error["param"].as_str().is_none_or(|p| p == "input")
     {
         return ProviderError::UnsupportedInput {
             status,
@@ -1284,10 +1207,20 @@ fn classify_provider_error(
         };
     }
 
+    let lower = message.to_ascii_lowercase();
+    let mentions = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    let auth = mentions(&[
+        "authentication",
+        "authorization",
+        "api key",
+        "api-key",
+        "access denied",
+        "permission",
+    ]);
     match status {
         Some(401) => return ProviderError::AuthFailed { detail },
         Some(404) => return ProviderError::ModelUnavailable { detail },
-        Some(403) if has_auth_evidence(message) => {
+        Some(403) if auth || mentions(&["model access", "model_not_found"]) => {
             return ProviderError::AuthFailed { detail };
         }
         Some(429) => {
@@ -1299,15 +1232,17 @@ fn classify_provider_error(
         _ => {}
     }
 
-    let request_error = status.is_none_or(|status| (400..500).contains(&status));
-    if request_error && has_context_evidence(message) {
+    if status.is_none_or(|s| (400..500).contains(&s))
+        && (lower.contains("range of input length")
+            || (mentions(&["context", "prompt", "input length"])
+                && mentions(&["overflow", "exceed", "above max", "maximum", "too long"])))
+    {
         return ProviderError::ContextLength { detail };
     }
-
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("rate limit")
-        || lower.contains("tokens per min")
-        || contains_word(&lower, "tpm")
+    if mentions(&["rate limit", "tokens per min"])
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "tpm")
     {
         return ProviderError::RateLimit {
             retry_after,
@@ -1317,35 +1252,23 @@ fn classify_provider_error(
     if lower.contains("no available channel") {
         return ProviderError::ModelUnavailable { detail };
     }
-    if lower.contains("upstream authentication failed") || has_explicit_auth_marker(&lower) {
+    if auth {
         return ProviderError::AuthFailed { detail };
     }
-    let retry_later = lower.contains("try again later") || lower.contains("retry later");
-    let transient_evidence = lower.contains("server")
-        || lower.contains("service")
-        || lower.contains("upstream")
-        || lower.contains("temporar")
-        || lower.contains("overload")
-        || lower.contains("capacity");
-    if lower.contains("queue is full")
-        || lower.contains("cpu overloaded")
-        || lower.contains("bad gateway")
-        || (retry_later && transient_evidence)
+    if matches!(status, Some(408 | 425 | 500..=599))
+        || mentions(&["queue is full", "cpu overloaded", "bad gateway"])
+        || (mentions(&["try again later", "retry later"])
+            && mentions(&[
+                "server", "service", "upstream", "temporar", "overload", "capacity",
+            ]))
     {
-        return ProviderError::Overloaded {
+        ProviderError::Overloaded {
             status,
             retry_after,
             detail,
-        };
-    }
-
-    match status {
-        Some(408 | 425 | 500..=599) => ProviderError::Overloaded {
-            status,
-            retry_after,
-            detail,
-        },
-        _ => ProviderError::BadRequestPermanent { status, detail },
+        }
+    } else {
+        ProviderError::BadRequestPermanent { status, detail }
     }
 }
 
@@ -1375,50 +1298,6 @@ fn bracketed_status(message: &str) -> Option<u16> {
         (window[0] == b'[' && window[4] == b']' && window[1..4].iter().all(u8::is_ascii_digit))
             .then(|| std::str::from_utf8(&window[1..4]).ok()?.parse().ok())
             .flatten()
-    })
-}
-
-fn has_context_evidence(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("range of input length") {
-        return true;
-    }
-    let subject =
-        lower.contains("context") || lower.contains("prompt") || lower.contains("input length");
-    let overflow = lower.contains("overflow")
-        || lower.contains("exceed")
-        || lower.contains("above max")
-        || lower.contains("maximum")
-        || lower.contains("too long");
-    subject && overflow
-}
-
-fn has_auth_evidence(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    has_explicit_auth_marker(&lower)
-        || lower.contains("model access")
-        || lower.contains("model_not_found")
-}
-
-fn has_explicit_auth_marker(lower: &str) -> bool {
-    [
-        "authentication",
-        "authorization",
-        "api key",
-        "api-key",
-        "access denied",
-        "permission",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    haystack.match_indices(needle).any(|(index, matched)| {
-        let before = haystack[..index].chars().next_back();
-        let after = haystack[index + matched.len()..].chars().next();
-        before.is_none_or(|c| !c.is_ascii_alphanumeric())
-            && after.is_none_or(|c| !c.is_ascii_alphanumeric())
     })
 }
 
@@ -1469,40 +1348,42 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn next_event_boundary(buffer: &str) -> Option<(usize, usize)> {
-    let lf = buffer.find("\n\n");
-    let crlf = buffer.find("\r\n\r\n");
-    match (lf, crlf) {
-        (Some(a), Some(b)) if a <= b => Some((a, 2)),
-        (Some(_), Some(b)) => Some((b, 4)),
-        (Some(a), None) => Some((a, 2)),
-        (None, Some(b)) => Some((b, 4)),
-        (None, None) => None,
+#[cfg(test)]
+pub(crate) fn test_request(effort: Option<&str>, messages: Vec<Message>) -> Request {
+    Request {
+        model: ResolvedModelRef {
+            canonical: match effort {
+                Some(level) => format!("test/gpt-test:{level}"),
+                None => "test/gpt-test".into(),
+            },
+            provider_id: "test".into(),
+            model_id: "gpt-test".into(),
+            effort: effort.map(str::to_owned),
+            processing: None,
+        },
+        cache_key: None,
+        messages,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ModelConfig, OrderedMap, ProviderConfig};
-    use crate::models::ResolvedModelRef;
+    use serde_json::json;
 
     #[test]
     fn frames_sse_payloads_across_partial_and_mixed_boundaries() {
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut payloads = Vec::new();
-        let chunks: [(&str, &[&str]); 4] = [
-            (": keepalive\n\nevent: delta\r\ndata: first\r", &[]),
-            ("\ndata: second\r\n\r", &[]),
-            (
-                "\nid: 1\ndata: third\n\ndata: [DO",
-                &["first\nsecond", "third"],
-            ),
-            ("NE]\n\n", &["first\nsecond", "third", "[DONE]"]),
+        let chunks: [(&[u8], &[&str]); 5] = [
+            (b": keepalive\n\nevent: delta\r\ndata: first\r", &[]),
+            (b"\ndata: second\r\n\r", &[]),
+            (b"\nid: 1\ndata: caf\xc3", &["first\nsecond"]),
+            (b"\xa9\n\ndata: [DO", &["first\nsecond", "café"]),
+            (b"NE]\n\r\n", &["first\nsecond", "café", "[DONE]"]),
         ];
         for (chunk, expected) in chunks {
-            buffer.push_str(chunk);
-            consume_sse_events(&mut buffer, &mut |event| {
+            consume_sse_events(&mut buffer, chunk, &mut |event| {
                 let SseEvent::Data(data) = event else {
                     panic!("framing emitted a tick");
                 };
@@ -1517,75 +1398,41 @@ mod tests {
 
     #[test]
     fn assistant_constructor_uses_chat_canonical_order() {
-        assert!(matches!(
-            Message::assistant(
-                Some("text".into()),
-                Some(String::new()),
-                Some(vec![
-                    ToolCall {
-                        id: "first".into(),
-                        arguments: "{}".into(),
-                    },
-                    ToolCall {
-                        id: "second".into(),
-                        arguments: "{}".into(),
-                    },
-                ]),
-                None,
-            ),
-            Message::Assistant { items, .. }
-                if matches!(
-                    items.as_slice(),
-                    [
-                        AssistantItem::Reasoning { text: Some(reasoning) },
-                        AssistantItem::Text { text },
-                        AssistantItem::BashCall(ToolCall { id: first, .. }),
-                        AssistantItem::BashCall(ToolCall { id: second, .. }),
-                    ] if reasoning.is_empty()
-                        && text == "text"
-                        && first == "first"
-                        && second == "second"
-                )
-        ));
+        let calls = ["first", "second"].map(|id| ToolCall {
+            id: id.into(),
+            arguments: "{}".into(),
+        });
+        let Message::Assistant { items, .. } = Message::assistant(
+            Some("text".into()),
+            Some(String::new()),
+            Some(calls.to_vec()),
+            None,
+        ) else {
+            unreachable!()
+        };
+        let [first, second] = calls;
+        assert_eq!(
+            items,
+            [
+                AssistantItem::Reasoning {
+                    text: Some(String::new())
+                },
+                AssistantItem::Text {
+                    text: "text".into()
+                },
+                AssistantItem::BashCall(first),
+                AssistantItem::BashCall(second),
+            ]
+        );
     }
 
     fn replay_config(source_key: Option<&str>, target_key: Option<&str>) -> Config {
         Config {
-            providers: OrderedMap::from_iter([
-                (
-                    "source".into(),
-                    ProviderConfig {
-                        endpoint: "https://source.test/v1/chat/completions".into(),
-                        api_key_env: String::new(),
-                        models: OrderedMap::from_iter([(
-                            "source-model".into(),
-                            ModelConfig {
-                                context_window: None,
-                                supported_efforts: None,
-                                replay_key: source_key.map(str::to_string),
-                            },
-                        )]),
-                    },
-                ),
-                (
-                    "target".into(),
-                    ProviderConfig {
-                        endpoint: "https://target.test/v1/chat/completions".into(),
-                        api_key_env: String::new(),
-                        models: OrderedMap::from_iter([(
-                            "target-model".into(),
-                            ModelConfig {
-                                context_window: None,
-                                supported_efforts: None,
-                                replay_key: target_key.map(str::to_string),
-                            },
-                        )]),
-                    },
-                ),
-            ]),
-            output: Default::default(),
-            trap: crate::bash::TrapLevel::Off,
-            auto_resume: false,
+            providers: serde_json::from_value(json!({
+                "source": {"models": {"source-model": {"replay_key": source_key}}},
+                "target": {"models": {"target-model": {"replay_key": target_key}}}
+            }))
+            .unwrap(),
             ..Config::default()
         }
     }
@@ -1615,89 +1462,65 @@ mod tests {
     }
 
     #[test]
-    fn context_estimation_uses_native_replay_instead_of_duplicate_semantics() {
-        let native = vec![serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type":"output_text","text":"native"}]
-        })];
-        let message = replay_message(NativeReplayPayload::ResponsesOutput(native.clone()));
-        assert_eq!(
-            message.approx_tokens(),
-            approx_tokens(&serde_json::to_string(&native).unwrap())
-        );
-
+    fn replay_filter_and_token_estimate_agree_on_api_and_key() {
+        let native = vec![json!({"type":"reasoning", "encrypted_content":"opaque"})];
+        let response_tokens = approx_tokens(&serde_json::to_string(&native).unwrap());
+        let chat = serde_json::from_value(json!({
+            "api":"chat", "data": {"reasoning":"display mirror", "reasoning_details":[
+                {"type":"reasoning.summary","summary":"summary"},
+                {"type":"reasoning.encrypted","data":"not plaintext tokens"}
+            ], "reasoning_opaque":"opaque state"}
+        }))
+        .unwrap();
+        let semantic = approx_tokens("semantic");
+        let target = target_model();
         let shared = replay_config(Some("shared"), Some("shared"));
-        assert_eq!(
-            estimate_messages_tokens(
-                std::slice::from_ref(&message),
-                &shared,
-                &target_model(),
-                ModelApi::Responses,
+        let different = replay_config(Some("shared"), Some("replacement"));
+        let default_keys = replay_config(None, None);
+        for (payload, tokens) in [
+            (
+                NativeReplayPayload::ResponsesOutput(native),
+                response_tokens,
             ),
-            message.approx_tokens()
-        );
-
-        let incompatible = replay_config(Some("source"), Some("target"));
-        assert_eq!(
-            estimate_messages_tokens(
-                &[message],
-                &incompatible,
-                &target_model(),
-                ModelApi::Responses,
+            (chat, semantic + approx_tokens("summary")),
+            (
+                NativeReplayPayload::ChatReasoning("trace".into()),
+                semantic + approx_tokens("trace"),
             ),
-            approx_tokens("semantic")
-        );
-
-        let chat = Message::assistant(
-            Some("semantic".into()),
-            Some("reasoning".into()),
-            None,
-            Some(NativeReplay {
-                provider_id: "source".into(),
-                endpoint: "https://source.test/v1/chat/completions".into(),
-                model: "source-model".into(),
-                payload: NativeReplayPayload::ChatReasoning("reasoning".into()),
-            }),
-        );
-        assert_eq!(
-            chat.approx_tokens(),
-            approx_tokens("semantic") + approx_tokens("reasoning")
-        );
+        ] {
+            let api = payload.api();
+            let messages = [replay_message(payload)];
+            assert_eq!(messages[0].approx_tokens(), tokens);
+            for (config, target_api, keep) in [
+                (&default_keys, api, false),
+                (&different, api, false),
+                (&shared, ModelApi::AnthropicMessages, false),
+                (&shared, api, true),
+            ] {
+                let filtered =
+                    filter_native_replay_for_config(&messages, config, &target, target_api);
+                assert_eq!(!native_replay_origins(&filtered).is_empty(), keep);
+                assert_eq!(filtered[0].assistant_text().as_deref(), Some("semantic"));
+                assert_eq!(
+                    estimate_messages_tokens(&messages, config, &target, target_api),
+                    if keep { tokens } else { semantic }
+                );
+            }
+        }
     }
 
     #[test]
     fn context_total_rejects_missing_or_inconsistent_usage() {
         assert_eq!(Usage::default().context_total(), None);
-        assert_eq!(
-            Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                ..Usage::default()
-            }
-            .context_total(),
-            Some(15)
-        );
-        assert_eq!(
-            Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                total_tokens: 14,
-                ..Usage::default()
-            }
-            .context_total(),
-            None
-        );
-        assert_eq!(
-            Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                total_tokens: 15,
-                ..Usage::default()
-            }
-            .context_total(),
-            Some(15)
-        );
+        let mut usage = Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Usage::default()
+        };
+        for (total, expected) in [(0, Some(15)), (14, None), (15, Some(15))] {
+            usage.total_tokens = total;
+            assert_eq!(usage.context_total(), expected);
+        }
     }
 
     #[test]
@@ -1775,111 +1598,84 @@ mod tests {
 
     #[test]
     fn http_and_stream_errors_share_semantic_classification() {
+        use ProviderDisposition::*;
         let cases = [
             (
                 400,
-                serde_json::json!({
-                    "type": "request_too_large",
-                    "message": "request exceeds 16 MB"
-                }),
+                json!({"type":"request_too_large"}),
                 "request_too_large",
-                ProviderDisposition::ContextRecovery,
+                ContextRecovery,
             ),
             (
                 502,
-                serde_json::json!({
-                    "metadata": {"raw": "{\"status\":413,\"error\":{\"message\":\"payload too large\"}}"}
-                }),
+                json!({"metadata": {"raw": r#"{"status":413,"error":{"message":"payload too large"}}"#}}),
                 "request_too_large",
-                ProviderDisposition::ContextRecovery,
+                ContextRecovery,
             ),
             (
                 429,
-                serde_json::json!({
-                    "code": "rate_limit_exceeded",
-                    "message": "TPM rate limit exceeded; reduce the amount"
-                }),
+                json!({"code":"rate_limit_exceeded"}),
                 "rate_limit",
-                ProviderDisposition::Retry,
+                Retry,
             ),
             (
                 400,
-                serde_json::json!({
-                    "code": "invalid_request_error",
-                    "message": "tool schema has too many tokens"
-                }),
+                json!({"code":"invalid_request_error", "message":"tool schema has too many tokens"}),
                 "bad_request",
-                ProviderDisposition::Fail,
+                Fail,
             ),
             (
                 400,
-                serde_json::json!({
-                    "type": "invalid_request_error",
-                    "message": "input must be within the range of input length [1, 32768]"
-                }),
+                json!({"message":"input must be within the range of input length [1, 32768]"}),
                 "context_length",
-                ProviderDisposition::ContextRecovery,
+                ContextRecovery,
             ),
             (
                 404,
-                serde_json::json!({
-                    "code": "model_not_found",
-                    "message": "model missing"
-                }),
+                json!({"code":"model_not_found"}),
                 "unavailable",
-                ProviderDisposition::Advance,
+                Advance,
             ),
             (
                 503,
-                serde_json::json!({
-                    "type": "server_error",
-                    "message": "[503] queue is full"
-                }),
+                json!({"type":"server_error", "message":"[503] queue is full"}),
                 "overloaded",
-                ProviderDisposition::Retry,
+                Retry,
             ),
             (
                 502,
-                serde_json::json!({
-                    "code": "stream_read_error",
-                    "type": "upstream_error",
-                    "message": "upstream disconnected"
-                }),
+                json!({"code":"stream_read_error", "type":"upstream_error"}),
                 "transport",
-                ProviderDisposition::Retry,
+                Retry,
+            ),
+            (
+                400,
+                json!({"message":"Our servers are currently overloaded. Please try again later."}),
+                "overloaded",
+                Retry,
+            ),
+            (
+                400,
+                json!({"message":"Temporary upstream failure; please retry later."}),
+                "overloaded",
+                Retry,
+            ),
+            (
+                400,
+                json!({"message":"Invalid request; please retry with corrected parameters."}),
+                "bad_request",
+                Fail,
             ),
         ];
-
         for (status, error, class, disposition) in cases {
-            let http = classify_http_error(
-                status,
-                serde_json::json!({"error": &error}).to_string(),
-                None,
-            );
-            let stream = classify_stream_error(&error);
-            assert_eq!(http.class(), class);
-            assert_eq!(stream.class(), class);
-            assert_eq!(http.disposition(), disposition);
-            assert_eq!(stream.disposition(), disposition);
+            for result in [
+                classify_http_error(status, json!({"error": error}).to_string(), None),
+                classify_stream_error(&error),
+            ] {
+                assert_eq!(result.class(), class, "{error}");
+                assert_eq!(result.disposition(), disposition, "{error}");
+            }
         }
-    }
-
-    #[test]
-    fn classifies_transient_retry_advice_without_status() {
-        for message in [
-            "Our servers are currently overloaded. Please try again later.",
-            "Temporary upstream failure; please retry later.",
-        ] {
-            let error = classify_stream_error(&serde_json::json!({"message": message}));
-            assert_eq!(error.class(), "overloaded");
-            assert_eq!(error.disposition(), ProviderDisposition::Retry);
-        }
-
-        let permanent = classify_stream_error(&serde_json::json!({
-            "message": "Invalid request; please retry with corrected parameters."
-        }));
-        assert_eq!(permanent.class(), "bad_request");
-        assert_eq!(permanent.disposition(), ProviderDisposition::Fail);
     }
 
     #[test]
@@ -1895,64 +1691,41 @@ mod tests {
 
     #[test]
     fn classifies_gateway_wrappers_and_rejects_weak_context_phrases() {
-        let wrapped_auth = serde_json::json!({
-            "error": {
-                "message": "Upstream request failed",
-                "metadata": {
-                    "raw": "{\"error\":{\"type\":\"authentication_error\",\"message\":\"Upstream authentication failed\"}}"
-                }
-            }
-        });
-        assert!(matches!(
-            classify_http_error(502, wrapped_auth.to_string(), None),
-            ProviderError::AuthFailed { .. }
-        ));
-        assert!(matches!(
-            classify_http_error(
-                400,
-                r#"{"error":{"message":"Upstream request failed"}}"#.into(),
-                None
+        for (status, body, class) in [
+            (
+                502,
+                r#"{"error":{"metadata":{"raw":"{\"error\":{\"type\":\"authentication_error\"}}"}}}"#,
+                "auth",
             ),
-            ProviderError::BadRequestPermanent { .. }
-        ));
-        assert!(matches!(
-            classify_http_error(413, "Payload Too Large".into(), None),
-            ProviderError::RequestTooLarge { .. }
-        ));
-        assert_eq!(
-            classify_http_error(
+            (
+                400,
+                r#"{"error":{"message":"Upstream request failed"}}"#,
+                "bad_request",
+            ),
+            (413, "Payload Too Large", "request_too_large"),
+            (
                 413,
-                r#"{"error":{"type":"server_error","message":"input length exceeds maximum"}}"#
-                    .into(),
-                None
-            )
-            .disposition(),
-            ProviderDisposition::ContextRecovery,
-        );
-        assert!(matches!(
-            classify_http_error(
-                400,
-                r#"{"error":{"message":"reduce the length of this tool schema"}}"#.into(),
-                None
+                r#"{"error":{"type":"server_error","message":"input length exceeds maximum"}}"#,
+                "request_too_large",
             ),
-            ProviderError::BadRequestPermanent { .. }
-        ));
-        assert!(matches!(
-            classify_http_error(
+            (400, "reduce the length of this tool schema", "bad_request"),
+            (
                 400,
-                "This model's maximum context length is 128000 tokens".into(),
-                None
+                "This model's maximum context length is 128000 tokens",
+                "context_length",
             ),
-            ProviderError::ContextLength { .. }
-        ));
-        assert!(!matches!(
-            classify_http_error(
+            (
                 500,
-                "internal error in context length calculator".into(),
-                None
+                "internal error in context length calculator",
+                "overloaded",
             ),
-            ProviderError::ContextLength { .. }
-        ));
+        ] {
+            assert_eq!(
+                classify_http_error(status, body.into(), None).class(),
+                class,
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -1984,118 +1757,365 @@ mod tests {
     }
 
     #[test]
-    fn chat_replay_projects_by_api_and_key_without_modifying_history() {
-        let payload = serde_json::from_value(serde_json::json!({
-            "api":"chat", "data": {"reasoning":"display mirror", "reasoning_details":[
-                {"type":"reasoning.summary","summary":"summary"},
-                {"type":"reasoning.encrypted","data":"not plaintext tokens"}
-            ], "reasoning_opaque":"opaque state"}
-        }))
-        .unwrap();
-        let messages = vec![replay_message(payload)];
-        let target = target_model();
-        for (config, api, retain) in [
-            (
-                replay_config(Some("shared"), Some("shared")),
-                ModelApi::ChatCompletions,
-                true,
-            ),
-            (replay_config(None, None), ModelApi::ChatCompletions, false),
-            (
-                replay_config(Some("shared"), Some("shared")),
-                ModelApi::Responses,
-                false,
-            ),
-            (
-                replay_config(Some("shared"), Some("shared")),
-                ModelApi::ChatCompletions,
-                true,
-            ),
-        ] {
-            let filtered = filter_native_replay_for_config(&messages, &config, &target, api);
-            assert_eq!(!native_replay_origins(&filtered).is_empty(), retain);
-            assert_eq!(filtered[0].assistant_text().as_deref(), Some("semantic"));
-            assert_eq!(
-                estimate_messages_tokens(&messages, &config, &target, api),
-                approx_tokens("semantic") + if retain { approx_tokens("summary") } else { 0 }
-            );
+    fn processing_passes_through_without_changing_model_or_effort() {
+        let mut request = test_request(
+            Some("high"),
+            vec![Message::System {
+                content: "system".into(),
+            }],
+        );
+        for tier in [None, Some("fast"), Some("standard"), Some("custom")] {
+            request.model.processing = tier.map(str::to_owned);
+            for (api, effort) in [
+                (ModelApi::ChatCompletions, "/reasoning_effort"),
+                (ModelApi::Responses, "/reasoning/effort"),
+                (ModelApi::AnthropicMessages, "/output_config/effort"),
+            ] {
+                let body = request.json(api).unwrap();
+                assert_eq!(body["model"], "gpt-test");
+                assert_eq!(body.get("service_tier").and_then(Value::as_str), tier);
+                assert_eq!(body.pointer(effort).unwrap(), "high");
+            }
+        }
+    }
+
+    fn image() -> Attachment {
+        Attachment {
+            filename: "pixel.png".into(),
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3],
         }
     }
 
     #[test]
-    fn replay_filter_respects_keys_and_api() {
-        let messages = vec![replay_message(NativeReplayPayload::ResponsesOutput(vec![
-            serde_json::json!({"type":"reasoning","encrypted_content":"opaque"}),
-        ]))];
-        let target = target_model();
-
-        let separate = replay_config(None, None);
-        let filtered =
-            filter_native_replay_for_config(&messages, &separate, &target, ModelApi::Responses);
-        assert!(matches!(
-            &filtered[0],
-            Message::Assistant {
-                native_replay: None,
-                ..
-            }
-        ));
-
-        let shared = replay_config(Some("compatible"), Some("compatible"));
-        let filtered =
-            filter_native_replay_for_config(&messages, &shared, &target, ModelApi::Responses);
-        assert!(matches!(
-            &filtered[0],
-            Message::Assistant {
-                native_replay: Some(_),
-                ..
-            }
-        ));
-
-        let changed = replay_config(Some("compatible"), Some("replacement"));
-        let filtered =
-            filter_native_replay_for_config(&messages, &changed, &target, ModelApi::Responses);
-        assert!(matches!(
-            &filtered[0],
-            Message::Assistant {
-                native_replay: None,
-                ..
-            }
-        ));
-
-        let config = replay_config(Some("source"), Some("target"));
-        let messages = vec![replay_message(NativeReplayPayload::ChatReasoning(
-            "trace".into(),
-        ))];
-        let filtered = filter_native_replay_for_config(
-            &messages,
-            &config,
-            &target_model(),
-            ModelApi::ChatCompletions,
+    fn openai_request_shapes_keep_tool_and_media_formats_distinct() {
+        let mut request = test_request(
+            Some("provider-custom"),
+            vec![Message::User {
+                content: UserContent::Parts(vec![
+                    ContentPart::Text {
+                        text: "inspect".into(),
+                    },
+                    ContentPart::Attachment {
+                        attachment: image(),
+                    },
+                ]),
+            }],
         );
-        assert!(matches!(
-            &filtered[0],
-            Message::Assistant {
-                native_replay: None,
-                ..
-            }
-        ));
+        request.cache_key = Some("test:session:0".into());
+        let chat = request.json(ModelApi::ChatCompletions).unwrap();
+        let responses = request.json(ModelApi::Responses).unwrap();
+        for body in [&chat, &responses] {
+            assert_eq!(body["prompt_cache_key"], "test:session:0");
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(body["tools"][0]["type"], "function");
+            let tool = &body["tools"][0];
+            let function = tool.get("function").unwrap_or(tool);
+            assert_eq!(function["name"], "bash");
+            assert_eq!(function["strict"], false);
+            assert_eq!(function["parameters"], crate::bash::parameters_schema());
+        }
+        assert!(chat["tools"][0]["function"].is_object());
+        assert_eq!(chat["reasoning_effort"], "provider-custom");
+        let parts = &chat["messages"][0]["content"];
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQID");
 
-        let config = replay_config(Some("compatible"), Some("compatible"));
-        let messages = vec![replay_message(NativeReplayPayload::ResponsesOutput(vec![
-            serde_json::json!({"type":"reasoning","encrypted_content":"opaque"}),
-        ]))];
-        let filtered = filter_native_replay_for_config(
-            &messages,
-            &config,
-            &target_model(),
-            ModelApi::ChatCompletions,
+        assert_eq!(responses["store"], false);
+        assert_eq!(responses["include"][0], "reasoning.encrypted_content");
+        assert_eq!(responses["reasoning"]["effort"], "provider-custom");
+        assert_eq!(responses["reasoning"]["summary"], "auto");
+        assert!(responses.get("previous_response_id").is_none());
+        assert!(responses.get("conversation").is_none());
+        assert!(responses["tools"][0].get("function").is_none());
+        let parts = &responses["input"][0]["content"];
+        assert_eq!(parts[0]["type"], "input_text");
+        assert_eq!(parts[1]["image_url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn tool_images_follow_chat_replies_but_stay_inline_for_responses() {
+        let messages = ["call-1", "call-2"].map(|id| Message::Tool {
+            content: "Viewed image".into(),
+            attachments: vec![ToolAttachment {
+                attachment: image(),
+                detail: ImageDetail::Original,
+                object_sha256: None,
+            }],
+            tool_call_id: id.into(),
+        });
+        let request = test_request(None, messages.into());
+        let responses = request.json(ModelApi::Responses).unwrap();
+        let output = &responses["input"][0]["output"];
+        assert_eq!(output[0]["type"], "input_text");
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["detail"], "original");
+
+        let chat = request.json(ModelApi::ChatCompletions).unwrap();
+        let messages = &chat["messages"];
+        for (i, id) in ["call-1", "call-2"].into_iter().enumerate() {
+            assert_eq!(messages[i]["role"], "tool");
+            assert_eq!(messages[i]["tool_call_id"], id);
+            assert_eq!(messages[i + 2]["role"], "user");
+            let content = &messages[i + 2]["content"];
+            assert!(content[0]["text"].as_str().unwrap().contains(id));
+            assert_eq!(content[1]["image_url"]["detail"], "original");
+        }
+    }
+
+    #[test]
+    fn serializes_user_and_tool_audio_without_image_detail() {
+        for (mime, format) in [("audio/wav", "wav"), ("audio/mpeg", "mp3")] {
+            let attachment = Attachment {
+                filename: format!("clip.{format}"),
+                media_type: mime.into(),
+                data: vec![1, 2, 3],
+            };
+            let messages = vec![
+                Message::User {
+                    content: UserContent::Parts(vec![ContentPart::Attachment {
+                        attachment: attachment.clone(),
+                    }]),
+                },
+                Message::Tool {
+                    content: "Loaded audio".into(),
+                    tool_call_id: "call-audio".into(),
+                    attachments: vec![ToolAttachment {
+                        attachment,
+                        detail: ImageDetail::High,
+                        object_sha256: None,
+                    }],
+                },
+            ];
+            let request = test_request(None, messages);
+            let responses = request.json(ModelApi::Responses).unwrap();
+            let audio = serde_json::json!({"type": "input_audio", "audio_url": format!("data:{mime};base64,AQID")});
+            assert_eq!(responses["input"][0]["content"][0], audio);
+            assert_eq!(responses["input"][1]["output"][1], audio);
+            let chat = request.json(ModelApi::ChatCompletions).unwrap();
+            let audio = serde_json::json!({"type": "input_audio", "input_audio": {"format": format, "data": "AQID"}});
+            assert_eq!(chat["messages"][0]["content"][0], audio);
+            assert_eq!(chat["messages"][2]["content"][1], audio);
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_trips_idle_timeout() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Keep the connection open after a partial event to simulate a stalled stream.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: text/event-stream\r\n\
+                      Connection: close\r\n\r\n\
+                      data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n",
+                )
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let mut provider =
+            HttpProvider::new(format!("http://{addr}/chat/completions"), None).unwrap();
+        provider.idle_timeout = Duration::from_millis(200);
+
+        let request = test_request(None, vec![]);
+        let result = provider.stream(&request, &mut |_| Ok(())).await;
+
+        server.abort();
+
+        assert!(
+            matches!(result, Err(ProviderError::Transport(message)) if message.contains("idle"))
         );
-        assert!(matches!(
-            &filtered[0],
-            Message::Assistant {
-                native_replay: None,
-                ..
+    }
+
+    #[tokio::test]
+    async fn streams_over_http_unix_with_validated_completion_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        for (path, body, expected) in [
+            (
+                "chat/completions",
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"socket ok\"},\r\n",
+                    "data: \"finish_reason\":\"stop\"}]}\r\n\r\n"
+                ),
+                Ok(FinishReason::Stop),
+            ),
+            (
+                "responses",
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\n",
+                    "data: \"delta\":\"socket ok\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\r\n",
+                    "data: \"response\":{\"output\":[]}}\r\n\r\n",
+                    "data: [DONE]\n\n"
+                ),
+                Ok(FinishReason::Stop),
+            ),
+            (
+                "chat/completions",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n",
+                Err("transport"),
+            ),
+            ("chat/completions", "", Err("transport")),
+            (
+                "chat/completions",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                Ok(FinishReason::Resume),
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                Err("transport"),
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+                Err("protocol"),
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.incomplete\",\"response\":{}}\n\n",
+                Err("protocol"),
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+                Ok(FinishReason::Resume),
+            ),
+            (
+                "responses",
+                r#"data: {"type":"response.incomplete","response":{"output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                Ok(FinishReason::Other("max_output_tokens".into())),
+            ),
+            (
+                "responses",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]}}\n\n",
+                Ok(FinishReason::Resume),
+            ),
+            (
+                "messages",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                Err("transport"),
+            ),
+            (
+                "messages",
+                "data: {\"type\":\"message_stop\"}\n\n",
+                Err("protocol"),
+            ),
+            (
+                "messages",
+                concat!(
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                ),
+                Ok(FinishReason::Resume),
+            ),
+        ] {
+            let tmp =
+                crate::random::create_temp_dir(&std::env::temp_dir(), "mu-http-unix-").unwrap();
+            let socket_path = tmp.join("provider.sock");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap()
+            });
+
+            let encoded_socket = socket_path.to_str().unwrap().replace('/', "%2F");
+            let endpoint = format!("http+unix://{encoded_socket}/{path}?route=local");
+            let provider = HttpProvider::new(endpoint, None).unwrap();
+
+            let mut text = String::new();
+            let mut on_event = |event| {
+                if let StreamEvent::TextDelta(delta) = event {
+                    text.push_str(&delta);
+                }
+                Ok(())
+            };
+            let result = provider
+                .stream(
+                    &test_request(
+                        None,
+                        vec![Message::System {
+                            content: "system".into(),
+                        }],
+                    ),
+                    &mut on_event,
+                )
+                .await;
+
+            let wire_request = server.await.unwrap();
+            assert!(wire_request.starts_with(&format!("POST /{path}?route=local HTTP/1.1\r\n")));
+            assert!(wire_request.to_ascii_lowercase().contains(concat!(
+                "\r\nuser-agent: mu/",
+                env!("CARGO_PKG_VERSION"),
+                "\r\n"
+            )));
+            assert!(
+                wire_request
+                    .to_ascii_lowercase()
+                    .contains("\r\nhost: localhost\r\n")
+            );
+            match expected {
+                Ok(finish) => {
+                    let result = result.unwrap();
+                    assert_eq!(result.finish_reason, finish);
+                    if let Message::Assistant { native_replay, .. } = &result.message
+                        && path == "responses"
+                    {
+                        assert_eq!(
+                            native_replay.is_some(),
+                            !matches!(finish, FinishReason::Other(_))
+                        );
+                    }
+                    let expected_text = if finish == FinishReason::Stop {
+                        "socket ok"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(text, expected_text);
+                    assert_eq!(
+                        result.message.assistant_text().unwrap_or_default(),
+                        expected_text
+                    );
+                }
+                Err(class) => assert_eq!(result.unwrap_err().class(), class, "{path}: {body}"),
             }
-        ));
+
+            std::fs::remove_dir_all(tmp).unwrap();
+        }
     }
 }

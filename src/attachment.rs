@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::provider::{Attachment, ContentPart};
 
-pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 
 pub fn load_attachments(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
     paths
@@ -15,24 +15,16 @@ pub fn load_attachments(paths: &[PathBuf]) -> Result<Vec<ContentPart>> {
 }
 
 fn load_attachment(path: &Path) -> Result<Attachment> {
-    let metadata = std::fs::metadata(path)
-        .with_context(|| format!("reading attachment metadata {}", path.display()))?;
-    if metadata.len() > MAX_ATTACHMENT_BYTES {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening attachment {}", path.display()))?;
+    let size = file.metadata()?.len();
+    if size > MAX_ATTACHMENT_BYTES {
         bail!(
-            "attachment exceeds 20 MiB limit: {} ({} bytes)",
-            path.display(),
-            metadata.len()
+            "attachment exceeds 20 MiB limit: {} ({size} bytes)",
+            path.display()
         );
     }
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading attachment {}", path.display()))?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-        bail!(
-            "attachment exceeds 20 MiB limit: {} ({} bytes)",
-            path.display(),
-            bytes.len()
-        );
-    }
+    let bytes = read_bounded(file, &path.display().to_string())?;
     let media_type = attachment_media_type(path, &bytes)?;
     let filename = path
         .file_name()
@@ -45,15 +37,21 @@ fn load_attachment(path: &Path) -> Result<Attachment> {
     })
 }
 
-pub fn read_media(reader: impl Read) -> Result<Attachment> {
+// Metadata can be stale or missing a size, e.g. for a pipe.
+fn read_bounded(reader: impl Read, source: &str) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     reader
         .take(MAX_ATTACHMENT_BYTES + 1)
         .read_to_end(&mut data)
-        .context("reading media from stdin")?;
+        .with_context(|| format!("reading media from {source}"))?;
     if data.len() as u64 > MAX_ATTACHMENT_BYTES {
-        bail!("attachment exceeds 20 MiB limit");
+        bail!("attachment exceeds 20 MiB limit: {source}");
     }
+    Ok(data)
+}
+
+pub fn read_media(reader: impl Read) -> Result<Attachment> {
+    let data = read_bounded(reader, "stdin")?;
     let (extension, media_type) = detect_format(&data).context(
         "expected PNG, JPEG, WebP, GIF, WAV, or MP3 on stdin; convert other formats first",
     )?;
@@ -127,6 +125,14 @@ mod tests {
 
     #[test]
     fn oversized_media_does_not_drain_input() {
+        let (file, path) =
+            crate::random::create_temp_file(&std::env::temp_dir(), "mu-oversized-", ".wav")
+                .unwrap();
+        file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        let error = load_attachment(&path).unwrap_err();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.to_string().contains("20 MiB limit"));
+
         let mut input = b"\x89PNG\r\n\x1a\n"
             .as_slice()
             .chain(std::io::repeat(0))

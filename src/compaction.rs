@@ -1,7 +1,6 @@
 use crate::config::Config;
 use crate::provider::{Attachment, ContentPart, Message, UserContent};
 use crate::store::{CompactionMode, CompactionTrigger};
-use sha2::{Digest, Sha256};
 
 pub const EMERGENCY_OUTPUT_UNAVAILABLE: &str =
     "[Bash output unavailable during emergency compaction.]";
@@ -102,34 +101,28 @@ pub fn should_compact(
 }
 
 pub fn emergency_projection(
-    messages: &[Message],
+    mut projected: Vec<Message>,
     headroom_tokens: u64,
     preserved_message: Option<usize>,
 ) -> (Vec<Message>, Vec<usize>) {
-    let mut projected = messages.to_vec();
     let mut saved_tokens = strip_emergency_attachments(&mut projected, preserved_message);
     let mut elided = Vec::new();
     for (index, message) in projected.iter_mut().enumerate() {
         if saved_tokens >= headroom_tokens {
             break;
         }
-        if Some(index) == preserved_message || !matches!(message, Message::Tool { .. }) {
+        // Unprotected attachments have already been replaced with text.
+        if Some(index) == preserved_message {
             continue;
         }
         let before = message.approx_tokens();
-        let Message::Tool {
-            content,
-            attachments,
-            ..
-        } = message
-        else {
-            unreachable!()
+        let Message::Tool { content, .. } = message else {
+            continue;
         };
-        if content == EMERGENCY_OUTPUT_UNAVAILABLE && attachments.is_empty() {
+        if content == EMERGENCY_OUTPUT_UNAVAILABLE {
             continue;
         }
         *content = EMERGENCY_OUTPUT_UNAVAILABLE.into();
-        attachments.clear();
         let after = message.approx_tokens();
         saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
         elided.push(index);
@@ -180,10 +173,7 @@ fn omitted_attachment(attachment: &Attachment) -> String {
     format!(
         "[Attachment unavailable during emergency compaction: {} (object sha256: {}).]",
         attachment.filename,
-        Sha256::digest(&attachment.data)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
+        crate::store::sha256_hex(&attachment.data),
     )
 }
 
@@ -239,7 +229,7 @@ mod tests {
                 tool_call_id: "second".into(),
             },
         ];
-        let (projected, elided) = emergency_projection(&messages, 10_000, Some(1));
+        let (projected, elided) = emergency_projection(messages, 10_000, Some(1));
         assert_eq!(elided, [0]);
         assert!(matches!(
             &projected[0],
@@ -299,7 +289,7 @@ mod tests {
                 },
             ];
             for headroom in [0, 1, 100_000] {
-                let (projected, _) = emergency_projection(&messages, headroom, Some(2));
+                let (projected, _) = emergency_projection(messages.clone(), headroom, Some(2));
                 assert!(
                     matches!(&projected[0], Message::User { content: UserContent::Parts(parts) }
                     if parts.iter().all(|part| matches!(part, ContentPart::Text { .. })))
@@ -307,36 +297,7 @@ mod tests {
                 assert!(
                     matches!(&projected[1], Message::Tool { attachments, .. } if attachments.is_empty())
                 );
-                match (&messages[2], &projected[2]) {
-                    (Message::User { content: before }, Message::User { content: after }) => {
-                        assert_eq!(before.text(), after.text());
-                        if let UserContent::Parts(parts) = after {
-                            assert_eq!(
-                                parts
-                                    .iter()
-                                    .filter(|part| matches!(part, ContentPart::Attachment { .. }))
-                                    .count(),
-                                2
-                            );
-                        }
-                    }
-                    (
-                        Message::Tool {
-                            content: before,
-                            attachments: before_images,
-                            ..
-                        },
-                        Message::Tool {
-                            content: after,
-                            attachments: after_images,
-                            ..
-                        },
-                    ) => {
-                        assert_eq!(before, after);
-                        assert_eq!(before_images, after_images);
-                    }
-                    _ => panic!("protected message changed type"),
-                }
+                assert_eq!(projected[2], messages[2]);
             }
         }
     }

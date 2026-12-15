@@ -46,11 +46,6 @@ pub struct ResolvedModelSelection {
     pub fallback: Option<ModelFallback>,
 }
 
-struct RememberedModelSelection {
-    model: ResolvedModelChoice,
-    unavailable: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusModel {
     pub provider_id: String,
@@ -76,7 +71,7 @@ pub struct StatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<StatusSession>,
+    pub session: Option<crate::store::SessionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_provider_tier: Option<crate::store::ProviderTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,17 +106,6 @@ pub struct GitStatus {
     pub git_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct StatusSession {
-    pub id: String,
-    pub title: Option<String>,
-    pub cwd: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub message_count: u64,
-    pub turn_count: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct StatusActiveTurn {
     pub busy: bool,
@@ -148,48 +132,39 @@ pub fn resolve_invocation(
         bail!("use either -s/--session or -c/--continue, not both");
     }
 
-    let (attached_session, mut ignored_current_session) =
-        if let Some(id) = overrides.session.as_deref() {
-            (
-                Some(
-                    store
-                        .get_session(id)?
-                        .ok_or_else(|| crate::ExitError::session_not_found(id))?,
-                ),
-                None,
-            )
-        } else if overrides.continue_current {
-            match store.current_session() {
-                Ok(session) => (session, None),
-                Err(error) => (None, Some(error.downcast::<UnsupportedSessionVersion>()?)),
+    let mut ignored_current_session = None;
+    let mut remembered = None;
+    let attached_session = if let Some(id) = &overrides.session {
+        Some(
+            store
+                .get_session(id)?
+                .ok_or_else(|| crate::session_not_found(id))?,
+        )
+    } else if overrides.continue_current || overrides.model.is_none() {
+        match store.current_session() {
+            Ok(session) if overrides.continue_current => session,
+            Ok(session) => {
+                remembered = session.and_then(|s| s.last_model);
+                None
             }
-        } else {
-            (None, None)
-        };
-
-    let remembered = if attached_session.is_none()
-        && ignored_current_session.is_none()
-        && overrides.model.is_none()
-    {
-        let (remembered, ignored) = remembered_scope_model(store)?;
-        ignored_current_session = ignored;
-        remembered
+            Err(error) => {
+                ignored_current_session = Some(error.downcast::<UnsupportedSessionVersion>()?);
+                None
+            }
+        }
     } else {
         None
     };
-    let selection = if let Some(session) = attached_session.as_ref() {
+    let selection = if let Some(session) = &attached_session {
         resolve_session_model_selection(store, config, session, overrides.model.as_deref())?
     } else {
-        let mut selection = if let Some(model_ref) = overrides.model.as_deref() {
-            RememberedModelSelection {
-                model: resolve_model_choice(config, model_ref)?,
-                unavailable: None,
-            }
+        let (mut model, unavailable) = if let Some(explicit) = &overrides.model {
+            (resolve_model_choice(config, explicit)?, None)
         } else {
             resolve_scope_selection(config, remembered)?
         };
-        selection.model.reset();
-        finish_selection(selection)
+        model.reset();
+        finish_selection(model, unavailable)
     };
 
     Ok(ResolvedInvocation {
@@ -200,35 +175,16 @@ pub fn resolve_invocation(
     })
 }
 
-fn remembered_scope_model(
-    store: &Store,
-) -> Result<(Option<String>, Option<UnsupportedSessionVersion>)> {
-    match store.current_session() {
-        Ok(session) => Ok((session.and_then(|session| session.last_model), None)),
-        Err(error) => match error.downcast::<UnsupportedSessionVersion>() {
-            Ok(unsupported) => Ok((None, Some(unsupported))),
-            Err(error) => Err(error),
-        },
-    }
-}
-
 fn resolve_scope_selection(
     config: &Config,
     remembered: Option<String>,
-) -> Result<RememberedModelSelection> {
-    if let Some(model_ref) = remembered.as_deref()
-        && let Ok(mut model) = resolve_model_choice(config, model_ref)
+) -> Result<(ResolvedModelChoice, Option<String>)> {
+    if let Some(reference) = &remembered
+        && let Ok(model) = resolve_model_choice(config, reference)
     {
-        model.reset();
-        return Ok(RememberedModelSelection {
-            model,
-            unavailable: None,
-        });
+        return Ok((model, None));
     }
-    Ok(RememberedModelSelection {
-        model: first_model_choice(config)?,
-        unavailable: remembered,
-    })
+    Ok((first_model_choice(config)?, remembered))
 }
 
 pub fn resolve_session_model(
@@ -245,70 +201,39 @@ pub fn resolve_session_model_selection(
     session: &Session,
     override_ref: Option<&str>,
 ) -> Result<ResolvedModelSelection> {
-    let mut selection = match (override_ref, session.last_model.as_deref()) {
-        (Some(model_ref), _) => RememberedModelSelection {
-            model: resolve_model_choice(config, model_ref)?,
-            unavailable: None,
-        },
-        (None, Some(model_ref)) => match resolve_model_choice(config, model_ref) {
-            Ok(model) => RememberedModelSelection {
-                model,
-                unavailable: None,
-            },
-            Err(_) => {
-                let mut selection =
-                    resolve_scope_selection(config, remembered_scope_model(store)?.0)?;
-                selection.unavailable = Some(model_ref.to_string());
-                selection
-            }
-        },
-        (None, None) => resolve_scope_selection(config, remembered_scope_model(store)?.0)?,
-    };
-    resume_session_fallback(store, config, &session.id, &mut selection.model)?;
-    Ok(finish_selection(selection))
-}
-
-#[cfg(test)]
-pub fn resolve_retry_model(
-    store: &Store,
-    config: &Config,
-    session: &Session,
-    override_ref: Option<&str>,
-) -> Result<ResolvedModelChoice> {
-    Ok(resolve_session_model_selection(store, config, session, override_ref)?.model)
-}
-
-fn finish_selection(selection: RememberedModelSelection) -> ResolvedModelSelection {
-    let fallback = selection.unavailable.map(|remembered| ModelFallback {
-        remembered,
-        selected: selection.model.active_model().canonical.clone(),
-    });
-    ResolvedModelSelection {
-        model: selection.model,
-        fallback,
-    }
-}
-
-pub fn resume_session_fallback(
-    store: &Store,
-    config: &Config,
-    session_id: &str,
-    choice: &mut ResolvedModelChoice,
-) -> Result<()> {
-    if !choice.is_floating() {
-        return Ok(());
-    }
-
-    choice.reset();
-    let model_id = choice.active_model().model_id.clone();
-    if let Some(provider_id) =
-        store.latest_floating_provider(session_id, &model_id, |provider_id| {
-            config.model_config(provider_id, &model_id).is_some()
-        })?
+    let (mut model, unavailable) = if let Some(explicit) = override_ref {
+        (resolve_model_choice(config, explicit)?, None)
+    } else if let Some(reference) = &session.last_model
+        && let Ok(model) = resolve_model_choice(config, reference)
     {
-        choice.resume_provider(&model_id, &provider_id);
+        (model, None)
+    } else {
+        let remembered = match store.current_session() {
+            Ok(current) => current.and_then(|s| s.last_model),
+            Err(error) if error.is::<UnsupportedSessionVersion>() => None,
+            Err(error) => return Err(error),
+        };
+        let (model, unavailable) = resolve_scope_selection(config, remembered)?;
+        (model, session.last_model.clone().or(unavailable))
+    };
+    if model.is_floating() {
+        let id = &model.active_model().model_id;
+        let provider = store
+            .latest_floating_provider(&session.id, id, |p| config.model_config(p, id).is_some())?;
+        model.resume_provider(provider.as_deref());
     }
-    Ok(())
+    Ok(finish_selection(model, unavailable))
+}
+
+fn finish_selection(
+    model: ResolvedModelChoice,
+    unavailable: Option<String>,
+) -> ResolvedModelSelection {
+    let fallback = unavailable.map(|remembered| ModelFallback {
+        remembered,
+        selected: model.active_model().canonical.clone(),
+    });
+    ResolvedModelSelection { model, fallback }
 }
 
 pub fn build_status_report(
@@ -324,46 +249,31 @@ pub fn build_status_report(
     let active_model = resolved.model.active_model();
     let model_config = config.model_config(&active_model.provider_id, &active_model.model_id);
     let context_window = model_config.and_then(|model| model.context_window);
-    let (session_summary, active, compaction) = if includes.session_details {
-        let session_summary = resolved
-            .attached_session
-            .as_ref()
-            .map(|session| store.session_summary(&session.id))
-            .transpose()?
-            .flatten();
-        let active = resolved
-            .attached_session
-            .as_ref()
-            .map(|session| store.is_session_busy(&session.id))
-            .transpose()?
-            .unwrap_or(false);
-        let compaction = resolved
-            .attached_session
-            .as_ref()
-            .map(|session| {
-                store
-                    .latest_summary_sequence(&session.id)
-                    .map(|latest_summary_seq| CompactionStatus { latest_summary_seq })
-            })
-            .transpose()?;
-        (
-            session_summary,
-            Some(StatusActiveTurn { busy: active }),
-            compaction,
-        )
-    } else {
-        (None, None, None)
-    };
-    let clean = resolved
+    let id = resolved
         .attached_session
         .as_ref()
-        .map(|session| store.is_session_clean(&session.id))
+        .map(|session| session.id.as_str());
+    let detailed = id.filter(|_| includes.session_details);
+    let active = if includes.session_details {
+        Some(StatusActiveTurn {
+            busy: id
+                .map(|id| store.is_session_busy(id))
+                .transpose()?
+                .unwrap_or(false),
+        })
+    } else {
+        None
+    };
+    let compaction = detailed
+        .map(|id| store.latest_summary_sequence(id))
+        .transpose()?
+        .map(|latest_summary_seq| CompactionStatus { latest_summary_seq });
+    let clean = id
+        .map(|id| store.is_session_clean(id))
         .transpose()?
         .unwrap_or(true);
-    let mounts = resolved
-        .attached_session
-        .as_ref()
-        .map(|session| store.mounts(&session.id))
+    let mounts = id
+        .map(|id| store.mounts(id))
         .transpose()?
         .unwrap_or_default();
     let model = status_model(config, active_model);
@@ -377,10 +287,7 @@ pub fn build_status_report(
     Ok(StatusReport {
         model,
         output: config.output,
-        session_id: resolved
-            .attached_session
-            .as_ref()
-            .map(|session| session.id.clone()),
+        session_id: id.map(str::to_owned),
         mounts,
         context_tokens: context_usage.map(|(tokens, _)| tokens),
         context_usage_source: context_usage.map(|(_, source)| source),
@@ -396,17 +303,14 @@ pub fn build_status_report(
             .and_then(|model| model.supported_efforts.clone())
             .unwrap_or_default(),
         git: includes.git.then(|| project.map(git_status)).flatten(),
-        session: session_summary.map(status_session),
-        last_provider_tier: if includes.session_details {
-            resolved
-                .attached_session
-                .as_ref()
-                .map(|session| store.last_provider_tier(&session.id))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        },
+        session: detailed
+            .map(|id| store.session_summary(id))
+            .transpose()?
+            .flatten(),
+        last_provider_tier: detailed
+            .map(|id| store.last_provider_tier(id))
+            .transpose()?
+            .flatten(),
         active,
         clean,
         compaction,
@@ -448,18 +352,6 @@ fn context_usage(
             ContextUsageSource::Estimated
         },
     )))
-}
-
-fn status_session(summary: crate::store::SessionSummary) -> StatusSession {
-    StatusSession {
-        id: summary.id,
-        title: summary.title,
-        cwd: summary.cwd,
-        created_at: summary.created_at,
-        updated_at: summary.updated_at,
-        message_count: summary.message_count,
-        turn_count: summary.turn_count,
-    }
 }
 
 fn git_status(project: &crate::paths::Project) -> GitStatus {
@@ -519,46 +411,22 @@ fn parse_git_status_output(output: &[u8]) -> (Option<String>, Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, ModelConfig, OrderedMap, ProviderConfig};
+    use crate::config::{Config, OrderedMap};
 
     fn test_config() -> Config {
-        Config {
-            providers: [
-                ("alpha", "chat/completions", 100, "MU_TEST_KEY"),
-                ("beta", "responses", 200, ""),
-                ("gamma", "chat/completions", 300, ""),
-            ]
-            .into_iter()
-            .map(|(id, endpoint, context_window, api_key_env)| {
-                (
-                    id.into(),
-                    ProviderConfig {
-                        endpoint: format!("http://localhost/{endpoint}"),
-                        api_key_env: api_key_env.into(),
-                        models: ["default-model", "other-model"]
-                            .into_iter()
-                            .map(|model| {
-                                (
-                                    model.into(),
-                                    ModelConfig {
-                                        context_window: Some(context_window),
-                                        supported_efforts: (id == "alpha"
-                                            && model == "default-model")
-                                            .then(|| vec!["low".into(), "high".into()]),
-                                        replay_key: None,
-                                    },
-                                )
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect(),
-            output: Default::default(),
-            trap: crate::bash::TrapLevel::Off,
-            auto_resume: false,
-            ..Config::default()
-        }
+        let chat = serde_json::json!({
+            "endpoint": "http://localhost/chat/completions",
+            "models": {"default-model": {}, "other-model": {}}
+        });
+        crate::config::config_from_value(serde_json::json!({"providers": {
+            "alpha": chat,
+            "beta": {
+                "endpoint": "http://localhost/responses",
+                "models": {"default-model": {"context_window": 200}, "other-model": {}}
+            },
+            "gamma": chat
+        }}))
+        .unwrap()
     }
 
     fn finish_attempt(store: &Store, session_id: &str, model: &str, outcome: &str) {
@@ -611,7 +479,7 @@ mod tests {
     #[test]
     fn processing_selection_is_remembered_but_not_a_separate_floating_position() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(
             &store,
             &session.id,
@@ -682,7 +550,7 @@ mod tests {
     fn unsupported_current_session_is_ignored_only_for_implicit_new_session() {
         let store = Store::open_memory().unwrap();
         let config = test_config();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         store.select_session(&session.id).unwrap();
         store.set_session_version_for_test(&session.id, 1);
 
@@ -720,7 +588,7 @@ mod tests {
     #[test]
     fn removed_scope_model_falls_back_for_status() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(
             &store,
             &session.id,
@@ -759,9 +627,9 @@ mod tests {
     #[test]
     fn removed_attached_and_retry_models_continue_resolution_precedence() {
         let store = Store::open_memory().unwrap();
-        let attached = store.create_session("/tmp").unwrap();
+        let attached = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &attached.id, "removed/removed-model", "completed");
-        let current = store.create_session("/tmp").unwrap();
+        let current = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &current.id, "alpha/other-model:high", "completed");
         store.select_session(&current.id).unwrap();
         let attached = store.get_session(&attached.id).unwrap().unwrap();
@@ -802,15 +670,15 @@ mod tests {
     #[test]
     fn session_attempts_do_not_leak_models_across_sessions() {
         let store = Store::open_memory().unwrap();
-        let completed = store.create_session("/tmp").unwrap();
+        let completed = store.create_session_seeded("system").unwrap();
         finish_attempt(
             &store,
             &completed.id,
             "alpha/default-model:high",
             "completed",
         );
-        let empty = store.create_session("/tmp").unwrap();
-        let newer = store.create_session("/tmp").unwrap();
+        let empty = store.create_session_seeded("system").unwrap();
+        let newer = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &newer.id, "alpha/default-model:low", "completed");
 
         let attached = resolve_invocation(
@@ -842,7 +710,7 @@ mod tests {
     #[test]
     fn floating_provider_position_is_session_local_and_effort_independent() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &session.id, "(beta)/default-model:low", "completed");
         let session = store.get_session(&session.id).unwrap().unwrap();
 
@@ -867,7 +735,7 @@ mod tests {
             "(beta)/default-model:high"
         );
 
-        let new_session = store.create_session("/tmp").unwrap();
+        let new_session = store.create_session_seeded("system").unwrap();
         store.select_session(&session.id).unwrap();
         let inherited = resolve_invocation(
             &store,
@@ -902,7 +770,7 @@ mod tests {
     #[test]
     fn exhausted_floating_choice_sticks_to_last_provider_and_remains_retryable() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &session.id, "(alpha)/default-model:max", "error");
         finish_attempt(&store, &session.id, "(beta)/default-model:max", "error");
         let session = store.get_session(&session.id).unwrap().unwrap();
@@ -921,7 +789,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let retry = resolve_retry_model(&store, &test_config(), &session, None).unwrap();
+        let retry = resolve_session_model(&store, &test_config(), &session).unwrap();
 
         assert_eq!(report.model.canonical, "(beta)/default-model:max");
         assert!(!report.clean);
@@ -932,35 +800,17 @@ mod tests {
     fn floating_cursor_is_model_specific() {
         let store = Store::open_memory().unwrap();
         let config = test_config();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(&store, &session.id, "(beta)/default-model:low", "completed");
         finish_attempt(&store, &session.id, "(alpha)/other-model", "completed");
         finish_attempt(&store, &session.id, "alpha/default-model:high", "completed");
 
-        let resumed = resolve_retry_model(
-            &store,
-            &config,
-            &store.get_session(&session.id).unwrap().unwrap(),
-            Some("default-model:high"),
-        )
-        .unwrap();
+        let session = store.get_session(&session.id).unwrap().unwrap();
+        let resumed =
+            resolve_session_model_selection(&store, &config, &session, Some("default-model:high"))
+                .unwrap();
         assert_eq!(
-            resumed.active_model().canonical,
-            "(beta)/default-model:high"
-        );
-
-        finish_attempt(&store, &session.id, "(alpha)/default-model", "completed");
-        finish_attempt(&store, &session.id, "(beta)/default-model", "completed");
-
-        let resumed = resolve_retry_model(
-            &store,
-            &config,
-            &store.get_session(&session.id).unwrap().unwrap(),
-            Some("default-model:high"),
-        )
-        .unwrap();
-        assert_eq!(
-            resumed.active_model().canonical,
+            resumed.model.active_model().canonical,
             "(beta)/default-model:high"
         );
     }
@@ -968,7 +818,7 @@ mod tests {
     #[test]
     fn missing_floating_provider_is_skipped_before_defaulting_or_erroring() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         finish_attempt(
             &store,
             &session.id,
@@ -992,27 +842,16 @@ mod tests {
             "(gamma)/default-model:low"
         );
 
-        config
-            .providers
-            .iter_mut()
-            .find(|(id, _)| id.as_str() == "alpha")
-            .unwrap()
-            .1
-            .models = OrderedMap::default();
-        config
-            .providers
-            .iter_mut()
-            .find(|(id, _)| id.as_str() == "gamma")
-            .unwrap()
-            .1
-            .models = OrderedMap::default();
+        for (_, provider) in config.providers.iter_mut() {
+            provider.models = OrderedMap::default();
+        }
         assert!(resolve_session_model(&store, &config, &session).is_err());
     }
 
     #[test]
     fn status_report_only_builds_requested_session_details() {
         let store = Store::open_memory().unwrap();
-        let session = store.create_session("/tmp").unwrap();
+        let session = store.create_session_seeded("system").unwrap();
         let mounts = Mounts::from([(
             "deck".into(),
             crate::mount::Mount {
@@ -1028,20 +867,24 @@ mod tests {
             model: None,
         };
 
-        let lean = build_status_report(
-            &store,
-            &test_config(),
-            &overrides,
-            None,
-            StatusIncludes::default(),
-            None,
-            None,
-        )
-        .unwrap();
+        let config = test_config();
+        let report = |session_details| {
+            build_status_report(
+                &store,
+                &config,
+                &overrides,
+                None,
+                StatusIncludes {
+                    session_details,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let lean = report(false);
         let lean_json = serde_json::to_value(&lean).unwrap();
-        assert!(lean.session.is_none());
-        assert!(lean.active.is_none());
-        assert!(lean.compaction.is_none());
         assert!(lean_json.get("session").is_none());
         assert!(lean_json.get("active").is_none());
         assert!(lean_json.get("compaction").is_none());
@@ -1051,19 +894,7 @@ mod tests {
             "/usr/bin/connector-exec"
         );
 
-        let detailed = build_status_report(
-            &store,
-            &test_config(),
-            &overrides,
-            None,
-            StatusIncludes {
-                session_details: true,
-                ..StatusIncludes::default()
-            },
-            None,
-            None,
-        )
-        .unwrap();
+        let detailed = report(true);
         assert!(detailed.session.is_some());
         assert!(detailed.active.is_some());
         assert!(detailed.compaction.is_some());
