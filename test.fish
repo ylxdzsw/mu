@@ -87,6 +87,7 @@ mkdir "$fake_bin"
 
 begin
     printf '%s\n' '#!/bin/sh'
+    printf '%s\n' 'if [ "$*" = "sessions --json --limit 10" ]; then printf "%s\n" "$TEST_SESSIONS"; exit 0; fi'
     printf '%s\n' 'if [ "$1" = status ]; then'
     printf '%s\n' '  [ -z "$TEST_CAPTURE_STATUS" ] || printf "%s\n" "$*" >>"$TEST_CAPTURE_STATUS"'
     printf '%s\n' '  model=local/test'
@@ -248,7 +249,14 @@ set bare_suffix_candidates (_mu_fish_model_candidates 'gpt@' $model_records)
 contains gpt@fast $bare_suffix_candidates; or fail 'completes @fast for bare model refs'
 contains gpt@default $bare_suffix_candidates; or fail 'completes @default for bare model refs'
 contains gpt@ultrafast $bare_suffix_candidates; or fail 'completes @ultrafast for bare model refs'
-_mu_fish_install_model_completion
+_mu_fish_install_completions
+set -gx TEST_SESSIONS '[{"id":"ses_z0000000","title":"Newest\nrequest","updated_at":"2026-01-03T02:03:04.567Z"},{"id":"ses_a0000000","title":null,"updated_at":"2026-01-02T02:03:04.567Z"}]'
+set sessions (complete -C '/load ')
+assert_equal (string join , (string split -f1 \t -- $sessions)) ses_z0000000,ses_a0000000 '/load offers IDs in activity order'
+assert_contains "$sessions[1]" 'Newest request' '/load flattens titles in descriptions'
+assert_contains "$sessions[2]" '(untitled)' '/load describes empty sessions'
+assert_equal (count (complete -C '/load Newest')) 0 '/load does not match titles'
+assert_equal (string split -f1 \t -- (complete -C '/load ses_a')) ses_a0000000 '/load completes a partial ID'
 assert_equal (complete -C '/model openai/gpt:high@ul') openai/gpt:high@ultrafast 'completes a partial tier after effort'
 set qualified_suffix_candidates (_mu_fish_model_candidates 'openai/gpt@' $model_records)
 contains openai/gpt@fast $qualified_suffix_candidates; or fail 'completes suffix for provider-qualified model refs'

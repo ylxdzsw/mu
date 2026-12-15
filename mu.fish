@@ -526,13 +526,27 @@ function _mu_fish_native_model_candidates
     _mu_fish_model_candidates "$fragment"
 end
 
-function _mu_fish_install_model_completion
-    complete -e -p /model
+function _mu_fish_session_candidates
+    string match -qr '^/load [^[:space:]]*$' -- (commandline -c); or return
+    # Fish can also match against descriptions. Keep the search on IDs only.
+    mu sessions --json --limit 10 2>/dev/null | jq -r --arg fragment "$(commandline -ct)" '
+        (now | strflocaltime("%F")) as $today
+        | .[] | select(.id | contains($fragment | ascii_downcase))
+        | (.updated_at[:19] + "Z" | fromdateiso8601
+           | strflocaltime(if strflocaltime("%F") == $today then "%H:%M" else "%b %e" end)) as $time
+        | ((.title // "(untitled)") | gsub("[[:space:][:cntrl:]]+"; " ")) as $title
+        | "\(.id)\t\($time)  \($title)"
+    ' 2>/dev/null
+end
+
+function _mu_fish_install_completions
+    _mu_fish_remove_completions
+    complete -k -f -p /load -a '(_mu_fish_session_candidates)'
     complete -k -f -p /model -a '(_mu_fish_native_model_candidates)'
 end
 
-function _mu_fish_remove_model_completion
-    complete -e -p /model
+function _mu_fish_remove_completions
+    complete -e -p /model -p /load
 end
 
 function _mu_fish_require_active_session --argument-names slash_command
@@ -789,6 +803,11 @@ function _mu_fish_complete_slash
     set -l cursor (commandline -C)
     set -l left (string sub --length $cursor -- "$buffer")
 
+    if string match -q '/load *' -- "$left"
+        commandline -f complete
+        return
+    end
+
     if string match -q '/model *' -- "$left"
         commandline -f complete
         set -l after_buffer (commandline)
@@ -844,7 +863,7 @@ function _mu_fish_enter_mode
     set -g _MU_FISH_SAVED_BIND_MODE $fish_bind_mode
     test -n "$_MU_FISH_SAVED_BIND_MODE"; or set -g _MU_FISH_SAVED_BIND_MODE default
     set fish_bind_mode mumode
-    _mu_fish_install_model_completion
+    _mu_fish_install_completions
 end
 
 function _mu_fish_exit_mode
@@ -853,7 +872,7 @@ function _mu_fish_exit_mode
     _mu_fish_reset_history_navigation
     set -g _MU_FISH_MODE shell
     set fish_bind_mode "$_MU_FISH_SAVED_BIND_MODE"
-    _mu_fish_remove_model_completion
+    _mu_fish_remove_completions
 end
 
 function _mu_fish_tab
@@ -1091,8 +1110,8 @@ end
 
 _mu_fish_adopt_seeded_bundle
 if test "$_MU_FISH_MODE" = mu
-    _mu_fish_install_model_completion
+    _mu_fish_install_completions
 else
-    _mu_fish_remove_model_completion
+    _mu_fish_remove_completions
 end
 status is-interactive; and _mu_fish_configure_keymap

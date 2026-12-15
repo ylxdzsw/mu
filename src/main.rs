@@ -144,6 +144,10 @@ enum Command {
         /// Examine only the N most recently modified journals; display by activity time
         #[arg(long, default_value_t = 20)]
         limit: usize,
+
+        /// Print a JSON array of session records
+        #[arg(long)]
+        json: bool,
     },
     /// Print a session transcript
     Transcript {
@@ -625,20 +629,24 @@ async fn run() -> Result<()> {
             println!("{}", session.id);
             return Ok(());
         }
-        Some(Command::Sessions { limit }) => {
+        Some(Command::Sessions { limit, json }) => {
             let store_path = scope.state_dir();
-            if !store_path.join("sessions").exists() {
-                return Ok(());
-            }
-            let store = store::Store::open(&store_path)?;
-            let listing = store.list_sessions(limit)?;
+            let listing = if store_path.join("sessions").exists() {
+                store::Store::open(&store_path)?.list_sessions(limit)?
+            } else {
+                store::SessionListing::default()
+            };
             for error in &listing.skipped {
                 warn_unsupported_session(error, "skipping it");
             }
-            for (s, updated) in listing.sessions {
-                let title = session_listing_title(s.title.as_deref());
-                let model = s.last_model.unwrap_or_else(|| "-".into());
-                println!("{}  {}  {}  {}", s.id, title, model, updated);
+            if json {
+                println!("{}", serde_json::to_string(&listing.sessions)?);
+            } else {
+                for s in listing.sessions {
+                    let title = session_listing_title(s.title.as_deref());
+                    let model = s.last_model.unwrap_or_else(|| "-".into());
+                    println!("{}  {}  {}  {}", s.id, title, model, s.updated_at);
+                }
             }
             return Ok(());
         }

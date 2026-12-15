@@ -75,8 +75,17 @@ pub struct ProviderTier {
     pub actual: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct ListedSession {
+    pub id: String,
+    pub title: Option<String>,
+    pub last_model: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Default)]
 pub struct SessionListing {
-    pub sessions: Vec<(Session, String)>,
+    pub sessions: Vec<ListedSession>,
     pub skipped: Vec<UnsupportedSessionVersion>,
 }
 
@@ -819,11 +828,11 @@ impl Store {
     }
 
     pub fn list_sessions(&self, limit: usize) -> Result<SessionListing> {
+        if limit == 0 {
+            return Ok(SessionListing::default());
+        }
         let mut sessions = Vec::new();
         let mut skipped = Vec::new();
-        if limit == 0 {
-            return Ok(SessionListing { sessions, skipped });
-        }
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
@@ -848,10 +857,14 @@ impl Store {
                 },
             };
             let session = project_session(&journal);
-            let updated = activity_at(&journal).to_string();
-            sessions.push((session, updated));
+            sessions.push(ListedSession {
+                id: session.id,
+                title: session.title,
+                last_model: session.last_model,
+                updated_at: activity_at(&journal).to_string(),
+            });
         }
-        sessions.sort_by(|left, right| right.1.cmp(&left.1));
+        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
         skipped.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         Ok(SessionListing { sessions, skipped })
     }
@@ -4409,7 +4422,7 @@ mod tests {
             listing
                 .sessions
                 .iter()
-                .map(|(session, at)| (session.id.as_str(), at.as_str()))
+                .map(|s| (s.id.as_str(), s.updated_at.as_str()))
                 .collect::<Vec<_>>(),
             vec![
                 (ids[1].as_str(), "2026-01-02T00:00:00.000Z"),
@@ -4469,7 +4482,7 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), before);
         let listing = store.list_sessions(20).unwrap();
         assert_eq!(listing.sessions.len(), 1);
-        assert_eq!(listing.sessions[0].0.id, supported.id);
+        assert_eq!(listing.sessions[0].id, supported.id);
         assert_eq!(listing.skipped, [expected]);
     }
 

@@ -187,12 +187,18 @@ refuses a nested Mu project unless `--force` is explicit.
 Create a model-free session and print its id. It does not select that session
 as `current-session`.
 
-### `mu sessions [--limit <count>]`
+### `mu sessions [--limit <count>] [--json]`
 
 Examine the N most recently modified session journals in the active scope,
 then list supported sessions in descending journal activity-time order. The
 default limit is 20; `--limit 0` examines none. Displayed timestamps and other
 session details come from journal events, not filesystem modification times.
+
+`--json` prints an array in the same order, with `id`, `title`, `last_model`,
+and `updated_at` (UTC) for each session. Missing titles and models are `null`.
+The zsh and Fish plugins use `mu sessions --json --limit 10` for `/load` Tab
+completion. Only session IDs are completed; titles and local activity times
+are displayed as descriptions.
 
 Selected journals written in an unsupported version are skipped with a warning;
 incompletely initialized journals are also skipped. Neither is backfilled from

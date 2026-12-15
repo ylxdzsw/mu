@@ -681,6 +681,10 @@ mkdir -p -- "$interactive_fake_bin"
 
 cat > "$interactive_fake_bin/mu" <<'EOF'
 #!/bin/sh
+if [ "$*" = "sessions --json --limit 10" ]; then
+  printf '%s\n' '[{"id":"ses_z0000000","title":"Newest\nrequest","updated_at":"2026-01-03T02:03:04.567Z"},{"id":"ses_a0000000","title":null,"updated_at":"2026-01-02T02:03:04.567Z"}]'
+  exit 0
+fi
 if [ "$1" = "status" ]; then
   model=prompt-test-model
   include_commands=0
@@ -957,6 +961,20 @@ interactive_status=0
 normalized=$(perl -pe 's/\e\[[0-?]*[ -\/]*[@-~]//g' "$slash_completion_transcript" | col -b)
 [[ "$normalized" == *$'[mu] next turns in this scope will use openai/gpt\n'* ]] || fail "Tab should use zsh matcher rules to complete /MO to /model"
 [[ ! -e "$interactive_capture_calls" || ! -s "$interactive_capture_calls" ]] || fail "completed model slash command should not submit a prompt"
+
+load_completion_transcript=$tmpdir/load-completion-transcript
+interactive_status=0
+{
+  send_interactive_setup "$interactive_setup; _mu_test_load() { zle -I; print -r -- \"[draft=\$BUFFER]\"; BUFFER=; }; zle -N _mu_test_load; bindkey -M mumode '^T' _mu_test_load"
+  print -rn -- $'\t/lo\t\t'
+  sleep 0.4
+  print -rn -- $'\t\x14\x04'
+} | timeout 10 script -qfec 'TERM=xterm-256color zsh -df' "$load_completion_transcript" >/dev/null || interactive_status=$?
+(( interactive_status == 0 )) || fail "load completion transcript exited with status $interactive_status"
+raw_transcript=$(<"$load_completion_transcript")
+[[ "$raw_transcript" == *'ses_z0000000'*'Newest request'*'ses_a0000000'*'(untitled)'*'[draft=/load ses_z0000000]'* ]] ||
+  fail "first /load Tab lists recent sessions in order; next Tab inserts only the first ID"
+[[ ! -s "$interactive_capture_calls" ]] || fail "load completion should not replay a transcript"
 
 common_prefix_transcript=$tmpdir/common-prefix-transcript
 common_prefix_setup="$interactive_setup; _mu_test_common_prefix_completion() { BUFFER='/mod'; CURSOR=\${#BUFFER}; _mu_zsh_complete_slash; zle -I; print -r -- \"[completion-buffer=\$BUFFER cursor=\$CURSOR]\"; BUFFER='/model o'; CURSOR=\${#BUFFER}; _mu_zsh_complete_slash; zle -I; print -r -- \"[model-prefix-buffer=\$BUFFER cursor=\$CURSOR]\"; BUFFER=; CURSOR=0; _mu_zsh_reset_mode_prompt; }; zle -N _mu_test_common_prefix_completion; bindkey -M mumode '^T' _mu_test_common_prefix_completion"

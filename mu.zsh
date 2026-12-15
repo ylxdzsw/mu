@@ -403,6 +403,17 @@ _mu_zsh_has_custom_slash_command() {
   return 1
 }
 
+_mu_zsh_session_rows() {
+  mu sessions --json --limit 10 2>/dev/null | jq -r '
+    (now | strflocaltime("%F")) as $today
+    | .[]
+    | (.updated_at[:19] + "Z" | fromdateiso8601
+       | strflocaltime(if strflocaltime("%F") == $today then "%H:%M " else "%b %e" end)) as $time
+    | ((.title // "(untitled)") | gsub("[[:space:][:cntrl:]]+"; " ")) as $title
+    | "\(.id)  \($time)  \($title)"
+  ' 2>/dev/null
+}
+
 _mu_zsh_models_json() {
   local -a command
   command=(mu status --json --include-models)
@@ -494,17 +505,9 @@ _mu_zsh_slash_completion_context() {
   [[ "$BUFFER" == /* ]] || return 1
   left=${BUFFER[1,$CURSOR]}
 
-  if [[ "$left" == "/model "* ]]; then
-    left=${left#"/model "}
-    [[ "$left" != *[[:space:]]* ]]
-    return
-  fi
-
-  if [[ "$left" == "/trap "* ]]; then
-    left=${left#"/trap "}
-    [[ "$left" != *[[:space:]]* ]]
-    return
-  fi
+  case "$left" in
+    '/load '*|'/model '*|'/trap '*) left=${left#* } ;;
+  esac
 
   [[ "$left" != *[[:space:]]* ]]
 }
@@ -546,9 +549,19 @@ _mu_zsh_complete_candidates() {
   local adapter=$1
   local left=${BUFFER[1,$CURSOR]} arg effort_suffix expl
   local group=mu-slash-command description='mu slash command' suffix=' '
-  local -a candidates effort_suffixes ordering
+  local -a candidates effort_suffixes ordering display
 
-  if [[ "$left" == "/model "* ]]; then
+  if [[ "$left" == "/load "* ]]; then
+    # Fetch lazily: cycling a native menu doesn't need another journal scan.
+    (( ${+_mu_zsh_session_display} )) || local -a _mu_zsh_session_display
+    if (( ! ${#_mu_zsh_session_display[@]} )); then
+      _mu_zsh_session_display=("${(@f)$(_mu_zsh_session_rows)}")
+    fi
+    [[ -n "$_mu_zsh_session_display[1]" ]] || return 1
+    candidates=("${(@)_mu_zsh_session_display%% *}")
+    display=(-l -d _mu_zsh_session_display)
+    group=mu-session description=session suffix=''
+  elif [[ "$left" == "/model "* ]]; then
     # Direct native/list-choices entry points also get one local snapshot.
     if (( ! ${+_mu_zsh_completion_models} )); then
       local _mu_zsh_completion_models
@@ -585,10 +598,15 @@ _mu_zsh_complete_candidates() {
 
   if [[ "$adapter" == compsys ]]; then
     _wanted "${ordering[@]}" "$group" expl "$description" \
-      compadd -Q -S "$suffix" -- "${candidates[@]}"
+      compadd -Q -S "$suffix" "${display[@]}" -- "${candidates[@]}"
   else
     (( ${#ordering[@]} )) && ordering+=("$group")
-    compadd "${ordering[@]}" -Q -S "$suffix" -- "${candidates[@]}"
+    compadd "${ordering[@]}" -Q -S "$suffix" "${display[@]}" -- "${candidates[@]}"
+  fi || return 1
+
+  # Set this after _wanted applies styles, so inserting ses_ also lists choices.
+  if [[ "$left" == "/load " && -v compstate ]]; then
+    compstate[list]=list
   fi
 }
 
@@ -604,7 +622,7 @@ _mu_zsh_complete_slash() {
   local before_left=${BUFFER[1,$CURSOR]}
   local completion_mode=complete
   local model_arg effort
-  local -a display_efforts effort_suffixes
+  local -a display_efforts effort_suffixes _mu_zsh_session_display
 
   _mu_zsh_slash_completion_context || return 1
   if [[ "$before_left" == "/model "* ]]; then
