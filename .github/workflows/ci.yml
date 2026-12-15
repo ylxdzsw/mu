@@ -270,10 +270,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: aarch64
             file_arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x86_64
             file_arch: x86_64
     runs-on: ${{ matrix.runner }}
