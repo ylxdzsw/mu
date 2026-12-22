@@ -46,6 +46,7 @@ use runtime::{
 #[derive(Parser, Debug)]
 #[command(
     name = "mu",
+    version,
     about = "Fast terminal agent harness",
     args_conflicts_with_subcommands = true,
     subcommand_precedence_over_arg = true
@@ -802,7 +803,7 @@ async fn run() -> Result<()> {
             };
 
             // Nothing to resume on a session whose last turn already finished.
-            if store.is_session_clean(&session.id)? && store.queued_prompt(&session.id)?.is_none() {
+            if store.is_session_clean(&session.id)? {
                 if output != OutputFormat::Final {
                     println!("session is already complete; nothing to retry");
                 }
@@ -1076,6 +1077,7 @@ async fn run_turn_from_source(
         &cwd.display().to_string(),
         git_worktree_root.as_deref(),
         &prompt_content,
+        &active_model.canonical,
         trap,
     )?;
     drop(prompt_content);
@@ -1407,7 +1409,7 @@ fn print_status_report(report: &StatusReport) {
         report.supported_effort_levels.join(", ")
     };
 
-    println!("model: {}", report.model.canonical);
+    println!("model: {}", report.model.display);
     println!("replay key: {}", report.model.replay_key);
     println!("session: {session}");
     println!("context: {context}");

@@ -106,7 +106,8 @@ begin
     printf '%s\n' '  done'
     printf '%s\n' '  [ "$session" = ses_missing ] && exit 1'
     printf '%s\n' '  [ "$model" = unknown ] && exit 1'
-    printf '%s\n' '  [ "$model" = gpt ] && model=openai/gpt'
+    printf '%s\n' '  display=$model'
+    printf '%s\n' '  [ "$model" = gpt ] && display="(openai)/gpt"'
     printf '%s\n' '  session_json=null'
     printf '%s\n' '  [ -n "$session" ] && session_json="\"$session\""'
     printf '%s\n' '  if [ "$include_models" -eq 1 ]; then'
@@ -114,7 +115,7 @@ begin
     printf '%s\n' '  elif [ "$include_commands" -eq 1 ]; then'
     printf '%s\n' '    printf "%s\n" "{\"model\":{\"canonical\":\"$model\"},\"output\":\"concise\",\"session_id\":$session_json,\"context_tokens\":25,\"context_window\":100,\"project_root\":\"$TEST_PROJECT_ROOT\",\"clean\":true,\"commands\":[{\"name\":\"review.md\"}]}"'
     printf '%s\n' '  else'
-    printf '%s\n' '    printf "%s\n" "{\"model\":{\"canonical\":\"$model\"},\"output\":\"concise\",\"session_id\":$session_json,\"context_tokens\":75,\"context_window\":100,\"compaction_soft_threshold_tokens\":70,\"context_usage_source\":\"estimated\",\"project_root\":\"$TEST_PROJECT_ROOT\",\"clean\":true}"'
+    printf '%s\n' '    printf "%s\n" "{\"model\":{\"canonical\":\"$model\",\"display\":\"$display\"},\"output\":\"concise\",\"session_id\":$session_json,\"context_tokens\":75,\"context_window\":100,\"compaction_soft_threshold_tokens\":70,\"context_usage_source\":\"estimated\",\"project_root\":\"$TEST_PROJECT_ROOT\",\"clean\":true}"'
     printf '%s\n' '  fi'
     printf '%s\n' '  exit 0'
     printf '%s\n' fi
@@ -457,7 +458,7 @@ test $interactive_status -eq 0; or fail "interactive transcript exited with stat
 test (cat "$capture_calls") = x; or fail 'interactive fake Mu should run exactly once'
 assert_equal (cat "$capture_stdin") hello 'interactive prompt reaches stdin'
 set interactive_args (cat "$capture_args")
-assert_equal (string join \x1e -- $interactive_args) (string join \x1e -- -s ses_01234567 --model openai/gpt) 'interactive turn uses created session and completed model'
+assert_equal (string join \x1e -- $interactive_args) (string join \x1e -- -s ses_01234567 --model gpt) 'interactive turn uses created session and completed model'
 
 set normalized (perl -pe 's/\e\[[0-?]*[ -\/]*[@-~]//g' "$transcript" | col -b | string collect)
 set raw_transcript (string collect <"$transcript")
@@ -465,7 +466,8 @@ assert_contains "$raw_transcript" cancel-me 'Ctrl-C leaves cancelled draft in sc
 assert_contains "$normalized" 'hello
 
 Hello from Fish.' 'submitted prompt remains visible before streamed output'
-assert_contains "$normalized" 'next turns in this scope will use openai/gpt' 'Tab completes slash command before model selection'
+assert_contains "$normalized" 'next turns in this scope will use gpt' 'Tab completes slash command before model selection'
+assert_contains "$normalized" '(openai)/gpt' 'prompt displays the resolved floating provider'
 assert_contains "$normalized" 'Hello from Fish.' 'interactive output streams'
 assert_contains "$normalized" 'mu>' 'Mu prompt redraws after the turn'
 

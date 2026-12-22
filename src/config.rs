@@ -466,9 +466,6 @@ impl Config {
     }
 
     pub fn validate_structure(&self) -> Result<()> {
-        if self.providers.is_empty() {
-            bail!("no providers configured in config.jsonc: set `providers`");
-        }
         self.validate_model_owners()?;
         for selector in &self.redaction.env {
             redaction_suffix(selector)?;
@@ -485,6 +482,9 @@ impl Config {
             }
         }
         for (provider_id, provider) in &self.providers {
+            if public_provider_id(provider_id).contains(['(', ')']) {
+                bail!("parentheses are not allowed in provider id `{provider_id}` in config.jsonc");
+            }
             if provider.endpoint.trim().is_empty() {
                 bail!(
                     "provider `{provider_id}` is missing `endpoint` in config.jsonc; configure the complete URL ending in `/chat/completions`, `/responses`, or `/messages`"
@@ -494,19 +494,22 @@ impl Config {
                 anyhow::anyhow!("invalid provider `{provider_id}` in config.jsonc: {error}")
             })?;
             for (model_id, model) in &provider.models {
+                if model_id.contains(['(', ')']) {
+                    bail!("parentheses are not allowed in model id `{model_id}` in config.jsonc");
+                }
                 if model_id.contains(':') {
                     bail!("model id `{model_id}` contains reserved `:` in config.jsonc");
                 }
                 if model_id.contains('@') {
                     bail!("model id `{model_id}` contains reserved `@` in config.jsonc");
                 }
-                if model
-                    .supported_efforts
-                    .as_ref()
-                    .is_some_and(|efforts| efforts.iter().any(|effort| effort.contains('@')))
-                {
+                if model.supported_efforts.as_ref().is_some_and(|efforts| {
+                    efforts
+                        .iter()
+                        .any(|effort| effort.contains(['@', '(', ')']))
+                }) {
                     bail!(
-                        "model `{provider_id}/{model_id}` has a supported effort containing reserved `@` in config.jsonc"
+                        "model `{provider_id}/{model_id}` has a supported effort containing reserved `@` or parentheses in config.jsonc"
                     );
                 }
                 if model
@@ -523,8 +526,14 @@ impl Config {
         Ok(())
     }
 
-    pub fn validate_runtime(&self) -> Result<()> {
+    fn validate_runtime(&self, global_path: &Path) -> Result<()> {
         self.validate_structure()?;
+        if self.providers.is_empty() {
+            bail!(
+                "no providers configured; configure a provider and model in {}",
+                global_path.display()
+            );
+        }
         crate::models::first_model_choice(self)?;
         Ok(())
     }
@@ -571,7 +580,7 @@ fn load_config(
     }
     if mode == ConfigLoadMode::Runtime {
         config.env = load_effective_env_from(global_config_dir, project_config_dir)?;
-        config.validate_runtime()?;
+        config.validate_runtime(&global_path)?;
     }
     Ok(config)
 }
@@ -615,7 +624,11 @@ pub(crate) fn config_from_value(value: serde_json::Value) -> Result<Config> {
 }
 
 fn deserialize_config(value: serde_json::Value, discard_invalid_providers: bool) -> Result<Config> {
-    let mut merged = bundled_defaults()?;
+    let (mut merged, _) = parse_config_source(
+        DEFAULT_CONFIG,
+        "bundled default config",
+        ConfigLoadMode::Runtime,
+    )?;
     merge_config(&mut merged, value);
     if !discard_invalid_providers {
         return serde_json::from_value(merged).context("invalid config.jsonc structure");
@@ -659,19 +672,6 @@ fn parse_config_source(
         Err(error) => return Err(anyhow::anyhow!("parsing {source}: {error}")),
     };
     Ok((value, order))
-}
-
-fn bundled_defaults() -> Result<serde_json::Value> {
-    let (mut value, _) = parse_config_source(
-        DEFAULT_CONFIG,
-        "bundled default config",
-        ConfigLoadMode::Runtime,
-    )?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("bundled default config must be a JSON object"))?;
-    object.insert("providers".into(), serde_json::json!({}));
-    Ok(value)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -989,7 +989,8 @@ mod tests {
         let mut floating = resolve_model_choice(&config, "shared").unwrap();
         assert_eq!(floating.active_model().provider_id, "other");
         assert!(floating.advance());
-        assert_eq!(floating.active_model().canonical, "(relay)/shared");
+        assert_eq!(floating.active_model().provider_id, "relay");
+        assert_eq!(floating.active_model().canonical, "shared");
         assert!(!floating.advance());
         assert!(resolve_model_ref(&config, "relay[two]/chat").is_err());
         assert!(resolve_model_ref(&config, "(relay[two])/chat").is_err());
@@ -1094,6 +1095,17 @@ mod tests {
             order.models["shared"],
             vec!["project-model", "shared-model", "global-model"]
         );
+    }
+
+    #[test]
+    fn first_run_points_to_the_provider_neutral_template() {
+        let root =
+            crate::random::create_temp_dir(&std::env::temp_dir(), "mu-config-first-").unwrap();
+        let path = root.join("config.jsonc");
+        let error = load_config(&root, None, ConfigLoadMode::Runtime).unwrap_err();
+        assert!(error.to_string().contains(path.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), DEFAULT_CONFIG);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -17,7 +17,7 @@ whatever cursor movement keybindings you configured for your shell. `mu` is in y
 **"Code Mode"**&emsp; If you doubt how a single `bash` suffices: this idea is closely related to [code mode](https://blog.cloudflare.com/code-mode/).
 The difference is that we choose `bash`, a language with battle-tested composability and conciseness, over `javascript`, and we use
 POSIX tools, the common denominator across agents that all models are born to master, instead of a custom tool set. Since POSIX
-commands need no teaching, the total system prompt of `mu` is < 1k tokens.
+commands need no teaching, the core system preamble of `mu` is < 1k tokens.
 
 **"Applets"**&emsp; `apply_patch`, `edit`, and `load_media` are provided as "applets" (symlinks to `mu` that dispatch based on `argv[0]`), as
 a workaround for reliable file editing without escaping (with the `stdin` argument of the `bash` tool) and taking multi-modal inputs.
@@ -31,7 +31,7 @@ It affects concurrent execution and retry (`readonly` calls are run in parallel 
 pause the execution by default).
 
 **Shebang Support**&emsp; Add `#!/usr/bin/env mu` to reusable prompt files to run them as regular commands. To specify a model, use
-`#!/usr/bin/env -S mu --model <model-ref>`. Other options, such as session selection, belong on the command line, not in the shebang.
+`#!/usr/bin/env -S mu --model <model-ref>`. The shebang also accepts `--automated`. Other options belong on the command line.
 
 **Skill System**&emsp; Skills are prompt files that auto loaded on demand by the agent, indicated by front matter. They can coexist
 with shebang, allowing a prompt file both manually invocable and automatically loadable.
@@ -39,8 +39,8 @@ with shebang, allowing a prompt file both manually invocable and automatically l
 **Multi-provider**&emsp; Supports Chat Completion, Responses, and Anthropic Messages APIs, with optional automatic fallback.
 Common quirks, like cache keys, opaque reasoning replay, context length errors, etc. are handled properly.
 
-**Stateless**&emsp; `mu` processes are short-lived: they exit after processing one prompt. The shell tracks only a session id, as a plain string in
-`$MU_SESSION_ID`. Memory leaks are eliminated entirely. `mu` also supports transparent `mu retry`, that resends a request to LLM without
+**Stateless**&emsp; `mu` processes are short-lived: they exit after processing one prompt. The shell tracks the session id in
+`$MU_ZSH_SESSION_ID` or `$MU_FISH_SESSION_ID`. `mu retry` resumes an interrupted turn without
 an extra "continue" user message.
 
 **Cache Friendly**&emsp; `mu` session history is strictly append-only. Refreshing of AGENTS.md or skill catalog only happens after compaction.
@@ -48,7 +48,7 @@ an extra "continue" user message.
 **Compaction**&emsp; `mu` has two compaction thresholds: the soft threshold triggers before a new turn's first provider request, while the
 hard threshold triggers during a turn after tool results. Provider context length errors can also trigger emergency compaction.
 
-**Simple Installation**&emsp; `mu` is one single statically linked binary plus one single-file shell plugin. It can be droped anywhere and run.
+**Simple Installation**&emsp; The portable release is a single binary plus an optional single-file shell plugin.
 
 ## Quick start
 
@@ -63,16 +63,15 @@ export PATH="$HOME/.local/bin:$PATH"
 
 MacOS binaries and ArchLinux package are available at [releases](https://github.com/ylxdzsw/mu/releases).
 
-Now ask it something:
+Run `mu status` to create `~/.mu/config.jsonc` if missing. If no provider is configured, it prints the file path.
+Uncomment the example in `providers`, set your model ID, and put `OPENAI_API_KEY` in your environment or `~/.mu/.env`.
+For other providers, see the [configuration guide](builtins/config.md). Now ask it something:
 
 ```zsh
 mu <<< 'Introduce yourself. Including CLI usage and configuration guide.'
 ```
 
-Out of the box `mu` bundles a free model from [OpenCode Zen](https://opencode.ai/zen/), so you can try it
-immediately without configuring anything.
-
-The intended way to use `mu` is through the shell plugins. For zsh:
+The intended way to use `mu` is through the shell plugins, which require `jq`. For zsh:
 
 ```zsh
 source <(curl -fsSL https://github.com/ylxdzsw/mu/releases/latest/download/mu.zsh)

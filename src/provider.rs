@@ -858,7 +858,7 @@ pub enum FinishReason {
     ToolCalls,
     Resume,
     Refusal(String),
-    Other(String),
+    Incomplete(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,6 +897,9 @@ pub enum ProviderError {
     Refusal {
         detail: String,
     },
+    Incomplete {
+        reason: String,
+    },
     Transport(String),
     Protocol(String),
 }
@@ -919,6 +922,10 @@ impl fmt::Display for ProviderError {
                 write!(formatter, "context length exceeded: {detail}")
             }
             Self::Refusal { detail } => write!(formatter, "provider refusal: {detail}"),
+            Self::Incomplete { reason } => write!(
+                formatter,
+                "provider returned an incomplete response: {reason}"
+            ),
             Self::Transport(message) => write!(formatter, "transport error: {message}"),
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
             Self::RequestTooLarge { detail, .. }
@@ -950,6 +957,7 @@ impl ProviderError {
             Self::RateLimit { .. } => "rate_limit",
             Self::BadRequestPermanent { .. } => "bad_request",
             Self::Refusal { .. } => "refusal",
+            Self::Incomplete { .. } => "incomplete",
             Self::Transport(_) => "transport",
             Self::Protocol(_) => "protocol",
         }
@@ -966,9 +974,10 @@ impl ProviderError {
             Self::Overloaded { .. } | Self::RateLimit { .. } | Self::Transport(_) => {
                 ProviderDisposition::Retry
             }
-            Self::BadRequestPermanent { .. } | Self::Refusal { .. } | Self::Protocol(_) => {
-                ProviderDisposition::Fail
-            }
+            Self::BadRequestPermanent { .. }
+            | Self::Refusal { .. }
+            | Self::Incomplete { .. }
+            | Self::Protocol(_) => ProviderDisposition::Fail,
         }
     }
 
@@ -1952,6 +1961,11 @@ mod tests {
             ("chat/completions", "", Err("transport")),
             (
                 "chat/completions",
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]},"finish_reason":"length"}]}"#,
+                Ok(FinishReason::Incomplete("length".into())),
+            ),
+            (
+                "chat/completions",
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                 Ok(FinishReason::Resume),
             ),
@@ -1977,8 +1991,8 @@ mod tests {
             ),
             (
                 "responses",
-                r#"data: {"type":"response.incomplete","response":{"output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
-                Ok(FinishReason::Other("max_output_tokens".into())),
+                r#"data: {"type":"response.incomplete","response":{"output":[{"type":"function_call","name":"bash","call_id":"c","arguments":"{"}],"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                Ok(FinishReason::Incomplete("max_output_tokens".into())),
             ),
             (
                 "responses",
@@ -1994,6 +2008,19 @@ mod tests {
                 "messages",
                 "data: {\"type\":\"message_stop\"}\n\n",
                 Err("protocol"),
+            ),
+            (
+                "messages",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"bash","id":"c","input":{}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}
+
+data: {"type":"message_stop"}"#,
+                Ok(FinishReason::Incomplete("max_tokens".into())),
             ),
             (
                 "messages",
@@ -2077,7 +2104,7 @@ mod tests {
                     {
                         assert_eq!(
                             native_replay.is_some(),
-                            !matches!(finish, FinishReason::Other(_))
+                            !matches!(finish, FinishReason::Incomplete(_))
                         );
                     }
                     let expected_text = if finish == FinishReason::Stop {

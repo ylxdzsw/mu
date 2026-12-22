@@ -257,7 +257,8 @@ pub(crate) async fn stream(
             SseEvent::Data(data) => consume_event(&data, &mut state, on_event),
         })
         .await;
-    if state.refusal.is_none() {
+    if state.refusal.is_none() && !matches!(state.finish_reason, Some(FinishReason::Incomplete(_)))
+    {
         delivery?;
         if state.finish_reason.is_none() {
             return Err(ProviderError::Transport(
@@ -279,7 +280,20 @@ fn finish(
     let finish_reason = finalized_finish_reason(&state);
 
     let mut calls = Vec::with_capacity(state.tool_accum.len());
+    let mut native_calls = Vec::with_capacity(state.tool_accum.len());
     for partial in state.tool_accum.into_values() {
+        native_calls.push(function_json(
+            partial.id.as_deref(),
+            partial.name.as_deref(),
+            &partial.arguments,
+            partial.signature.as_deref(),
+        ));
+        if matches!(
+            finish_reason,
+            FinishReason::Incomplete(_) | FinishReason::Refusal(_)
+        ) {
+            continue;
+        }
         let (call, signature) = partial.complete(finish_reason == FinishReason::ToolCalls)?;
         if let Some(signature) = signature {
             state
@@ -296,12 +310,11 @@ fn finish(
     assistant["role"] = "assistant".into();
     assistant["content"] = serde_json::json!(content);
     assistant["refusal"] = serde_json::json!(state.refusal);
-    assistant["tool_calls"] = serde_json::json!(tool_calls.as_ref().map(|calls| {
-        calls
-            .iter()
-            .map(|call| tool_call_json(call, Some(&state.replay)))
-            .collect::<Vec<_>>()
-    }));
+    assistant["tool_calls"] = if native_calls.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(native_calls)
+    };
     let native_response = serde_json::json!({
         "object": "chat.completion",
         "model": request.model.model_id,
@@ -314,7 +327,7 @@ fn finish(
                 FinishReason::ToolCalls => "tool_calls",
                 FinishReason::Resume => "stop",
                 FinishReason::Refusal(_) => "refusal",
-                FinishReason::Other(reason) => reason,
+                FinishReason::Incomplete(reason) => reason,
             },
         }],
         "usage": state.usage.as_ref().map(|usage| serde_json::json!({
@@ -442,11 +455,27 @@ fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
 }
 
 fn tool_call_json(call: &ToolCall, replay: Option<&ChatReplay>) -> Value {
+    function_json(
+        Some(&call.id),
+        Some("bash"),
+        &call.arguments,
+        replay
+            .and_then(|r| r.tool_signatures.get(&call.id))
+            .map(String::as_str),
+    )
+}
+
+fn function_json(
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: &str,
+    signature: Option<&str>,
+) -> Value {
     let mut value = serde_json::json!({
-        "id": call.id, "type": "function",
-        "function": { "name": "bash", "arguments": call.arguments }
+        "id": id, "type": "function",
+        "function": { "name": name, "arguments": arguments }
     });
-    if let Some(signature) = replay.and_then(|r| r.tool_signatures.get(&call.id)) {
+    if let Some(signature) = signature {
         value["extra_content"] = serde_json::json!({"google":{"thought_signature":signature}});
     }
     value
@@ -613,7 +642,7 @@ fn consume_event(
                         "provider ended response with finish_reason=network_error".into(),
                     ));
                 }
-                other => FinishReason::Other(other.to_string()),
+                other => FinishReason::Incomplete(other.to_string()),
             });
         }
     }
@@ -737,7 +766,7 @@ mod tests {
             frames(&[r#"{"choices":[{"delta":{},"finish_reason":"refusal"}]}"#]).unwrap();
         assert_eq!(
             finalized_finish_reason(&state),
-            FinishReason::Other("refusal".into())
+            FinishReason::Incomplete("refusal".into())
         );
     }
 

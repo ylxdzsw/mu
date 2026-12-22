@@ -39,6 +39,7 @@ pub struct Session {
     pub id: String,
     pub cwd: String,
     pub last_model: Option<String>,
+    pub model_from_queue: bool,
     pub title: Option<String>,
 }
 
@@ -269,6 +270,22 @@ pub struct ProviderOrigin {
     pub effort: Option<String>,
 }
 
+impl ProviderOrigin {
+    fn is_floating(&self) -> bool {
+        !self.canonical_model_ref.contains('/')
+    }
+
+    // Historical context windows belong to the route actually used, not
+    // whichever provider happens to come first in today's configuration.
+    fn resolved_model(&self) -> String {
+        if self.is_floating() {
+            format!("{}/{}", self.provider_id, self.canonical_model_ref)
+        } else {
+            self.canonical_model_ref.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestRecipe {
     pub format: String,
@@ -384,6 +401,7 @@ enum Event {
     },
     PromptQueued {
         cwd: String,
+        model: String,
         trap: crate::bash::TrapLevel,
         #[serde(skip_serializing_if = "Option::is_none")]
         git_worktree_root: Option<String>,
@@ -924,6 +942,7 @@ impl Store {
                 id,
                 cwd: String::new(),
                 last_model: None,
+                model_from_queue: false,
                 title: None,
             });
         }
@@ -1119,12 +1138,7 @@ impl Store {
             let Event::ProviderRequested { origin, .. } = &line.event else {
                 return None;
             };
-            let floating_provider = origin
-                .canonical_model_ref
-                .strip_prefix('(')
-                .and_then(|reference| reference.split_once(")/"))
-                .map(|(provider_id, _)| provider_id);
-            (floating_provider == Some(origin.provider_id.as_str())
+            (origin.is_floating()
                 && origin.wire_model == model_id
                 && provider_has_model(&origin.provider_id))
             .then(|| origin.provider_id.clone())
@@ -1134,10 +1148,6 @@ impl Store {
     #[cfg(test)]
     fn test_request(&self, session_id: &str, model: &str) -> Result<Request> {
         let (provider_id, wire_model) = model.split_once('/').unwrap_or(("test", model));
-        let provider_id = provider_id
-            .strip_prefix('(')
-            .and_then(|provider_id| provider_id.strip_suffix(')'))
-            .unwrap_or(provider_id);
         let (wire_model, processing) = crate::models::split_processing(wire_model)?;
         let (wire_model, effort) = wire_model
             .split_once(':')
@@ -1183,6 +1193,7 @@ impl Store {
         &self,
         session_id: &str,
         model: &str,
+        floating_provider: Option<&str>,
         outcome: &str,
         context_tokens: u64,
     ) -> Result<()> {
@@ -1190,7 +1201,10 @@ impl Store {
             Ok(turn_id) => turn_id,
             Err(_) => self.start_turn(session_id, "/tmp", None, &"test".into())?,
         };
-        let request = self.test_request(session_id, model)?;
+        let mut request = self.test_request(session_id, model)?;
+        if let Some(provider) = floating_provider {
+            request.model.provider_id = provider.to_string();
+        }
         let native = request.json(ModelApi::ChatCompletions)?;
         let exchange_id = self.record_request(
             session_id,
@@ -1232,6 +1246,9 @@ impl Store {
     // Recovery and read-only projections.
     pub fn is_session_clean(&self, session_id: &str) -> Result<bool> {
         let journal = self.load(session_id)?;
+        if queued_prompt(&journal).is_some() {
+            return Ok(false);
+        }
         let Some(boundary) = journal.events.iter().rfind(|line| {
             matches!(
                 line.event,
@@ -1438,9 +1455,7 @@ impl Store {
                 Event::ProviderRequested {
                     turn_id, origin, ..
                 } => {
-                    turn_models
-                        .entry(*turn_id)
-                        .or_insert(&origin.canonical_model_ref);
+                    turn_models.entry(*turn_id).or_insert(origin);
                 }
                 _ => {}
             }
@@ -1454,6 +1469,7 @@ impl Store {
         let mut seen_turn = false;
         for line in journal.events.iter() {
             match &line.event {
+                Event::PromptQueued { model, .. } => remembered_model = Some(model),
                 event @ (Event::PromptMaterialized { .. } | Event::CompactionStarted { .. }) => {
                     let turn = project_turn(event, &journal)
                         .context("turn references an unknown queued prompt")?;
@@ -1493,9 +1509,8 @@ impl Store {
                         cwd: turn.cwd.to_string(),
                         model: turn_models
                             .get(&line.seq)
-                            .copied()
-                            .or(remembered_model)
-                            .cloned(),
+                            .map(|origin| origin.resolved_model())
+                            .or_else(|| remembered_model.cloned()),
                         context,
                         internal: turn.compaction.is_some(),
                     });
@@ -1626,6 +1641,7 @@ impl Store {
             cwd,
             git_worktree_root,
             prompt,
+            "test/model",
             crate::bash::TrapLevel::Destructive,
         )?;
         self.materialize_queued_prompt(session_id)?
@@ -1660,6 +1676,7 @@ impl Store {
         cwd: &str,
         git_worktree_root: Option<&str>,
         prompt: &UserContent,
+        model: &str,
         trap: crate::bash::TrapLevel,
     ) -> Result<i64> {
         self.with_writer(session_id, |locked| {
@@ -1674,6 +1691,7 @@ impl Store {
                 locked,
                 Event::PromptQueued {
                     cwd: cwd.to_string(),
+                    model: model.to_string(),
                     trap,
                     git_worktree_root: git_worktree_root.map(str::to_string),
                     prompt: self.persist_user_content(prompt)?,
@@ -3728,17 +3746,22 @@ fn project_session(journal: &Journal) -> Session {
     let mut cwd = "";
     let mut title = None;
     let mut last_model = None;
+    let mut model_from_queue = false;
     for line in journal.events.iter() {
         match &line.event {
             Event::ProviderRequested { origin, .. } => {
-                last_model = Some(&origin.canonical_model_ref)
+                last_model = Some(&origin.canonical_model_ref);
+                model_from_queue = false;
             }
             Event::PromptQueued {
                 cwd: location,
+                model,
                 prompt,
                 ..
             } => {
                 cwd = location.as_str();
+                last_model = Some(model);
+                model_from_queue = true;
                 queued = Some(prompt);
             }
             Event::PromptMaterialized { .. } => {
@@ -3752,6 +3775,7 @@ fn project_session(journal: &Journal) -> Session {
         id: journal.session_id.clone(),
         cwd: cwd.to_owned(),
         last_model: last_model.cloned(),
+        model_from_queue,
         title,
     }
 }
@@ -3944,7 +3968,7 @@ mod tests {
     fn context_tokens_prefer_compatible_provider_anchor_and_estimate_only_the_suffix() {
         let (store, session) = test_session();
         store
-            .append_test_agent_exchange(&session.id, "source/model", "completed", 100)
+            .append_test_agent_exchange(&session.id, "source/model", None, "completed", 100)
             .unwrap();
         let config = context_test_config(Some("shared"), Some("shared"));
         let target = crate::models::resolve_model_ref(&config, "target/model").unwrap();
@@ -3994,7 +4018,7 @@ mod tests {
     fn queued_context_projection_matches_materialized_turn() {
         let (store, session) = test_session();
         store
-            .append_test_agent_exchange(&session.id, "source/model", "completed", 100)
+            .append_test_agent_exchange(&session.id, "source/model", None, "completed", 100)
             .unwrap();
         store
             .queue_prompt(
@@ -4002,6 +4026,7 @@ mod tests {
                 "/other",
                 Some("/repo"),
                 &"12345678".into(),
+                "target/model",
                 crate::bash::TrapLevel::All,
             )
             .unwrap();
@@ -4192,6 +4217,7 @@ mod tests {
                 "/other",
                 Some("/repo"),
                 &"queued".into(),
+                "source/model",
                 crate::bash::TrapLevel::Destructive,
             )
             .unwrap();

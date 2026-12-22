@@ -22,7 +22,7 @@ pub(crate) async fn stream(
             SseEvent::Data(data) => consume_event(&data, &mut state, on_event),
         })
         .await;
-    if state.refusal.is_none() {
+    if state.refusal.is_none() && state.finish_reason.is_none() {
         delivery?;
     }
     if state.reasoning_output_index.is_some() {
@@ -44,7 +44,9 @@ pub(crate) async fn stream(
         })
     });
     let output = state.output;
-    let mut items = match responses_items(&output) {
+    // Incomplete snapshots can contain truncated function arguments. They are
+    // audit data, not completed calls to validate or replay.
+    let mut items = match responses_items(if replayable { &output } else { &[] }) {
         Ok(items) => items,
         Err(error) => {
             if let Some(response) = native_response {
@@ -304,7 +306,7 @@ fn consume_event(
                 let reason = response["incomplete_details"]["reason"]
                     .as_str()
                     .unwrap_or("incomplete");
-                state.finish_reason = Some(FinishReason::Other(reason.to_string()));
+                state.finish_reason = Some(FinishReason::Incomplete(reason.to_string()));
             }
             state.usage = responses_usage(&response["usage"]);
             collect_refusals(&state.output, &mut state.refusal);

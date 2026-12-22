@@ -269,6 +269,19 @@ impl AnthropicStreamState {
                 "Anthropic stream left a gap in content block indexes".into(),
             ));
         }
+        // A tool block can close mid-JSON before the later max_tokens signal.
+        // Preserve that fragment for the audit without treating it as a call.
+        for (index, (_, arguments)) in std::mem::take(&mut self.tool_arguments) {
+            if arguments.is_empty() {
+                continue;
+            }
+            let block = self.blocks.get_mut(&index).unwrap();
+            match parse_completed_tool_arguments(&arguments) {
+                Ok(input) => block["input"] = input,
+                Err(error) if self.stop_reason.as_deref() == Some("tool_use") => return Err(error),
+                Err(_) => block["partial_json"] = arguments.into(),
+            }
+        }
         Ok(std::mem::take(&mut self.blocks).into_values().collect())
     }
 }
@@ -435,16 +448,11 @@ fn consume_event(
         }
         "content_block_stop" => {
             let index = event_index(&value)?;
-            let mut block = state.open_blocks.remove(&index).ok_or_else(|| {
+            let block = state.open_blocks.remove(&index).ok_or_else(|| {
                 ProviderError::Protocol(format!(
                     "Anthropic stop references missing content block {index}"
                 ))
             })?;
-            if let Some((_, arguments)) = state.tool_arguments.remove(&index)
-                && !arguments.is_empty()
-            {
-                block["input"] = parse_completed_tool_arguments(&arguments)?;
-            }
             state.blocks.insert(index, block);
             if state.reasoning_index == Some(index) {
                 state.reasoning_index = None;
@@ -586,7 +594,7 @@ fn finish_reason(
             FinishReason::Resume
         }
         "end_turn" | "stop_sequence" => FinishReason::Stop,
-        other => FinishReason::Other(other.to_string()),
+        other => FinishReason::Incomplete(other.to_string()),
     })
 }
 

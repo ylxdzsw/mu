@@ -63,6 +63,7 @@ jobs:
           mkdir "$smoke/bin"
           cp target/debug/mu "$smoke/bin/"
           env -u HOME -u XDG_CACHE_HOME "$smoke/bin/mu" --help >/dev/null
+          env -u HOME -u XDG_CACHE_HOME "$smoke/bin/mu" --version >/dev/null
           test ! -e "$smoke/share"
           test ! -e "$smoke/libexec"
           cargo tree -i openssl-sys >/dev/null
@@ -130,18 +131,31 @@ jobs:
             runuser -u builder -- env \
               MU_SOURCE_URL="file://$GITHUB_WORKSPACE" \
               MU_SOURCE_BRANCH=ci-package \
-              makepkg --noconfirm --cleanbuild --clean --force
+              makepkg --noconfirm --cleanbuild --force
           )
           package=$(find "$package_root" -maxdepth 1 \
             -name 'mu-*.pkg.tar.zst' ! -name 'mu-debug-*' -print -quit)
           test -n "$package"
           cp "$package" "$GITHUB_WORKSPACE/"
+          metadata="$GITHUB_WORKSPACE/build-info/arch-x86_64"
+          mkdir -p "$metadata"
+          cp "$package_root/src/mu/Cargo.lock" "$metadata/"
+          runuser -u builder -- rustc -Vv >"$metadata/rustc-Vv.txt"
+          runuser -u builder -- cargo -V >"$metadata/cargo-V.txt"
 
       - name: Upload the Arch package
         uses: actions/upload-artifact@v7.0.2
         with:
           name: native-arch-package
           path: mu-*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Arch build metadata
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-info-arch-x86_64
+          path: build-info/**
           if-no-files-found: error
           retention-days: 14
 
@@ -158,6 +172,7 @@ jobs:
           before=$(find /usr/libexec/mu /usr/share/mu -type f -print0 \
             | sort -z | xargs -0 sha256sum)
           /usr/bin/mu --help >/dev/null
+          /usr/bin/mu --version >/dev/null
           readelf -d /usr/bin/mu | grep -F 'Shared library: [libssl.so'
           readelf -d /usr/bin/mu | grep -F 'Shared library: [libcrypto.so'
           after=$(find /usr/libexec/mu /usr/share/mu -type f -print0 \
@@ -207,6 +222,7 @@ jobs:
           smoke=$(mktemp -d)
           cp "$binary" "$smoke/mu"
           XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --help >/dev/null
+          XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --version >/dev/null
           test -f "$smoke/cache/mu/builtins/config.md"
           for applet in apply_patch edit load_media view_image; do
             test -L "$smoke/cache/mu/applets/$applet"
@@ -252,12 +268,24 @@ jobs:
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/mu \
             dist/mu-linux-x86_64-musl
+          mkdir -p build-info/linux-x86_64-musl
+          cp Cargo.lock build-info/linux-x86_64-musl/
+          rustc -Vv >build-info/linux-x86_64-musl/rustc-Vv.txt
+          cargo -V >build-info/linux-x86_64-musl/cargo-V.txt
 
       - name: Upload the portable binary
         uses: actions/upload-artifact@v7.0.2
         with:
           name: portable-linux-x86_64-musl
           path: dist/mu-linux-x86_64-musl
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Linux build metadata
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-info-linux-x86_64-musl
+          path: build-info/**
           if-no-files-found: error
           retention-days: 14
 
@@ -295,6 +323,7 @@ jobs:
           smoke=$(mktemp -d)
           cp target/release/mu "$smoke/mu"
           XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --help >/dev/null
+          XDG_CACHE_HOME="$smoke/cache" "$smoke/mu" --version >/dev/null
           test -f "$smoke/cache/mu/builtins/config.md"
           for applet in apply_patch edit load_media view_image; do
             test -L "$smoke/cache/mu/applets/$applet"
@@ -334,12 +363,24 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/release/mu "dist/mu-macos-${{ matrix.arch }}"
+          mkdir -p "build-info/macos-${{ matrix.arch }}"
+          cp Cargo.lock "build-info/macos-${{ matrix.arch }}/"
+          rustc -Vv >"build-info/macos-${{ matrix.arch }}/rustc-Vv.txt"
+          cargo -V >"build-info/macos-${{ matrix.arch }}/cargo-V.txt"
 
       - name: Upload the portable binary
         uses: actions/upload-artifact@v7.0.2
         with:
           name: portable-macos-${{ matrix.arch }}
           path: dist/mu-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload macOS build metadata
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-info-macos-${{ matrix.arch }}
+          path: build-info/**
           if-no-files-found: error
           retention-days: 14
 
@@ -362,6 +403,11 @@ jobs:
         with:
           name: native-arch-package
           path: dist
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: build-info-*
+          path: build-info
+          merge-multiple: true
       - name: Stage shell integrations and verify release assets
         run: |
           set -euo pipefail
@@ -381,6 +427,14 @@ jobs:
             test -f "dist/$asset"
           done
           test "$(find dist -maxdepth 1 -type f | wc -l)" -eq "${#expected[@]}"
+          for platform in \
+            arch-x86_64 linux-x86_64-musl macos-aarch64 macos-x86_64; do
+            test -f "build-info/$platform/Cargo.lock"
+            test -f "build-info/$platform/rustc-Vv.txt"
+            test -f "build-info/$platform/cargo-V.txt"
+          done
+          tar -C build-info -czf dist/build-info.tar.gz .
+          (cd dist && sha256sum * >SHA256SUMS)
 
       - name: Create or update the GitHub release
         env:

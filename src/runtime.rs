@@ -53,6 +53,7 @@ pub struct StatusModel {
     pub effort: Option<String>,
     pub processing: Option<String>,
     pub canonical: String,
+    pub display: String,
     pub replay_key: String,
 }
 
@@ -76,9 +77,7 @@ pub struct StatusReport {
     pub last_provider_tier: Option<crate::store::ProviderTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<StatusActiveTurn>,
-    /// Whether the selected session's last turn finished cleanly. `false` means
-    /// it was interrupted; the next prompt continues on top of it or `mu retry`
-    /// resumes it. `true` when there is no selected session.
+    /// False while a submitted prompt is queued or a turn is unfinished.
     pub clean: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionStatus>,
@@ -158,12 +157,11 @@ pub fn resolve_invocation(
     let selection = if let Some(session) = &attached_session {
         resolve_session_model_selection(store, config, session, overrides.model.as_deref())?
     } else {
-        let (mut model, unavailable) = if let Some(explicit) = &overrides.model {
+        let (model, unavailable) = if let Some(explicit) = &overrides.model {
             (resolve_model_choice(config, explicit)?, None)
         } else {
             resolve_scope_selection(config, remembered)?
         };
-        model.reset();
         finish_selection(model, unavailable)
     };
 
@@ -201,20 +199,23 @@ pub fn resolve_session_model_selection(
     session: &Session,
     override_ref: Option<&str>,
 ) -> Result<ResolvedModelSelection> {
-    let (mut model, unavailable) = if let Some(explicit) = override_ref {
-        (resolve_model_choice(config, explicit)?, None)
-    } else if let Some(reference) = &session.last_model
-        && let Ok(model) = resolve_model_choice(config, reference)
-    {
-        (model, None)
-    } else {
-        let remembered = match store.current_session() {
-            Ok(current) => current.and_then(|s| s.last_model),
-            Err(error) if error.is::<UnsupportedSessionVersion>() => None,
-            Err(error) => return Err(error),
-        };
-        let (model, unavailable) = resolve_scope_selection(config, remembered)?;
-        (model, session.last_model.clone().or(unavailable))
+    let selected = override_ref.or(session.last_model.as_deref());
+    let (mut model, unavailable) = match selected.map(|s| resolve_model_choice(config, s)) {
+        Some(Ok(model)) => (model, None),
+        // A submission awaiting its first request is an instruction, not a
+        // historical preference. Never reroute it if configuration changes.
+        Some(Err(error)) if override_ref.is_some() || session.model_from_queue => {
+            return Err(error);
+        }
+        _ => {
+            let remembered = match store.current_session() {
+                Ok(current) => current.and_then(|s| s.last_model),
+                Err(error) if error.is::<UnsupportedSessionVersion>() => None,
+                Err(error) => return Err(error),
+            };
+            let (model, unavailable) = resolve_scope_selection(config, remembered)?;
+            (model, session.last_model.clone().or(unavailable))
+        }
     };
     if model.is_floating() {
         let id = &model.active_model().model_id;
@@ -276,7 +277,7 @@ pub fn build_status_report(
         .map(|id| store.mounts(id))
         .transpose()?
         .unwrap_or_default();
-    let model = status_model(config, active_model);
+    let model = status_model(config, &resolved.model);
     let context_usage = context_usage(
         store,
         config,
@@ -321,13 +322,19 @@ pub fn build_status_report(
     })
 }
 
-fn status_model(config: &Config, model: &ResolvedModelRef) -> StatusModel {
+fn status_model(config: &Config, choice: &ResolvedModelChoice) -> StatusModel {
+    let model = choice.active_model();
     StatusModel {
         provider_id: model.provider_id.clone(),
         model_id: model.model_id.clone(),
         effort: model.effort.clone(),
         processing: model.processing.clone(),
         canonical: model.canonical.clone(),
+        display: if choice.is_floating() {
+            format!("({})/{}", model.provider_id, model.canonical)
+        } else {
+            model.canonical.clone()
+        },
         replay_key: config.replay_key(&model.provider_id, &model.model_id),
     }
 }
@@ -429,9 +436,15 @@ mod tests {
         .unwrap()
     }
 
-    fn finish_attempt(store: &Store, session_id: &str, model: &str, outcome: &str) {
+    fn finish_attempt(
+        store: &Store,
+        session_id: &str,
+        model: &str,
+        provider: Option<&str>,
+        outcome: &str,
+    ) {
         store
-            .append_test_agent_exchange(session_id, model, outcome, 1)
+            .append_test_agent_exchange(session_id, model, provider, outcome, 1)
             .unwrap();
     }
 
@@ -477,13 +490,68 @@ mod tests {
     }
 
     #[test]
+    fn pending_submission_keeps_its_selection_before_provider_contact() {
+        let config = test_config();
+        let without_beta = crate::config::config_from_value(serde_json::json!({"providers":{
+            "alpha":{"endpoint":"http://localhost/responses", "models":{"other-model":{}}}
+        }}))
+        .unwrap();
+        let store = Store::open_memory().unwrap();
+        let id = store.create_session_seeded("system").unwrap().id;
+        finish_attempt(&store, &id, "alpha/default-model", None, "completed");
+        let selected = "beta/other-model:high@fast";
+        store
+            .queue_prompt(
+                &id,
+                "/tmp",
+                None,
+                &"work".into(),
+                selected,
+                crate::bash::TrapLevel::All,
+            )
+            .unwrap();
+        let selection = InvocationOverrides {
+            session: Some(id.clone()),
+            ..Default::default()
+        };
+        for materialized in [false, true] {
+            if materialized {
+                store.materialize_queued_prompt(&id).unwrap();
+            }
+            let report = build_status_report(
+                &store,
+                &config,
+                &selection,
+                None,
+                StatusIncludes::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!report.clean);
+            assert_eq!(report.model.canonical, selected);
+            let session = store.get_session(&id).unwrap().unwrap();
+            assert!(resolve_session_model(&store, &without_beta, &session).is_err());
+            let retry = resolve_session_model_selection(
+                &store,
+                &without_beta,
+                &session,
+                Some("alpha/other-model"),
+            )
+            .unwrap();
+            assert_eq!(retry.model.active_model().canonical, "alpha/other-model");
+        }
+    }
+
+    #[test]
     fn processing_selection_is_remembered_but_not_a_separate_floating_position() {
         let store = Store::open_memory().unwrap();
         let session = store.create_session_seeded("system").unwrap();
         finish_attempt(
             &store,
             &session.id,
-            "(beta)/default-model:high@fast",
+            "default-model:high@fast",
+            Some("beta"),
             "completed",
         );
         store.select_session(&session.id).unwrap();
@@ -503,10 +571,8 @@ mod tests {
                 "beta",
             ),
         ] {
-            assert_eq!(
-                selected.active_model().canonical,
-                format!("({provider})/default-model:high@fast")
-            );
+            assert_eq!(selected.active_model().provider_id, provider);
+            assert_eq!(selected.active_model().canonical, "default-model:high@fast");
         }
         let changed = resolve_session_model_selection(
             &store,
@@ -515,17 +581,16 @@ mod tests {
             Some("default-model:high@standard"),
         )
         .unwrap();
+        assert_eq!(changed.model.active_model().provider_id, "beta");
         assert_eq!(
             changed.model.active_model().canonical,
-            "(beta)/default-model:high@standard"
+            "default-model:high@standard"
         );
         let cleared =
             resolve_session_model_selection(&store, &config, &session, Some("default-model:high"))
                 .unwrap();
-        assert_eq!(
-            cleared.model.active_model().canonical,
-            "(beta)/default-model:high"
-        );
+        assert_eq!(cleared.model.active_model().provider_id, "beta");
+        assert_eq!(cleared.model.active_model().canonical, "default-model:high");
         let report = build_status_report(
             &store,
             &config,
@@ -592,7 +657,8 @@ mod tests {
         finish_attempt(
             &store,
             &session.id,
-            "(removed)/removed-model:high",
+            "removed-model:high",
+            Some("removed"),
             "completed",
         );
         store.select_session(&session.id).unwrap();
@@ -617,7 +683,7 @@ mod tests {
         assert_eq!(
             resolved.model_fallback,
             Some(ModelFallback {
-                remembered: "(removed)/removed-model:high".into(),
+                remembered: "removed-model:high".into(),
                 selected: "alpha/default-model".into(),
             })
         );
@@ -628,9 +694,21 @@ mod tests {
     fn removed_attached_and_retry_models_continue_resolution_precedence() {
         let store = Store::open_memory().unwrap();
         let attached = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &attached.id, "removed/removed-model", "completed");
+        finish_attempt(
+            &store,
+            &attached.id,
+            "removed/removed-model",
+            None,
+            "completed",
+        );
         let current = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &current.id, "alpha/other-model:high", "completed");
+        finish_attempt(
+            &store,
+            &current.id,
+            "alpha/other-model:high",
+            None,
+            "completed",
+        );
         store.select_session(&current.id).unwrap();
         let attached = store.get_session(&attached.id).unwrap().unwrap();
 
@@ -675,11 +753,18 @@ mod tests {
             &store,
             &completed.id,
             "alpha/default-model:high",
+            None,
             "completed",
         );
         let empty = store.create_session_seeded("system").unwrap();
         let newer = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &newer.id, "alpha/default-model:low", "completed");
+        finish_attempt(
+            &store,
+            &newer.id,
+            "alpha/default-model:low",
+            None,
+            "completed",
+        );
 
         let attached = resolve_invocation(
             &store,
@@ -711,14 +796,18 @@ mod tests {
     fn floating_provider_position_is_session_local_and_effort_independent() {
         let store = Store::open_memory().unwrap();
         let session = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &session.id, "(beta)/default-model:low", "completed");
+        finish_attempt(
+            &store,
+            &session.id,
+            "default-model:low",
+            Some("beta"),
+            "completed",
+        );
         let session = store.get_session(&session.id).unwrap().unwrap();
 
         let attached = resolve_session_model(&store, &test_config(), &session).unwrap();
-        assert_eq!(
-            attached.active_model().canonical,
-            "(beta)/default-model:low"
-        );
+        assert_eq!(attached.active_model().provider_id, "beta");
+        assert_eq!(attached.active_model().canonical, "default-model:low");
 
         let changed_effort = resolve_invocation(
             &store,
@@ -730,9 +819,10 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(changed_effort.model.active_model().provider_id, "beta");
         assert_eq!(
             changed_effort.model.active_model().canonical,
-            "(beta)/default-model:high"
+            "default-model:high"
         );
 
         let new_session = store.create_session_seeded("system").unwrap();
@@ -746,24 +836,23 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(inherited.model.active_model().provider_id, "alpha");
         assert_eq!(
             inherited.model.active_model().canonical,
-            "(alpha)/default-model:low"
+            "default-model:low"
         );
         assert_eq!(inherited.attached_session.unwrap().id, new_session.id);
 
-        let explicit_new = resolve_invocation(
-            &store,
-            &test_config(),
-            &InvocationOverrides {
-                model: Some("(beta)/default-model:high".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            explicit_new.model.active_model().canonical,
-            "(alpha)/default-model:high"
+        assert!(
+            resolve_invocation(
+                &store,
+                &test_config(),
+                &InvocationOverrides {
+                    model: Some("(beta)/default-model:high".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
         );
     }
 
@@ -771,8 +860,20 @@ mod tests {
     fn exhausted_floating_choice_sticks_to_last_provider_and_remains_retryable() {
         let store = Store::open_memory().unwrap();
         let session = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &session.id, "(alpha)/default-model:max", "error");
-        finish_attempt(&store, &session.id, "(beta)/default-model:max", "error");
+        finish_attempt(
+            &store,
+            &session.id,
+            "default-model:max",
+            Some("alpha"),
+            "error",
+        );
+        finish_attempt(
+            &store,
+            &session.id,
+            "default-model:max",
+            Some("beta"),
+            "error",
+        );
         let session = store.get_session(&session.id).unwrap().unwrap();
 
         let report = build_status_report(
@@ -780,7 +881,7 @@ mod tests {
             &test_config(),
             &InvocationOverrides {
                 session: Some(session.id.clone()),
-                model: Some("(alpha)/default-model:max".into()),
+                model: Some("default-model:max".into()),
                 ..Default::default()
             },
             None,
@@ -791,9 +892,12 @@ mod tests {
         .unwrap();
         let retry = resolve_session_model(&store, &test_config(), &session).unwrap();
 
-        assert_eq!(report.model.canonical, "(beta)/default-model:max");
+        assert_eq!(report.model.provider_id, "beta");
+        assert_eq!(report.model.canonical, "default-model:max");
+        assert_eq!(report.model.display, "(beta)/default-model:max");
         assert!(!report.clean);
-        assert_eq!(retry.active_model().canonical, "(beta)/default-model:max");
+        assert_eq!(retry.active_model().provider_id, "beta");
+        assert_eq!(retry.active_model().canonical, "default-model:max");
     }
 
     #[test]
@@ -801,18 +905,34 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let config = test_config();
         let session = store.create_session_seeded("system").unwrap();
-        finish_attempt(&store, &session.id, "(beta)/default-model:low", "completed");
-        finish_attempt(&store, &session.id, "(alpha)/other-model", "completed");
-        finish_attempt(&store, &session.id, "alpha/default-model:high", "completed");
+        finish_attempt(
+            &store,
+            &session.id,
+            "default-model:low",
+            Some("beta"),
+            "completed",
+        );
+        finish_attempt(
+            &store,
+            &session.id,
+            "other-model",
+            Some("alpha"),
+            "completed",
+        );
+        finish_attempt(
+            &store,
+            &session.id,
+            "alpha/default-model:high",
+            None,
+            "completed",
+        );
 
         let session = store.get_session(&session.id).unwrap().unwrap();
         let resumed =
             resolve_session_model_selection(&store, &config, &session, Some("default-model:high"))
                 .unwrap();
-        assert_eq!(
-            resumed.model.active_model().canonical,
-            "(beta)/default-model:high"
-        );
+        assert_eq!(resumed.model.active_model().provider_id, "beta");
+        assert_eq!(resumed.model.active_model().canonical, "default-model:high");
     }
 
     #[test]
@@ -822,10 +942,17 @@ mod tests {
         finish_attempt(
             &store,
             &session.id,
-            "(gamma)/default-model:low",
+            "default-model:low",
+            Some("gamma"),
             "completed",
         );
-        finish_attempt(&store, &session.id, "(beta)/default-model:low", "completed");
+        finish_attempt(
+            &store,
+            &session.id,
+            "default-model:low",
+            Some("beta"),
+            "completed",
+        );
         let session = store.get_session(&session.id).unwrap().unwrap();
 
         let mut config = test_config();
@@ -837,10 +964,8 @@ mod tests {
             .1
             .models = OrderedMap::default();
         let resumed = resolve_session_model(&store, &config, &session).unwrap();
-        assert_eq!(
-            resumed.active_model().canonical,
-            "(gamma)/default-model:low"
-        );
+        assert_eq!(resumed.active_model().provider_id, "gamma");
+        assert_eq!(resumed.active_model().canonical, "default-model:low");
 
         for (_, provider) in config.providers.iter_mut() {
             provider.models = OrderedMap::default();

@@ -48,11 +48,11 @@ the installed `mu` package or this repository's shipped defaults.
 ## Config JSONC
 
 `config.jsonc` accepts comments and trailing commas. Turns, `status`, `retry`,
-and `compact` create missing global config with a starter provider. `init`,
-`new`, `sessions`, `transcript`, `context`, and `cat` do not. Project config from
-`mu init` is only an overlay stub. Omitted non-provider fields inherit
-from bundled defaults; bundled providers are used only to create a missing
-global config. Objects merge recursively across scopes; scalars replace
+and `compact` create a missing global config with an empty `providers` map
+and a commented example. `init`, `new`, `sessions`, `transcript`, `mount`,
+`context`, and `cat` do not. Project config from
+`mu init` is only an overlay stub. Omitted fields inherit from bundled defaults.
+Objects merge recursively across scopes; scalars replace
 inherited values. `supported_efforts` replaces the inherited list, while
 `redaction.env` combines selectors from bundled defaults, global config, and
 project config, removing duplicates.
@@ -61,9 +61,13 @@ project config, removing duplicates.
 config or load `.env` files, and provider validation errors do not prevent it
 from using settings such as `output`.
 
-Complete shape, with bundled non-provider defaults and an illustrative
-provider/model block. The actual starter provider is OpenCode Zen's keyless
-`big-pickle` model; see `src/default_config.jsonc` in the Mu repository.
+Mu ships no active provider. On first use, `mu status` reports the config
+path if none is configured. Uncomment the example, replace the model ID, and
+set the named key in your environment or the adjacent `.env`. Run `mu status`
+again to check selection. Existing configs are never overwritten; if you used
+the former keyless OpenCode example, replace it yourself.
+
+Complete shape, with bundled defaults and an illustrative provider/model block:
 
 ```jsonc
 {
@@ -126,8 +130,9 @@ new prompt supersedes the pending resume without inserting the derived message.
 When disabled, resumable responses are ordinary clean turn endings.
 Streams missing their API completion boundary instead fail as transport errors
 and retry the request without preserving partial content or adding `Continue`.
-Malformed terminal payloads are protocol failures. Schema-constrained
-resumable responses fail as incomplete rather than automatically continuing.
+Malformed terminal payloads are protocol failures. Explicitly incomplete
+responses and unknown finish reasons fail without automatic continuation,
+retry, or fallback, regardless of `auto_resume`.
 Set `compaction.enabled` to `false` to disable automatic soft-threshold,
 hard-threshold, and emergency-overflow compaction. This does not disable
 attachment omission or explicit `mu compact`.
@@ -218,10 +223,10 @@ existing journal entries are not renamed.
 
 Model references use `provider/model[:effort][@service_tier]` for a fixed
 provider or `model[:effort][@service_tier]` for ordered provider fallback.
-`(provider)/model[:effort][@service_tier]` starts a floating choice at that
-configured provider; quote it in the shell.
-A bare model includes every provider defining that model id; a session
-remembers its position per model.
+Parentheses are reserved in selectors, provider IDs, model IDs and effort
+names. A bare model includes every provider defining that model id; a session
+remembers its position per model. A fresh session inherits the selector, not
+the previous session's provider position. Fixed selections do not move it.
 Provider and model object order controls the default model, fallback, status,
 and completion order, with project entries before inherited global entries.
 Effort strings are provider-defined; `supported_efforts` is

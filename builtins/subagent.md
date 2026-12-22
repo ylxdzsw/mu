@@ -146,7 +146,9 @@ such as the active model, of the calling agent:
 mu status -s "$MU_SESSION_ID" --json | jq -r '.model.canonical'
 ```
 
-The result includes effort and fixed/floating provider selection, resolved when status runs.
+The result preserves effort, tier and fixed/floating selection. A fresh child
+starts floating fallback in configuration order, not at the parent's current
+provider. Use `provider/model` to pin a specific provider.
 It is preferred to use this method to explicitly assign the same model for the subagents,
 if the user has expressed no preference. Omitting `-m` causes the subagent to use the last
 model used in the scope, which may differ from the calling session.

@@ -159,8 +159,10 @@ impl<'a> AgentLoop<'a> {
     }
 
     pub async fn run_manual_compaction(&mut self, focus: Option<&str>) -> Result<TurnResult> {
-        let clean = self.store.is_session_clean(self.session_id)?;
-        let mode = if clean {
+        // A queued submission belongs after the checkpoint, not in its summary.
+        let mode = if self.store.queued_prompt(self.session_id)?.is_some()
+            || self.store.is_session_clean(self.session_id)?
+        {
             CompactionMode::AwaitUser
         } else {
             CompactionMode::ContinueTurn
@@ -531,10 +533,16 @@ impl<'a> AgentLoop<'a> {
                 merge_usage(&mut total_usage, u);
             }
 
-            if let FinishReason::Refusal(detail) = &stream_result.finish_reason {
-                let error = ProviderError::Refusal {
+            let failure = match &stream_result.finish_reason {
+                FinishReason::Refusal(detail) => Some(ProviderError::Refusal {
                     detail: detail.clone(),
-                };
+                }),
+                FinishReason::Incomplete(reason) => Some(ProviderError::Incomplete {
+                    reason: reason.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(error) = failure {
                 self.store.fail_provider_exchange(
                     self.session_id,
                     exchange_id,
@@ -549,10 +557,7 @@ impl<'a> AgentLoop<'a> {
                 return Err(error.into());
             }
 
-            // Only a provider-declared tool-call completion makes streamed calls
-            // executable. A length/content-filter stop can contain an incomplete
-            // accumulated call; retain its native response for audit, but do not
-            // turn that partial call into semantic history or execution authority.
+            // Even a normal stop cannot authorize a streamed tool call.
             let mut accepted_message = stream_result.message;
             let mut context_output_complete = true;
             if !matches!(stream_result.finish_reason, FinishReason::ToolCalls)
@@ -602,8 +607,8 @@ impl<'a> AgentLoop<'a> {
             );
 
             match stream_result.finish_reason {
-                FinishReason::Refusal(_) => {
-                    unreachable!("refusals fail before accepting the exchange")
+                FinishReason::Refusal(_) | FinishReason::Incomplete(_) => {
+                    unreachable!("failed responses are never accepted")
                 }
                 FinishReason::Stop if active_compaction.is_some() => {
                     if accepted_message
@@ -658,14 +663,6 @@ impl<'a> AgentLoop<'a> {
                         bail!("missing tool calls");
                     }
                     header = streamed_header;
-                }
-                FinishReason::Other(reason) => {
-                    if active_compaction.is_some() {
-                        bail!("compaction stopped before a final summary: {reason}");
-                    }
-                    self.renderer
-                        .notice(&format!("[mu] stopped: finish_reason={reason}"))?;
-                    break accepted_message.assistant_text();
                 }
             }
 
@@ -1572,6 +1569,7 @@ mod tests {
                 "/tmp",
                 None,
                 &"work".into(),
+                "test/fake-model",
                 bash::TrapLevel::Off,
             )
             .unwrap();
@@ -2511,6 +2509,7 @@ mod tests {
                 "/tmp",
                 None,
                 &UserContent::Text("new request".into()),
+                "test/fake-model",
                 bash::TrapLevel::Destructive,
             )
             .unwrap();
@@ -2589,6 +2588,7 @@ mod tests {
                             "/tmp",
                             None,
                             &"queued work".into(),
+                            "test/fake-model",
                             bash::TrapLevel::Destructive,
                         )
                         .unwrap();
@@ -2700,12 +2700,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captures_final_assistant_on_non_stop_finish() {
+    async fn incomplete_finish_is_audit_only_and_requires_manual_retry() {
         let (store, session) = test_turn();
-        let config = test_config();
+        let mut config = test_config();
+        config.auto_resume = true;
         let mut reply = answer("partial answer");
-        reply.finish_reason = FinishReason::Other("length".into());
+        reply.finish_reason = FinishReason::Incomplete("length".into());
         reply.usage = usage(5, 3);
+        reply.native_response = Some(json!({"finish_reason":"length"}));
         let Message::Assistant { items, .. } = &mut reply.message else {
             unreachable!()
         };
@@ -2719,13 +2721,20 @@ mod tests {
             &store,
             &session.id,
             &mut renderer,
-            Script::new([Ok(reply)]),
+            Script::new([Ok(reply), Ok(answer("complete"))]),
         );
-        let result = agent.run_turn().await.unwrap();
-        assert_eq!(result.final_assistant.as_deref(), Some("partial answer"));
-        assert!(result.context_estimated);
-        assert!(store.is_session_clean(&session.id).unwrap());
+        let error = agent.run_turn().await.err().unwrap();
+        assert!(error.to_string().contains("incomplete response: length"));
+        assert!(!store.is_session_clean(&session.id).unwrap());
+        let events = store.audit_events(&session.id).unwrap();
+        let failure = events.last().unwrap();
+        assert_eq!(failure["error_class"], "incomplete");
+        assert_eq!(failure["usage"]["total_tokens"], 8);
+        assert!(failure["partial_response_json"].is_string());
         let messages = store.load_context_messages(&session.id).unwrap();
-        assert!(messages.last().unwrap().assistant_tool_calls().is_empty());
+        assert!(matches!(messages.last(), Some(Message::User { .. })));
+        assert!(store.pending_bash_calls(&session.id).unwrap().is_empty());
+        let result = agent.resume_turn(None).await.unwrap();
+        assert_eq!(result.final_assistant.as_deref(), Some("complete"));
     }
 }

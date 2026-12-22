@@ -2,7 +2,8 @@
 
 Mu runs one agent turn per invocation. It reads a prompt, streams or prints the
 selected output, persists completed state, and exits. Run `mu --help` or
-`mu <subcommand> --help` for generated option help.
+`mu <subcommand> --help` for generated option help. `mu --version` (or `-V`)
+prints the installed version.
 
 ## Run a turn
 
@@ -61,10 +62,11 @@ Session and model selection:
 - `-c|--continue`: continue the active scope's last selected session.
 - `-m|--model provider/model[:effort][@service_tier]`: use a fixed provider.
 - `-m|--model model[:effort][@service_tier]`: use ordered provider fallback.
-- `-m|--model '(provider)/model[:effort][@service_tier]'`: use fallback
-  starting at that configured provider. Quote the parentheses in shell
-  commands.
 - `--trap off|destructive|reversible|all`: set the turn's Bash trap level.
+
+Parentheses are not valid in model selectors. A prompt showing `(beta)/model`
+means that the floating selector `model` is currently using `beta`. Use
+`-m beta/model` to pin it there, or `-m model` to keep fallback enabled.
 
 The optional final `@service_tier` suffix sets `service_tier` verbatim on Chat
 Completions, Responses, and Messages. Without a suffix Mu omits the field.
@@ -118,6 +120,12 @@ recoverable by a manual `mu retry`.
 Refusal-like prose without a provider refusal signal remains ordinary output;
 Mu does not guess from phrases such as "I can't".
 
+An explicitly incomplete response (such as an output token limit) or an
+unknown finish reason also fails with exit 1, without automatic retry, fallback,
+or tool execution. `final` leaves stdout empty. Previously streamed text in
+other modes remains visible but is not accepted as history. Use `mu retry`
+to try again, optionally with a different model.
+
 When invoking Mu through an agent's Bash tool, pass multiline or
 escaping-sensitive prompt text through the tool's `stdin` field:
 
@@ -165,7 +173,7 @@ as separate tokens, in either order. Each option may appear once; other
 arguments and `--model=value` are rejected. An invocation model overrides the
 shebang; the shebang otherwise overrides the attached session or configured
 default. It does not change configuration, but becomes the session's latest
-recorded model once a provider request is persisted.
+recorded model when the prompt is queued, before provider setup.
 
 Automation is enabled when either the CLI or shebang requests it. For example,
 `#!/usr/bin/env -S mu --automated --model openai/gpt-5:high` preserves the
@@ -241,6 +249,9 @@ text and JSON output. Plain `mu status` also lists the scope's current-session
 mounts if any, labeled with their owning session ID. This does not change its
 fresh-turn preview or contact the mounted executors.
 
+`model.canonical` is a reusable `-m` selector; `model.provider_id` is the
+resolved provider. `model.display` is for presentation only. `clean` is false
+when a prompt is still queued, even before the first provider request.
 The model object includes its selected `processing` preference (tier string
 or null). `--include-session-details` also reports
 `last_provider_tier` for the latest completed exchange: its canonical `model`,
@@ -324,7 +335,9 @@ composed prompt.
 
 ### `mu retry [selection options] [-o <format>] [--approve] [--trap <level>] [--no-context] [--automated]`
 
-Resume an interrupted turn, defaulting to `current-session`. It normalizes the
+Resume an interrupted turn, defaulting to `current-session`. A queued prompt
+remembers its model selection even if provider setup failed. If that selector
+is no longer configured, use `-m` to replace it. Retry normalizes the
 interrupted provider tail, restores the submitted working directory, resumes
 never-started Bash calls, and may retry unresolved readonly attempts before
 continuing without a new user prompt. Started higher-risk calls are not

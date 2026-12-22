@@ -106,14 +106,18 @@ if [[ "$1" == "status" ]]; then
     shift
   done
   [[ "$session" == ses_missing ]] && exit 1
-  [[ "$model" == gpt ]] && model=openai/gpt
   [[ "$model" == invalid/* ]] && exit 1
   provider=${model%%/*}
   model_id=${model#*/}
   [[ "$provider" == "$model" ]] && provider=test
+  display=$model
+  if [ "$model" = gpt ]; then
+    provider=openai
+    display='(openai)/gpt'
+  fi
   session_json=null
   [[ -n "$session" ]] && session_json="\"$session\""
-  model_json="\"model\":{\"provider_id\":\"$provider\",\"model_id\":\"$model_id\",\"effort\":null,\"canonical\":\"$model\"},\"session_id\":$session_json"
+  model_json="\"model\":{\"provider_id\":\"$provider\",\"model_id\":\"$model_id\",\"effort\":null,\"canonical\":\"$model\",\"display\":\"$display\"},\"session_id\":$session_json"
   if (( include_models )); then
     print -r -- "{$model_json,\"output\":\"concise\",\"context_tokens\":25,\"context_window\":100,\"project_root\":\"$MU_ZSH_TEST_PROJECT_ROOT\",\"available_models\":{\"providers\":[{\"id\":\"local\",\"models\":[{\"id\":\"local/solo\",\"model_id\":\"solo\",\"supported_efforts\":[\"max\"]},{\"id\":\"local/shared\",\"model_id\":\"shared\",\"supported_efforts\":[\"low\"]}]},{\"id\":\"openai\",\"models\":[{\"id\":\"openai/gpt\",\"model_id\":\"gpt\",\"supported_efforts\":[\"provider-custom\",\"high\",\"minimal\",\"low\",\"max\",\"medium\",\"xhigh\"]},{\"id\":\"openai/gpt-5.6-luna\",\"model_id\":\"gpt-5.6-luna\",\"supported_efforts\":[\"none\",\"max\"]},{\"id\":\"openai/shared\",\"model_id\":\"shared\",\"supported_efforts\":[\"medium\"]}]}]}}"
   elif (( include_commands )); then
@@ -483,11 +487,11 @@ grep -q -- "retry -s tracked-session" "$MU_ZSH_FAKE_LOG" || fail "retry slash co
 _mu_zsh_run_slash_command "/model gpt"
 rm -f "$MU_ZSH_FAKE_LOG"
 _mu_zsh_run_slash_command "/retry"
-grep -q -- "retry -s tracked-session --model openai/gpt" "$MU_ZSH_FAKE_LOG" || fail "retry slash command forwards pending model"
+grep -q -- "retry -s tracked-session --model gpt" "$MU_ZSH_FAKE_LOG" || fail "retry slash command forwards pending model"
 _mu_zsh_run_slash_command "/trap all"
 rm -f "$MU_ZSH_FAKE_LOG"
 _mu_zsh_run_slash_command "/approve"
-grep -q -- "retry -s tracked-session --approve --model openai/gpt --trap all" "$MU_ZSH_FAKE_LOG" || fail "approve forwards session, model, and trap"
+grep -q -- "retry -s tracked-session --approve --model gpt --trap all" "$MU_ZSH_FAKE_LOG" || fail "approve forwards session, model, and trap"
 [[ "$_MU_ZSH_TRAP" == all ]] || fail "approve preserves trap override"
 if _mu_zsh_run_slash_command "/approve extra"; then
   fail "approve rejects arguments"
@@ -516,7 +520,7 @@ custom_prompt=$(cat "$MU_ZSH_FAKE_LOG")
 _mu_zsh_run_slash_command "/model gpt"
 _mu_zsh_run_slash_command "/new"
 [[ -z "$MU_ZSH_SESSION_ID" && -n "$_MU_ZSH_TRACKED_SCOPE" ]] || fail "new slash command lazily clears only the tracked session"
-[[ "$_MU_ZSH_MODEL" == openai/gpt ]] || fail "new slash command preserves the model override"
+[[ "$_MU_ZSH_MODEL" == gpt ]] || fail "new slash command preserves the model override"
 _mu_zsh_clear_model_state
 rm -f "$MU_ZSH_FAKE_LOG"
 _mu_zsh_run_slash_command "/review.md"
@@ -704,11 +708,15 @@ if [ "$1" = "status" ]; then
     esac
     shift
   done
-  [ "$model" = gpt ] && model=openai/gpt
   provider=${model%%/*}
   model_id=${model#*/}
   [ "$provider" = "$model" ] && provider=test
-  model_json="\"model\":{\"provider_id\":\"$provider\",\"model_id\":\"$model_id\",\"effort\":null,\"canonical\":\"$model\"}"
+  display=$model
+  if [ "$model" = gpt ]; then
+    provider=openai
+    display='(openai)/gpt'
+  fi
+  model_json="\"model\":{\"provider_id\":\"$provider\",\"model_id\":\"$model_id\",\"effort\":null,\"canonical\":\"$model\",\"display\":\"$display\"}"
   if [ "$include_models" -eq 1 ]; then
     [ -z "$TEST_MODEL_QUERIES" ] || printf x >> "$TEST_MODEL_QUERIES"
     printf '%s\n' "{$model_json,\"context_tokens\":25,\"context_window\":100,\"project_root\":\"$MU_ZSH_TEST_PROJECT_ROOT\",\"available_models\":{\"providers\":[{\"id\":\"local\",\"models\":[{\"id\":\"local/solo\",\"model_id\":\"solo\",\"supported_efforts\":[\"max\"]},{\"id\":\"local/shared\",\"model_id\":\"shared\",\"supported_efforts\":[\"low\"]}]},{\"id\":\"openai\",\"models\":[{\"id\":\"openai/gpt\",\"model_id\":\"gpt\",\"supported_efforts\":[\"low\",\"high\"]},{\"id\":\"openai/gpt-5.6-luna\",\"model_id\":\"gpt-5.6-luna\",\"supported_efforts\":[\"none\",\"max\"]},{\"id\":\"openai/shared\",\"model_id\":\"shared\",\"supported_efforts\":[\"medium\"]}]}]}}"
@@ -900,11 +908,11 @@ interactive_status=0
 (( interactive_status == 0 )) || fail "model switch transcript exited with status $interactive_status"
 
 normalized=$(perl -pe 's/\e\[[0-?]*[ -\/]*[@-~]//g' "$model_switch_transcript" | col -b)
-[[ "$normalized" == *$'[mu] next turns in this scope will use openai/gpt\n'* ]] || fail "model slash command should confirm the canonical model"
-after_model_switch=${normalized#*$'[mu] next turns in this scope will use openai/gpt\n'}
+[[ "$normalized" == *$'[mu] next turns in this scope will use gpt\n'* ]] || fail "model slash command should confirm the canonical model"
+after_model_switch=${normalized#*$'[mu] next turns in this scope will use gpt\n'}
 [[ "$after_model_switch" == $'\n'* ]] || fail "model slash command should leave an empty line before the next prompt"
 [[ "$after_model_switch" != $'\n\n'* ]] || fail "model slash command should not leave two empty lines before the next prompt"
-[[ "$after_model_switch" == *$'openai/gpt '"$root"* ]] || fail "model slash command should redraw a fresh-session prompt without context usage"
+[[ "$after_model_switch" == *$'(openai)/gpt '"$root"* ]] || fail "model slash command should redraw a fresh-session prompt without context usage"
 [[ ! -e "$interactive_capture_calls" || ! -s "$interactive_capture_calls" ]] || fail "model slash command should not submit a prompt"
 
 new_session_transcript=$tmpdir/new-session-transcript
@@ -959,7 +967,7 @@ interactive_status=0
 (( interactive_status == 0 )) || fail "slash completion transcript exited with status $interactive_status"
 
 normalized=$(perl -pe 's/\e\[[0-?]*[ -\/]*[@-~]//g' "$slash_completion_transcript" | col -b)
-[[ "$normalized" == *$'[mu] next turns in this scope will use openai/gpt\n'* ]] || fail "Tab should use zsh matcher rules to complete /MO to /model"
+[[ "$normalized" == *$'[mu] next turns in this scope will use gpt\n'* ]] || fail "Tab should use zsh matcher rules to complete /MO to /model"
 [[ ! -e "$interactive_capture_calls" || ! -s "$interactive_capture_calls" ]] || fail "completed model slash command should not submit a prompt"
 
 load_completion_transcript=$tmpdir/load-completion-transcript

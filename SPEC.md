@@ -249,8 +249,8 @@ One normal turn follows this sequence:
    otherwise resolve the prior interrupted tail as superseded without
    executing its pending calls.
 6. Durably queue the submitted prompt, working directory, Git worktree root,
-   trap level, and attachment references. Only then select the session as
-   `current-session`, unless the invocation is automated.
+   model selector, trap level, and attachment references. Only then select the
+   session as `current-session`, unless the invocation is automated.
 7. Build the candidate semantic provider context. If it exceeds the soft
    threshold, complete an out-of-turn compaction before materializing the
    queued prompt as a turn; otherwise materialize it immediately.
@@ -382,8 +382,8 @@ The model-visible and persisted result is bounded by:
 
 When a result exceeds a bound, Mu keeps a tail preview and an omission marker.
 It best-effort spills the complete redacted output to a private, randomly named
-file under `$TMPDIR/mu`; spill files are ephemeral and have no retention
-guarantee. A spill failure does not change the command result.
+file under `$TMPDIR/mu-<effective-uid>`; spill files are ephemeral and have no
+retention guarantee. A spill failure does not change the command result.
 
 Timeouts, interruptions, and Mu's internal output ceiling use the same bounded
 partial-output policy. The failure reason remains separate and visible even
@@ -683,6 +683,7 @@ Provider errors are classified by meaning rather than raw status text:
 | `unavailable`, `auth` | Advance a floating provider candidate immediately. |
 | `overloaded`, `rate_limit`, `transport` | Retry the candidate, then advance if floating. |
 | `refusal` | Fail without automatic retry or fallback; retain audit details for manual retry. |
+| `incomplete` | Fail without automatic retry, fallback, or continuation; manual retry remains available. |
 | `bad_request`, `protocol` | Fail immediately. |
 
 Classification uses structured provider codes before status/message
@@ -711,6 +712,14 @@ reason, a Responses terminal response event with an output array, or Anthropic
 failure even if text was streamed; retry restarts the request without accepting
 partial content or adding `Continue`. Chat does not require a trailing `[DONE]`
 after a finish reason. Malformed terminal payloads are protocol failures.
+
+A terminal signal does not guarantee success. Chat `length`, Responses
+`response.incomplete`, Anthropic `max_tokens`, and otherwise unknown finish
+reasons are `incomplete` failures. Mu records the available native response
+and usage for audit without accepting a semantic assistant message or running
+tools. The invocation exits 1 with a stderr diagnostic; `final` stdout stays
+empty. The turn remains available to `mu retry`. This differs from a missing
+terminal signal (transport failure) and a normal empty response (§7.4).
 
 An explicit provider refusal from any supported API is a dedicated refusal
 failure, not a retryable provider error: Mu does not automatically retry it or
@@ -747,9 +756,8 @@ event. A known refusal remains a failure even if delivery ends early.
 - `provider/model[:effort][@service_tier]` is fixed.
 - `model[:effort][@service_tier]` expands to providers defining that model
   in merged configuration order.
-- `(provider)/model[:effort][@service_tier]` selects a floating choice
-  starting at that configured provider; shell invocations must quote the
-  parentheses.
+- Parentheses are forbidden in selectors, public provider IDs, model IDs,
+  and effort names. `(provider)/model` is display-only, not an input form.
 - The optional final `@service_tier` suffix selects a provider-defined processing
   preference. The tier must be nonempty and cannot contain `@` or `:`. Model ids
   and effort strings cannot contain `@`. There is no separate fast flag or slash
@@ -758,7 +766,8 @@ event. A known refusal remains a failure even if delivery ends early.
 - `supported_efforts` is an ordered status/completion hint, not validation of
   manually entered effort strings.
 - A session remembers the forward-only provider position for each floating
-  model across agent and compaction requests.
+  model across agent and compaction requests. A fresh session inherits the
+  selector but not the provider position.
 - Fixed choices do not mutate floating positions.
 - Missing historical candidates are skipped; Mu never adds compatibility
   aliases or rewrites the journal to recover them.
@@ -767,8 +776,11 @@ Without an invocation override, an attached session's latest configured choice
 wins, then the prior `current-session` choice for a new session, then the first
 configured model.
 
-The canonical model choice includes its processing suffix. Session
-continuation, retry, and compaction retain it; a fresh session may inherit it
+The canonical model choice is a reusable selector, including its processing
+suffix. Floating choices omit the provider even after fallback. Status exposes
+the selector in `model.canonical`, the resolved provider in `model.provider_id`,
+and the human-facing form in `model.display`. Session continuation, retry,
+and compaction retain the suffix; a fresh session may inherit it
 through `current-session`. An explicit `-m` reference without a suffix replaces
 the choice without an explicit processing preference. Processing does not
 change the provider, model id, effort, `context_window`, effective
@@ -866,7 +878,7 @@ A file may be both a command and a skill. Command invocation strips the shebang
 and supported frontmatter before submitting the prompt. An explicit invocation
 model overrides the shebang model; otherwise the shebang overrides the attached
 session or configured default. It does not change configuration, but becomes
-the session's latest recorded model once a provider request is persisted.
+the session's latest recorded model when the prompt is queued.
 Explicit prompt-file invocation strips the leading shebang but retains skill
 frontmatter; frontmatter stripping belongs to discovered command invocation.
 
@@ -922,7 +934,7 @@ configuration lives in the active project's `.mu`.
 
 Precedence is:
 
-1. bundled non-provider defaults;
+1. bundled defaults;
 2. global `config.jsonc`;
 3. project `config.jsonc`.
 
@@ -932,8 +944,10 @@ list, while `redaction.env` combines selectors across bundled defaults, global
 config, and project config, removing duplicates in first-seen order. An empty
 `redaction.env` adds nothing and does not disable inherited selectors.
 Provider/model object order is meaningful for defaults, fallback, status, and
-completion. Bundled provider entries seed a missing global config but do not
-silently merge into an existing one.
+completion. Mu ships no active provider. Turns, retry, compaction, and status
+seed a missing global config with the bundled template, including an empty
+`providers` map and a commented example. If the merged configuration has no
+providers, the diagnostic identifies the global configuration path.
 
 A provider block key may be `provider[label]` (one nonempty terminal bracket
 pair after a nonempty provider name). The label is opaque, not an API selector.
@@ -1033,6 +1047,7 @@ into the system prompt.
 
 ### 10.3 Prompt sources and CLI surface
 
+`mu --version` (`-V`) prints the package version without loading user configuration.
 A default invocation runs one turn:
 
 ```text
@@ -1101,7 +1116,7 @@ The durable event model is:
 
 - **`system_prompt`** — exact initial model-visible prompt.
 - **`prompt_queued`** — submitted prompt, working directory, Git worktree root,
-  trap level, and attachment references.
+  canonical model selector, trap level, and attachment references.
 - **`prompt_materialized`** — binds one queued prompt to a user turn without
   copying its content.
 - **`compaction_started`** — binds one synthetic compaction turn to its prompt,
@@ -1167,8 +1182,8 @@ versions. An older request format does not prevent transcript replay, recovery,
 or continuation of a supported journal; these use the recorded history, not
 the old request serializer.
 
-A refusal is recorded as a dedicated provider failure, with native refusal
-details and usage when available and no accepted assistant message or
+A refusal or incomplete response is recorded as a dedicated provider failure,
+with native details and usage when available and no accepted assistant message or
 executable tool call.
 
 Context epoch at event sequence `S` is the number of valid prior
@@ -1215,6 +1230,7 @@ releases it on exit. Mu does not use PID leases or stale-owner recovery.
 
 ### 11.2 Cleanliness and interrupted-tail recovery
 
+A session with a queued prompt is unclean even before materialization.
 A latest turn is clean only when its latest accepted assistant state is
 complete and all Bash claims have results. Unmatched provider requests,
 resume states, and result-less claims make it dirty.
@@ -1238,9 +1254,12 @@ persist proof that a claim was displayed: approval targets the first pending
 claim at retry time, including after a crash or an intervening invocation.
 Users can retry without approval to inspect the next trap after an interruption.
 
-Retry restores the latest submitted working directory, including that of a
-queued prompt not yet materialized. Before retry, Mu appends interruption
-outcomes for unmatched provider requests.
+Retry restores the latest submitted working directory and model selector,
+including those of a queued prompt not yet materialized. A later provider
+request supersedes the queued selection; explicit `retry -m` takes precedence
+over both. Until the first request, an unavailable selector requires an explicit
+replacement rather than falling back to the scope default. Before retry, Mu
+appends interruption outcomes for unmatched provider requests.
 Never-started claims remain pending. A started unresolved readonly claim also
 remains pending and may receive another start; higher-risk claims receive a
 conservative interrupted result and are never repeated automatically. Pending
@@ -1347,9 +1366,9 @@ context epoch and projects only that new epoch's system prompt plus:
 Out-of-turn compaction uses `await_user`, then materializes the previously
 queued prompt. In-turn compaction uses `continue_turn`; its requested summary
 ends with an `Immediate next step` section and the agent loop continues
-immediately from the checkpoint. Manual compaction chooses the mode from
-whether the selected session is clean, and optional non-terminal stdin becomes
-an additional focus instruction.
+immediately from the checkpoint. Manual compaction uses `await_user` for a
+clean session or a queued prompt, otherwise `continue_turn`. Optional
+non-terminal stdin becomes an additional focus instruction.
 
 The displayed and persisted “before” size is the estimated provider input that
 triggered compaction; for a soft trigger it therefore includes the queued

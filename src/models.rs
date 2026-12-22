@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::config::{Config, public_provider_id};
+use crate::config::Config;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelRef {
@@ -20,24 +20,12 @@ pub struct ResolvedModelChoice {
 }
 
 impl ResolvedModelChoice {
-    pub fn fixed(model: ResolvedModelRef) -> Self {
-        Self {
-            candidates: vec![model],
-            active: 0,
-            floating: false,
-        }
-    }
-
     pub fn active_model(&self) -> &ResolvedModelRef {
         &self.candidates[self.active]
     }
 
     pub fn is_floating(&self) -> bool {
         self.floating
-    }
-
-    pub fn reset(&mut self) {
-        self.active = 0;
     }
 
     pub fn resume_provider(&mut self, provider_id: Option<&str>) {
@@ -79,8 +67,7 @@ pub struct AvailableModel {
 pub fn first_model_choice(config: &Config) -> Result<ResolvedModelChoice> {
     for provider_id in config.provider_ids() {
         if let Some((model_id, _)) = config.models_for(provider_id).next() {
-            return resolve_model(config, provider_id, model_id, None, None, false)
-                .map(ResolvedModelChoice::fixed);
+            return resolve_model_choice(config, &format!("{provider_id}/{model_id}"));
         }
     }
     bail!("no models configured in config.jsonc")
@@ -97,28 +84,41 @@ pub fn resolve_model_choice(config: &Config, raw: &str) -> Result<ResolvedModelC
         bail!("empty model reference");
     }
 
-    if let Some((provider_id, rest)) = parenthesized_provider(raw) {
-        if public_provider_id(provider_id) != provider_id {
-            bail!(
-                "use public provider `{}` in model selections, not `{provider_id}`",
-                public_provider_id(provider_id)
-            );
-        }
-        let (rest, processing) = split_processing(rest)?;
-        let (model_id, effort) = split_model_effort(rest);
-        return resolve_floating_model(config, model_id, effort, processing, Some(provider_id));
+    if raw.contains(['(', ')']) {
+        bail!("parentheses are not allowed in model references; use provider/model or model");
     }
 
-    if let Some((provider_id, model_id)) = raw.split_once('/') {
-        let (model_id, processing) = split_processing(model_id)?;
-        let (model_id, effort) = split_model_effort(model_id);
-        return resolve_model(config, provider_id, model_id, effort, processing, false)
-            .map(ResolvedModelChoice::fixed);
+    let (fixed, model) = raw
+        .split_once('/')
+        .map_or((None, raw), |(id, model)| (Some(id), model));
+    let (model, processing) = split_processing(model)?;
+    let (model_id, effort) = split_model_effort(model);
+    if model_id.trim().is_empty() {
+        bail!("model reference `{raw}` is missing a model id");
     }
 
-    let (raw, processing) = split_processing(raw)?;
-    let (model_id, effort) = split_model_effort(raw);
-    resolve_floating_model(config, model_id, effort, processing, None)
+    let candidates: Vec<_> = config
+        .provider_ids()
+        .filter(|&id| {
+            fixed.is_none_or(|provider| provider == id)
+                && config.model_config(id, model_id).is_some()
+        })
+        .map(|provider_id| ResolvedModelRef {
+            canonical: raw.to_owned(),
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+            effort: effort.clone(),
+            processing: processing.map(str::to_owned),
+        })
+        .collect();
+    if candidates.is_empty() {
+        bail!("model not configured: {raw}");
+    }
+    Ok(ResolvedModelChoice {
+        candidates,
+        active: 0,
+        floating: fixed.is_none(),
+    })
 }
 
 pub fn available_models(config: &Config) -> AvailableModelsPayload {
@@ -128,7 +128,7 @@ pub fn available_models(config: &Config) -> AvailableModelsPayload {
             let models = config
                 .models_for(provider_id)
                 .map(|(model_id, model)| AvailableModel {
-                    id: canonical_base(provider_id, model_id),
+                    id: format!("{provider_id}/{model_id}"),
                     model_id: model_id.clone(),
                     supported_efforts: model.supported_efforts.clone().unwrap_or_default(),
                     context_window: model.context_window,
@@ -142,12 +142,6 @@ pub fn available_models(config: &Config) -> AvailableModelsPayload {
         })
         .collect::<Vec<_>>();
     AvailableModelsPayload { providers }
-}
-
-fn parenthesized_provider(raw: &str) -> Option<(&str, &str)> {
-    let rest = raw.strip_prefix('(')?;
-    let (provider_id, rest) = rest.split_once(")/")?;
-    (!provider_id.is_empty() && !rest.is_empty()).then_some((provider_id, rest))
 }
 
 fn split_model_effort(raw: &str) -> (&str, Option<String>) {
@@ -169,95 +163,6 @@ pub(crate) fn split_processing(raw: &str) -> Result<(&str, Option<&str>)> {
         bail!("processing suffix requires a model id");
     }
     Ok((base, Some(suffix)))
-}
-
-fn resolve_floating_model(
-    config: &Config,
-    model_id: &str,
-    effort: Option<String>,
-    processing: Option<&str>,
-    preferred_provider: Option<&str>,
-) -> Result<ResolvedModelChoice> {
-    let candidates = config
-        .provider_ids()
-        .filter(|id| config.model_config(id, model_id).is_some())
-        .map(|provider_id| {
-            resolve_model(
-                config,
-                provider_id,
-                model_id,
-                effort.clone(),
-                processing,
-                true,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if candidates.is_empty() {
-        bail!("model not configured: {model_id}");
-    }
-    let mut choice = ResolvedModelChoice {
-        candidates,
-        active: 0,
-        floating: true,
-    };
-    choice.resume_provider(preferred_provider);
-    Ok(choice)
-}
-
-fn resolve_model(
-    config: &Config,
-    provider_id: &str,
-    model_id: &str,
-    effort: Option<String>,
-    processing: Option<&str>,
-    floating: bool,
-) -> Result<ResolvedModelRef> {
-    if model_id.trim().is_empty() {
-        bail!("model reference `{provider_id}/` is missing a model id");
-    }
-    config
-        .model_config(provider_id, model_id)
-        .with_context(|| format!("model not configured: {provider_id}/{model_id}"))?;
-
-    Ok(ResolvedModelRef {
-        canonical: canonical_ref(
-            provider_id,
-            model_id,
-            effort.as_deref(),
-            processing,
-            floating,
-        ),
-        provider_id: provider_id.to_string(),
-        model_id: model_id.to_string(),
-        effort,
-        processing: processing.map(str::to_owned),
-    })
-}
-
-fn canonical_ref(
-    provider_id: &str,
-    model_id: &str,
-    effort: Option<&str>,
-    processing: Option<&str>,
-    floating: bool,
-) -> String {
-    let base = if floating {
-        format!("({provider_id})/{model_id}")
-    } else {
-        canonical_base(provider_id, model_id)
-    };
-    let reference = match effort {
-        Some(level) => format!("{base}:{level}"),
-        None => base,
-    };
-    match processing {
-        Some(processing) => format!("{reference}@{processing}"),
-        None => reference,
-    }
-}
-
-fn canonical_base(provider_id: &str, model_id: &str) -> String {
-    format!("{provider_id}/{model_id}")
 }
 
 #[cfg(test)]
@@ -289,18 +194,14 @@ mod tests {
             assert_eq!(fixed.canonical, format!("alpha/common-model:high@{suffix}"));
             let mut choice =
                 resolve_model_choice(&test_config(), &format!("common-model@{suffix}")).unwrap();
-            assert_eq!(
-                choice.active_model().canonical,
-                format!("(alpha)/common-model@{suffix}")
-            );
+            let canonical = format!("common-model@{suffix}");
+            assert_eq!(choice.active_model().canonical, canonical);
             assert!(choice.advance());
-            assert_eq!(
-                choice.active_model().canonical,
-                format!("(beta)/common-model@{suffix}")
-            );
+            assert_eq!(choice.active_model().canonical, canonical);
             let restored =
                 resolve_model_choice(&test_config(), &choice.active_model().canonical).unwrap();
-            assert_eq!(restored.active_model(), choice.active_model());
+            assert!(restored.is_floating());
+            assert_eq!(restored.active_model().provider_id, "alpha");
         }
     }
 
@@ -325,26 +226,29 @@ mod tests {
             resolve_model_choice(&test_config(), "common-model:provider-custom").unwrap();
 
         assert!(choice.is_floating());
+        assert_eq!(choice.active_model().provider_id, "alpha");
         assert_eq!(
             choice.active_model().canonical,
-            "(alpha)/common-model:provider-custom"
+            "common-model:provider-custom"
         );
         assert!(choice.advance());
+        assert_eq!(choice.active_model().provider_id, "beta");
         assert_eq!(
             choice.active_model().canonical,
-            "(beta)/common-model:provider-custom"
+            "common-model:provider-custom"
         );
         assert!(!choice.advance());
     }
 
     #[test]
-    fn parenthesized_choice_restores_or_resets_its_provider() {
-        let restored = resolve_model_choice(&test_config(), "(beta)/common-model:high").unwrap();
-        assert!(restored.is_floating());
-        assert_eq!(restored.active_model().provider_id, "beta");
-
-        let reset = resolve_model_choice(&test_config(), "(removed)/common-model:high").unwrap();
-        assert_eq!(reset.active_model().provider_id, "alpha");
+    fn parentheses_are_not_selectors() {
+        for raw in [
+            "(beta)/common-model:high",
+            "common-model:low(",
+            "alpha/common-model@fast)",
+        ] {
+            assert!(resolve_model_choice(&test_config(), raw).is_err());
+        }
     }
 
     #[test]

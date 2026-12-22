@@ -7,34 +7,14 @@
   "auto_resume": false,
   // Catch Ctrl+\ to finish active work and leave unstarted Bash calls pending.
   "soft_interrupt": true,
-  // Providers and models. Relative order determines fallbacking order.
+  // Configure at least one provider and model. Order determines fallback.
   "providers": {
-    // Default provider: OpenCode Zen's free Big Pickle model. It needs no API
-    // key, so mu works out of the box.
-    "opencode": {
-      // Complete HTTP(S) URL or http+unix API request endpoint.
-      "endpoint": "https://opencode.ai/zen/v1/chat/completions",
-      // Environment variable containing the API key; omit for keyless access.
-      // "api_key_env": "OPENCODE_API_KEY",
-      // Available models, in default order.
-      "models": {
-        "big-pickle": {
-          // Token limit used for status and compaction.
-          "context_window": 200000
-        }
-      }
-    }
-    // Example keyed provider. Add OPENAI_API_KEY to ~/.mu/.env, then select it
-    // with `mu --model openai/gpt-5.6-luna`.
+    // Example: uncomment this block, set your model ID, and put OPENAI_API_KEY
+    // in the environment or the .env file alongside this config.
     // "openai": {
-    //   "endpoint": "https://api.openai.com/v1/chat/completions",
+    //   "endpoint": "https://api.openai.com/v1/responses",
     //   "api_key_env": "OPENAI_API_KEY",
-    //   "models": {
-    //     "gpt-5.6-luna": {
-    //       "context_window": 1050000,
-    //       "supported_efforts": [ "low", "medium", "high", "xhigh", "max" ]
-    //     }
-    //   }
+    //   "models": { "your-model-id": {} }
     // }
   },
   // Bell after a long successful terminal turn.

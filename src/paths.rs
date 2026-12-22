@@ -156,7 +156,8 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 /// namespace. A pre-existing unsafe directory is rejected instead of being
 /// relaxed or followed.
 pub fn runtime_dir() -> Result<PathBuf> {
-    let directory = std::env::temp_dir().join("mu");
+    let uid = unsafe { libc::geteuid() };
+    let directory = std::env::temp_dir().join(format!("mu-{uid}"));
     let metadata = match std::fs::symlink_metadata(&directory) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -194,7 +195,6 @@ pub fn runtime_dir() -> Result<PathBuf> {
     }
     use std::os::unix::fs::MetadataExt;
     let mode = metadata.mode() & 0o777;
-    let uid = unsafe { libc::geteuid() };
     if metadata.uid() != uid || mode & 0o077 != 0 {
         bail!(
             "Mu temporary directory is not private to this user: {}",
@@ -376,6 +376,10 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let directory = runtime_dir().unwrap();
+        assert_eq!(
+            directory,
+            std::env::temp_dir().join(format!("mu-{}", unsafe { libc::geteuid() }))
+        );
         let metadata = std::fs::symlink_metadata(directory).unwrap();
         assert!(metadata.is_dir());
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
