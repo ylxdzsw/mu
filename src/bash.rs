@@ -17,15 +17,15 @@ use tokio::task::JoinHandle;
 
 use crate::config::{Config, LimitsConfig};
 use crate::mount::Mounts;
-use crate::provider::ToolAttachment;
 use crate::redaction::SecretRedactor;
 use crate::renderer::Renderer;
+use crate::store::PersistedAttachment;
 
 #[derive(Debug, Clone)]
 pub struct ToolResult {
     pub output: String,
     pub exit_code: i32,
-    pub attachments: Vec<ToolAttachment>,
+    pub attachments: Vec<PersistedAttachment>,
     pub mounts: Mounts,
 }
 
@@ -585,11 +585,7 @@ fn run_bash(
         output: truncate_bash_output(&output, &config.limits),
         exit_code,
         mounts: handoff.staged()?,
-        attachments: crate::store::read_bash_attachments(
-            &call.manifest,
-            &call.objects_dir,
-            call.bash_call_id,
-        )?,
+        attachments: crate::store::read_bash_attachments(&call.manifest, call.bash_call_id)?,
     })
 }
 

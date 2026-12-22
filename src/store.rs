@@ -15,10 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::config::Config;
 use crate::models::ResolvedModelRef;
 use crate::provider::{
-    AssistantItem, Attachment, ContentPart, ImageDetail, Message, ModelApi, NativeReplay,
-    NativeReplayPayload, ReplayOrigin, Request, ToolAttachment, ToolCall, Usage, UserContent,
-    estimate_messages_tokens, filter_native_replay_for_config, native_replay_compatible_for_config,
-    native_replay_origins,
+    AssistantItem, Attachment, ContentPart, Message, ModelApi, NativeReplay, NativeReplayPayload,
+    ReplayOrigin, Request, ToolCall, Usage, UserContent, estimate_messages_tokens,
+    filter_native_replay_for_config, native_replay_compatible_for_config, native_replay_origins,
 };
 
 pub const BASH_CALL_ID_ENV: &str = "MU_BASH_CALL_ID";
@@ -31,7 +30,7 @@ pub const ABANDONED_TOOL_RESULT: &str =
     "error: not attempted — this Bash command was abandoned before it started.";
 pub const RESUME_PROMPT: &str = "Continue";
 
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const SESSION_ID_RETRIES: usize = 16;
 const MAX_BASH_ATTACHMENTS: usize = 8;
 
@@ -53,6 +52,7 @@ pub(crate) struct ContextProjection {
     pub messages: Vec<Message>,
     /// A real user prompt or Bash result, never a derived or synthetic message.
     pub last_input: Option<usize>,
+    pub emergency_saved_tokens: u64,
     /// Message index to occurrence-stable durable Bash call ID.
     pub result_call_ids: HashMap<usize, i64>,
 }
@@ -205,8 +205,8 @@ impl CompactionMode {
 
 #[derive(Debug, Clone)]
 pub struct PendingCompaction {
-    pub turn_id: String,
-    pub trigger: CompactionTrigger,
+    pub turn_id: i64,
+    pub emergency: bool,
     pub mode: CompactionMode,
     pub from_epoch: u64,
     pub started_at: String,
@@ -229,6 +229,14 @@ pub(crate) struct AssistantCompletion<'a> {
     pub resumable: bool,
     pub response_complete: bool,
     pub context_output_complete: bool,
+}
+
+pub(crate) struct ProviderFailure<'a> {
+    pub class: &'a str,
+    pub diagnostic: Value,
+    pub request_context_tokens: Option<u64>,
+    pub partial_response: Option<&'a Value>,
+    pub usage: Option<&'a Usage>,
 }
 
 pub struct CompactionApplication {
@@ -264,8 +272,11 @@ pub struct ProviderOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestRecipe {
     pub format: String,
-    pub input: Value,
-    pub envelope: Value,
+    native_replay_origins: Vec<ReplayOrigin>,
+    /// Present (even if empty) only for emergency requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emergency_elided_call_ids: Option<Vec<i64>>,
+    envelope: serde_json::Map<String, Value>,
     pub canonical_sha256: String,
 }
 
@@ -273,7 +284,7 @@ impl RequestRecipe {
     const REGENERATED_FIELDS: [&'static str; 4] = ["input", "messages", "system", "tools"];
 
     fn is_emergency(&self) -> bool {
-        self.input["compaction_attempt"] == "emergency"
+        self.emergency_elided_call_ids.is_some()
     }
 
     fn current_api(&self, origin: &ProviderOrigin) -> Option<ModelApi> {
@@ -281,10 +292,24 @@ impl RequestRecipe {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ObjectRef {
-    #[serde(rename = "object")]
-    pub sha256: String,
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+struct ObjectRef {
+    sha256: String,
+}
+
+impl<'de> Deserialize<'de> for ObjectRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let sha256 = String::deserialize(deserializer)?;
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(serde::de::Error::custom("invalid SHA-256 object reference"));
+        }
+        Ok(Self { sha256 })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,9 +338,29 @@ struct EventLine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OmittedMedia {
-    Audio,
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(crate) enum Omission {
+    UnsupportedInput {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exchange_id: Option<i64>,
+        detail: String,
+    },
+    RequestTooLarge,
+    Emergency,
+}
+
+impl Omission {
+    fn includes(&self, item: &PersistedAttachment) -> bool {
+        !matches!(self, Self::UnsupportedInput { .. }) || item.is_audio()
+    }
+
+    fn notice(&self) -> String {
+        match self {
+            Self::UnsupportedInput { detail, .. } => format!("[mu: Audio omitted because the provider does not support it.]\n{detail}"),
+            Self::RequestTooLarge => "[mu: Earlier attachments omitted because the request was too large. Reload individual items if needed.]".into(),
+            Self::Emergency => "[mu: Earlier attachments omitted for emergency compaction.]".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,11 +370,9 @@ enum Event {
         content: String,
     },
     PromptMaterialized {
-        prompt_id: String,
-        turn_id: String,
+        prompt_id: i64,
     },
     CompactionStarted {
-        turn_id: String,
         cwd: String,
         prompt: PersistedUserContent,
         trap: crate::bash::TrapLevel,
@@ -340,7 +383,6 @@ enum Event {
         before_context_window: Option<u64>,
     },
     PromptQueued {
-        prompt_id: String,
         cwd: String,
         trap: crate::bash::TrapLevel,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,13 +390,12 @@ enum Event {
         prompt: PersistedUserContent,
     },
     ProviderRequested {
-        turn_id: String,
-        exchange_id: String,
+        turn_id: i64,
         origin: ProviderOrigin,
         request_recipe: RequestRecipe,
     },
     ProviderCompleted {
-        exchange_id: String,
+        exchange_id: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         response_json: Option<ObjectRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,23 +403,24 @@ enum Event {
         projection: Projection,
     },
     ProviderFailed {
-        exchange_id: String,
+        exchange_id: i64,
         error_class: String,
         error: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_context_tokens: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         partial_response_json: Option<ObjectRef>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
     ProviderInterrupted {
-        exchange_id: String,
+        exchange_id: i64,
     },
     AttachmentsOmitted {
-        /// Local request assembly can reject input before an exchange exists.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        exchange_id: Option<String>,
-        media: OmittedMedia,
-        notice: String,
+        /// Inclusive sequence of the last newly affected input (also the notice location).
+        through: i64,
+        #[serde(flatten)]
+        reason: Omission,
     },
     BashStarted {
         call_id: i64,
@@ -392,7 +434,7 @@ enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<PersistedToolAttachment>,
+        attachments: Vec<PersistedAttachment>,
         #[serde(default, skip_serializing_if = "crate::mount::Mounts::is_empty")]
         mounts: crate::mount::Mounts,
     },
@@ -414,41 +456,26 @@ enum Event {
     },
 }
 
-fn true_value() -> bool {
-    true
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Projection {
-    Assistant {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        resumable: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        incomplete: bool,
-        #[serde(default = "true_value", skip_serializing_if = "is_true")]
-        context_output_complete: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        native_replay: Option<NativeReplayPayload>,
-        items: Vec<PersistedAssistantItem>,
-    },
+#[serde(deny_unknown_fields)]
+struct Projection {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resumable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    context_output_incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_replay: Option<NativeReplayPayload>,
+    items: Vec<PersistedAssistantItem>,
 }
 
 impl Projection {
     fn has_complete_output(&self) -> bool {
-        let Self::Assistant {
-            context_output_complete,
-            native_replay,
-            items,
-            ..
-        } = self;
-        *context_output_complete
-            && (native_replay.is_some()
-                || !items
+        !self.context_output_incomplete
+            && (self.native_replay.is_some()
+                || !self
+                    .items
                     .iter()
                     .any(|item| matches!(item, PersistedAssistantItem::Reasoning { .. })))
     }
@@ -548,55 +575,130 @@ fn assistant_summary(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(untagged)]
 enum PersistedUserContent {
-    Text { text: String },
-    Parts { parts: Vec<PersistedContentPart> },
-}
-
-impl PersistedUserContent {
-    fn has_audio(&self) -> bool {
-        matches!(self, Self::Parts { parts } if parts.iter().any(|part| {
-            matches!(part, PersistedContentPart::Attachment { media_type, .. } if media_type.starts_with("audio/"))
-        }))
-    }
-}
-
-fn omitted_audio(filename: &str, object: &ObjectRef) -> String {
-    format!(
-        "[Audio attachment omitted: {filename} (object sha256: {}).]",
-        object.sha256
-    )
+    Text(String),
+    Parts(Vec<PersistedContentPart>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum PersistedContentPart {
-    Text {
-        text: String,
-    },
-    Attachment {
-        object: ObjectRef,
-        filename: String,
-        media_type: String,
-    },
+    Text { text: String },
+    Attachment(PersistedAttachment),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedToolAttachment {
+pub(crate) struct PersistedAttachment {
     object: ObjectRef,
     filename: String,
     media_type: String,
-    detail: ImageDetail,
+    bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl PersistedAttachment {
+    pub(crate) fn save(objects_dir: &Path, attachment: &Attachment) -> Result<Self> {
+        Ok(Self {
+            object: write_object_to(objects_dir, &attachment.data)?,
+            filename: attachment.filename.clone(),
+            media_type: attachment.media_type.clone(),
+            bytes: attachment.data.len() as u64,
+        })
+    }
+
+    fn is_audio(&self) -> bool {
+        self.media_type.starts_with("audio/")
+    }
+
+    fn marker(&self) -> String {
+        let kind = if self.is_audio() { "Audio" } else { "Image" };
+        format!(
+            r#"[{kind} omitted: {}. Reload: load_media < "$MU_OBJECTS_DIR"/{:.12}*]"#,
+            self.filename, self.object.sha256
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct ManifestEntry {
     call_id: i64,
-    sha256: String,
-    filename: String,
-    media_type: String,
-    detail: ImageDetail,
+    #[serde(flatten)]
+    attachment: PersistedAttachment,
+}
+
+// Outside a live call, a mount can be registered between a failure and its recovery.
+fn recovery_events(events: &[EventLine]) -> impl DoubleEndedIterator<Item = &Event> {
+    events
+        .iter()
+        .map(|line| &line.event)
+        .filter(|event| !matches!(event, Event::MountsRegistered { .. }))
+}
+
+// Valid cutoffs, newest first. A rejection never advances the seen-input boundary.
+// The writer chooses among these; readers need not reproduce that choice.
+fn omission_cutoffs(events: &[EventLine], reason: &Omission) -> impl Iterator<Item = i64> {
+    let mut before = match reason {
+        Omission::UnsupportedInput { .. } => i64::MAX,
+        _ => 0,
+    };
+    let mut audio_through = 0;
+    let mut all_through = 0;
+    let mut lines = events.iter().rev();
+    std::iter::from_fn(move || {
+        for line in lines.by_ref() {
+            if line.seq <= all_through {
+                break;
+            }
+            let eligible = |item: &PersistedAttachment| {
+                reason.includes(item) && (!item.is_audio() || line.seq > audio_through)
+            };
+            match &line.event {
+                Event::CompactionApplied { .. } => break,
+                Event::AttachmentsOmitted {
+                    through,
+                    reason: prior,
+                } => {
+                    if matches!(prior, Omission::UnsupportedInput { .. }) {
+                        audio_through = audio_through.max(*through);
+                    } else {
+                        all_through = all_through.max(*through);
+                    }
+                }
+                // Emergency preparation runs once, even if a later tool request is retried.
+                Event::ProviderRequested { request_recipe, .. }
+                    if matches!(reason, Omission::Emergency) && request_recipe.is_emergency() =>
+                {
+                    break;
+                }
+                Event::ProviderCompleted { exchange_id, .. } if before == 0 => {
+                    before = *exchange_id
+                }
+                Event::BashCompleted { attachments, .. }
+                    if line.seq < before && attachments.iter().any(eligible) =>
+                {
+                    return Some(line.seq);
+                }
+                Event::PromptMaterialized { prompt_id } if line.seq < before => {
+                    let Event::PromptQueued {
+                        prompt: PersistedUserContent::Parts(parts),
+                        ..
+                    } = &events[*prompt_id as usize - 1].event
+                    else {
+                        continue;
+                    };
+                    if parts.iter().any(|part| match part {
+                        PersistedContentPart::Attachment(item) => eligible(item),
+                        PersistedContentPart::Text { .. } => false,
+                    }) {
+                        return Some(line.seq);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+    .fuse()
 }
 
 #[derive(Clone)]
@@ -616,16 +718,42 @@ impl Journal {
         self.events.last().map_or(1, |line| line.seq + 1)
     }
 
-    fn provider_request(&self, id: &str) -> Option<(i64, &ProviderOrigin, &RequestRecipe)> {
-        self.events.iter().rev().find_map(|line| match &line.event {
-            Event::ProviderRequested {
-                exchange_id,
-                origin,
-                request_recipe,
-                ..
-            } if exchange_id == id => Some((line.seq, origin, request_recipe)),
-            _ => None,
-        })
+    // Contiguous one-based event sequences are also the IDs for prompts, turns and exchanges.
+    fn event(&self, seq: i64) -> Option<&Event> {
+        self.events
+            .get(usize::try_from(seq).ok()?.checked_sub(1)?)
+            .map(|line| &line.event)
+    }
+
+    fn provider_request(&self, id: i64) -> Option<(i64, &ProviderOrigin, &RequestRecipe)> {
+        let Event::ProviderRequested {
+            turn_id,
+            origin,
+            request_recipe,
+        } = self.event(id)?
+        else {
+            return None;
+        };
+        Some((*turn_id, origin, request_recipe))
+    }
+
+    // A repaired size failure does not upgrade a pending compaction, even if
+    // interrupted between the omission and the corrected provider request.
+    fn escalates(&self, line: &EventLine) -> bool {
+        let Event::ProviderFailed { error_class, .. } = &line.event else {
+            return false;
+        };
+        match error_class.as_str() {
+            "context_length" => true,
+            "request_too_large" => !matches!(
+                recovery_events(&self.events[line.seq as usize..]).next(),
+                Some(Event::AttachmentsOmitted {
+                    reason: Omission::RequestTooLarge,
+                    ..
+                })
+            ),
+            _ => false,
+        }
     }
 
     fn bash_calls(&self) -> impl Iterator<Item = (i64, &str, &str)> {
@@ -633,7 +761,7 @@ impl Journal {
             .iter()
             .flat_map(|line| match &line.event {
                 Event::ProviderCompleted {
-                    projection: Projection::Assistant { items, .. },
+                    projection: Projection { items, .. },
                     ..
                 } => items.as_slice(),
                 _ => &[],
@@ -935,7 +1063,7 @@ impl Store {
             return Ok(None);
         };
         let (_, origin, recipe) = journal
-            .provider_request(exchange)
+            .provider_request(*exchange)
             .context("provider completion has no request")?;
         let response: Option<Value> = response
             .as_ref()
@@ -1031,17 +1159,16 @@ impl Store {
     fn record_request(
         &self,
         session_id: &str,
-        turn_id: &str,
+        turn_id: i64,
         api: ModelApi,
         request: &Request,
         native: &Value,
-    ) -> Result<String> {
+    ) -> Result<i64> {
         let recipe = self.request_recipe(
             api.request_format(),
-            native,
-            serde_json::json!({
-                "native_replay_origins": native_replay_origins(&request.messages),
-            }),
+            native.clone(),
+            native_replay_origins(&request.messages),
+            None,
         )?;
         self.start_provider_request(
             session_id,
@@ -1067,7 +1194,7 @@ impl Store {
         let native = request.json(ModelApi::ChatCompletions)?;
         let exchange_id = self.record_request(
             session_id,
-            &turn_id,
+            turn_id,
             ModelApi::ChatCompletions,
             &request,
             &native,
@@ -1075,7 +1202,7 @@ impl Store {
         if outcome == "completed" {
             self.complete_assistant_exchange(
                 session_id,
-                &exchange_id,
+                exchange_id,
                 &Message::Assistant {
                     items: Vec::new(),
                     native_replay: None,
@@ -1089,11 +1216,14 @@ impl Store {
         } else {
             self.fail_provider_exchange(
                 session_id,
-                &exchange_id,
-                "test",
-                serde_json::json!({"message":"test failure"}),
-                None,
-                None,
+                exchange_id,
+                ProviderFailure {
+                    class: "test",
+                    diagnostic: serde_json::json!({"message":"test failure"}),
+                    request_context_tokens: None,
+                    partial_response: None,
+                    usage: None,
+                },
             )?;
         }
         Ok(())
@@ -1123,18 +1253,18 @@ impl Store {
         let mut requested = HashSet::new();
         for line in &journal.events[boundary.seq as usize..] {
             match &line.event {
-                Event::ProviderRequested { exchange_id, .. } => {
-                    requested.insert(exchange_id.as_str());
+                Event::ProviderRequested { .. } => {
+                    requested.insert(line.seq);
                 }
                 Event::ProviderCompleted {
                     exchange_id,
                     projection:
-                        Projection::Assistant {
+                        Projection {
                             resumable, items, ..
                         },
                     ..
                 } => {
-                    requested.remove(exchange_id.as_str());
+                    requested.remove(exchange_id);
                     calls.extend(
                         items
                             .iter()
@@ -1147,7 +1277,7 @@ impl Store {
                 }
                 Event::ProviderFailed { exchange_id, .. }
                 | Event::ProviderInterrupted { exchange_id } => {
-                    requested.remove(exchange_id.as_str());
+                    requested.remove(exchange_id);
                 }
                 _ => {}
             }
@@ -1164,17 +1294,13 @@ impl Store {
         let mut reminder = false;
         for line in journal.events.iter() {
             match &line.event {
-                Event::ProviderRequested {
-                    exchange_id,
-                    turn_id: id,
-                    ..
-                } if id == &turn_id => {
-                    requests.insert(exchange_id);
+                Event::ProviderRequested { turn_id: id, .. } if *id == turn_id => {
+                    requests.insert(line.seq);
                     reminder = false;
                 }
                 Event::ProviderCompleted {
                     exchange_id,
-                    projection: Projection::Assistant { resumable, .. },
+                    projection: Projection { resumable, .. },
                     ..
                 } if requests.contains(exchange_id) => reminder = *resumable,
                 _ => {}
@@ -1232,12 +1358,10 @@ impl Store {
                     Event::ProviderCompleted { exchange_id, .. }
                     | Event::ProviderFailed { exchange_id, .. }
                     | Event::ProviderInterrupted { exchange_id } => {
-                        terminal.insert(exchange_id);
+                        terminal.insert(*exchange_id);
                     }
-                    Event::ProviderRequested { exchange_id, .. }
-                        if !terminal.contains(exchange_id) =>
-                    {
-                        pending.push(exchange_id.clone());
+                    Event::ProviderRequested { .. } if !terminal.contains(&line.seq) => {
+                        pending.push(line.seq);
                     }
                     _ => {}
                 }
@@ -1276,7 +1400,6 @@ impl Store {
         selected_epoch: Option<u64>,
     ) -> Result<Vec<TranscriptEvent>> {
         let journal = self.load(session_id)?;
-        let prompts = queued_prompt_records(&journal);
         let mut results = HashMap::new();
         let mut turn_models = HashMap::new();
         for line in journal.events.iter() {
@@ -1316,7 +1439,7 @@ impl Store {
                     turn_id, origin, ..
                 } => {
                     turn_models
-                        .entry(turn_id.as_str())
+                        .entry(*turn_id)
                         .or_insert(&origin.canonical_model_ref);
                 }
                 _ => {}
@@ -1332,7 +1455,7 @@ impl Store {
         for line in journal.events.iter() {
             match &line.event {
                 event @ (Event::PromptMaterialized { .. } | Event::CompactionStarted { .. }) => {
-                    let turn = project_turn(event, &prompts)
+                    let turn = project_turn(event, &journal)
                         .context("turn references an unknown queued prompt")?;
                     pending = turn.compaction.map(|compaction| (line, compaction));
                     if selected_epoch.is_some_and(|selected| selected != epoch) {
@@ -1352,14 +1475,15 @@ impl Store {
                                 tokens,
                                 estimated: false,
                             }),
-                            None => Some(TranscriptContext {
-                                tokens: self
-                                    .context_until(&journal, line.seq - 1)?
-                                    .iter()
-                                    .map(Message::approx_tokens)
-                                    .sum(),
-                                estimated: true,
-                            }),
+                            None => {
+                                let (messages, media) =
+                                    Self::context_for_estimate(&journal, line.seq - 1, 0)?;
+                                Some(TranscriptContext {
+                                    tokens: media
+                                        + messages.iter().map(Message::approx_tokens).sum::<u64>(),
+                                    estimated: true,
+                                })
+                            }
                         }
                     } else {
                         None
@@ -1368,7 +1492,7 @@ impl Store {
                         text: user_text(turn.prompt),
                         cwd: turn.cwd.to_string(),
                         model: turn_models
-                            .get(turn.turn_id)
+                            .get(&line.seq)
                             .copied()
                             .or(remembered_model)
                             .cloned(),
@@ -1378,7 +1502,6 @@ impl Store {
                     seen_turn = true;
                 }
                 Event::ProviderRequested {
-                    exchange_id,
                     origin,
                     request_recipe,
                     ..
@@ -1387,7 +1510,7 @@ impl Store {
                     // A terminal event belongs to the epoch and compaction of its request.
                     if selected_epoch.is_none_or(|selected| selected == epoch) {
                         exchanges.insert(
-                            exchange_id,
+                            line.seq,
                             (pending.map(|(_, c)| c), request_recipe.is_emergency()),
                         );
                     }
@@ -1395,7 +1518,7 @@ impl Store {
                 Event::ProviderCompleted {
                     exchange_id,
                     projection:
-                        Projection::Assistant {
+                        Projection {
                             resumable, items, ..
                         },
                     ..
@@ -1428,13 +1551,14 @@ impl Store {
                 Event::ProviderFailed {
                     exchange_id,
                     error_class,
+                    request_context_tokens: Some(tokens),
                     ..
-                } if matches!(error_class.as_str(), "context_length" | "request_too_large")
+                } if journal.escalates(line)
                     && let Some((Some(compaction), false)) = exchanges.get(exchange_id) =>
                 {
                     events.push(TranscriptEvent::CompactionTriggered {
                         trigger: CompactionTrigger::Emergency,
-                        context_tokens: compaction.before_context_tokens,
+                        context_tokens: *tokens,
                         context_window: compaction.before_context_window,
                         reason: Some(format!(
                             "compaction request exceeded provider limit ({error_class})"
@@ -1480,8 +1604,7 @@ impl Store {
     }
 
     pub fn load_context_messages(&self, session_id: &str) -> Result<Vec<Message>> {
-        let journal = self.load(session_id)?;
-        self.context(&journal)
+        Ok(self.load_context_projection(session_id)?.messages)
     }
 
     pub(crate) fn load_context_projection(&self, session_id: &str) -> Result<ContextProjection> {
@@ -1497,7 +1620,7 @@ impl Store {
         cwd: &str,
         git_worktree_root: Option<&str>,
         prompt: &UserContent,
-    ) -> Result<String> {
+    ) -> Result<i64> {
         self.queue_prompt(
             session_id,
             cwd,
@@ -1513,14 +1636,12 @@ impl Store {
         &self,
         session_id: &str,
         start: CompactionStart<'_>,
-    ) -> Result<String> {
+    ) -> Result<i64> {
         self.with_writer(session_id, |locked| {
-            let turn_id = format!("t{}", locked.journal.next_seq());
             let prompt = self.persist_user_content(start.prompt)?;
             Self::append_locked(
                 locked,
                 Event::CompactionStarted {
-                    turn_id: turn_id.clone(),
                     cwd: start.cwd.to_string(),
                     prompt,
                     trap: start.trap,
@@ -1529,8 +1650,7 @@ impl Store {
                     before_context_tokens: start.before_context_tokens,
                     before_context_window: start.before_context_window,
                 },
-            )?;
-            Ok(turn_id)
+            )
         })
     }
 
@@ -1541,7 +1661,7 @@ impl Store {
         git_worktree_root: Option<&str>,
         prompt: &UserContent,
         trap: crate::bash::TrapLevel,
-    ) -> Result<String> {
+    ) -> Result<i64> {
         self.with_writer(session_id, |locked| {
             let journal = &locked.journal;
             if compaction_start_before(journal, i64::MAX).is_some() {
@@ -1550,24 +1670,21 @@ impl Store {
             if queued_prompt(journal).is_some() {
                 bail!("session already has a queued prompt; run `mu retry -s {session_id}`")
             }
-            let prompt_id = format!("q{}", journal.next_seq());
             Self::append_locked(
                 locked,
                 Event::PromptQueued {
-                    prompt_id: prompt_id.clone(),
                     cwd: cwd.to_string(),
                     trap,
                     git_worktree_root: git_worktree_root.map(str::to_string),
                     prompt: self.persist_user_content(prompt)?,
                 },
-            )?;
-            Ok(prompt_id)
+            )
         })
     }
 
     pub fn queued_prompt(&self, session_id: &str) -> Result<Option<QueuedPrompt>> {
         let journal = self.load(session_id)?;
-        Ok(queued_prompt(&journal).map(|(line, _)| QueuedPrompt {
+        Ok(queued_prompt(&journal).map(|line| QueuedPrompt {
             epoch: context_epoch(&journal, line.seq.saturating_sub(1)),
         }))
     }
@@ -1602,20 +1719,13 @@ impl Store {
             .context("session has no pending turn policy")
     }
 
-    pub fn materialize_queued_prompt(&self, session_id: &str) -> Result<Option<String>> {
+    pub fn materialize_queued_prompt(&self, session_id: &str) -> Result<Option<i64>> {
         self.with_writer(session_id, |locked| {
-            let Some((_, prompt_id)) = queued_prompt(&locked.journal) else {
+            let Some(prompt) = queued_prompt(&locked.journal) else {
                 return Ok(None);
             };
-            let turn_id = format!("t{}", locked.journal.next_seq());
-            Self::append_locked(
-                locked,
-                Event::PromptMaterialized {
-                    prompt_id: prompt_id.to_string(),
-                    turn_id: turn_id.clone(),
-                },
-            )?;
-            Ok(Some(turn_id))
+            let prompt_id = prompt.seq;
+            Self::append_locked(locked, Event::PromptMaterialized { prompt_id }).map(Some)
         })
     }
 
@@ -1631,13 +1741,25 @@ impl Store {
             .any(|line| matches!(&line.event, Event::PromptMaterialized { .. })))
     }
 
+    /// Also true on retry after stopping between a completed Bash batch and its request.
+    pub fn has_unsent_results(&self, session_id: &str) -> Result<bool> {
+        let journal = self.load(session_id)?;
+        Ok(matches!(
+            recovery_events(&journal.events).next_back(),
+            Some(Event::BashCompleted { .. } | Event::BashNotAttempted { .. })
+        ))
+    }
+
     pub fn pending_compaction(&self, session_id: &str) -> Result<Option<PendingCompaction>> {
         let journal = self.load(session_id)?;
         Ok(
-            compaction_start_before(&journal, i64::MAX).map(|(line, turn_id, compaction)| {
+            compaction_start_before(&journal, i64::MAX).map(|(line, compaction)| {
                 PendingCompaction {
-                    turn_id: turn_id.to_string(),
-                    trigger: compaction.trigger,
+                    turn_id: line.seq,
+                    emergency: compaction.trigger == CompactionTrigger::Emergency
+                        || journal.events[line.seq as usize..]
+                            .iter()
+                            .any(|e| journal.escalates(e)),
                     mode: compaction.mode,
                     from_epoch: context_epoch(&journal, line.seq.saturating_sub(1)),
                     started_at: line.at.clone(),
@@ -1648,43 +1770,27 @@ impl Store {
         )
     }
 
-    pub fn pending_compaction_is_emergency(&self, session_id: &str, turn_id: &str) -> Result<bool> {
+    /// A crash may land just after a failed exchange was synced, before its recovery event.
+    pub fn pending_overflow(&self, session_id: &str) -> Result<Option<(String, u64)>> {
         let journal = self.load(session_id)?;
-        let mut requests = HashMap::new();
-        let mut emergency = false;
-        for line in journal.events.iter() {
-            match &line.event {
-                Event::ProviderRequested {
-                    exchange_id,
-                    turn_id: id,
-                    request_recipe,
-                    ..
-                } if id == turn_id => {
-                    requests.insert(exchange_id, request_recipe.is_emergency());
-                }
-                Event::ProviderFailed {
-                    exchange_id,
-                    error_class,
-                    ..
-                } if let Some(attempt) = requests.get(exchange_id) => {
-                    emergency = *attempt
-                        || matches!(error_class.as_str(), "context_length" | "request_too_large");
-                }
-                Event::ProviderCompleted { exchange_id, .. }
-                    if let Some(attempt) = requests.get(exchange_id) =>
-                {
-                    emergency = *attempt;
-                }
-                _ => {}
-            }
+        if let Some(Event::ProviderFailed {
+            exchange_id,
+            error_class,
+            request_context_tokens: Some(tokens),
+            ..
+        }) = recovery_events(&journal.events).next_back()
+            && let Some((_, _, recipe)) = journal.provider_request(*exchange_id)
+            && !recipe.is_emergency()
+        {
+            return Ok(Some((error_class.clone(), *tokens)));
         }
-        Ok(emergency)
+        Ok(None)
     }
 
     pub fn pending_compaction_summary(
         &self,
         session_id: &str,
-        turn_id: &str,
+        turn_id: i64,
     ) -> Result<Option<String>> {
         let journal = self.load(session_id)?;
         Ok(compaction_summary_before(&journal, turn_id, i64::MAX))
@@ -1700,9 +1806,9 @@ impl Store {
         }
         self.with_writer(session_id, |locked| {
             let journal = &locked.journal;
-            let (_, turn_id, _) = compaction_start_before(journal, i64::MAX)
+            let (start, _) = compaction_start_before(journal, i64::MAX)
                 .context("session has no pending compaction")?;
-            compaction_summary_before(journal, turn_id, i64::MAX)
+            compaction_summary_before(journal, start.seq, i64::MAX)
                 .context("pending compaction has no accepted summary")?;
             let to_epoch = context_epoch(journal, i64::MAX).saturating_add(1);
             let mounts = mounts_from_journal(journal)?;
@@ -1745,8 +1851,8 @@ impl Store {
             }
             Message::Assistant { .. } => {
                 let turn_id = self.current_turn_id(session_id)?;
-                let exchange_id = self.start_test_provider_request(session_id, &turn_id)?;
-                self.complete_assistant_exchange(session_id, &exchange_id, message, None, None)
+                let exchange_id = self.start_test_provider_request(session_id, turn_id)?;
+                self.complete_assistant_exchange(session_id, exchange_id, message, None, None)
             }
             Message::System { .. } => Ok((1, Vec::new())),
             Message::Tool { .. } => bail!("Bash results require an internal Bash call identity"),
@@ -1754,7 +1860,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn start_test_provider_request(&self, session_id: &str, turn_id: &str) -> Result<String> {
+    fn start_test_provider_request(&self, session_id: &str, turn_id: i64) -> Result<i64> {
         let mut request = self.test_request(session_id, "test/model")?;
         if self.resume_reminder_needed(session_id)? {
             request.messages.push(Message::User {
@@ -1764,10 +1870,9 @@ impl Store {
         let native_request = request.json(ModelApi::ChatCompletions)?;
         let recipe = self.request_recipe(
             ModelApi::ChatCompletions.request_format(),
-            &native_request,
-            serde_json::json!({
-                "native_replay_origins": native_replay_origins(&request.messages),
-            }),
+            native_request,
+            native_replay_origins(&request.messages),
+            None,
         )?;
         self.start_provider_request(
             session_id,
@@ -1865,9 +1970,9 @@ impl Store {
         session_id: &str,
         record: BashResultRecord<'_>,
         content: &str,
-        attachments: &[ToolAttachment],
-    ) -> Result<(i64, Vec<ToolAttachment>)> {
-        let (seq, attachments) = self.with_writer(session_id, |locked| {
+        attachments: &[PersistedAttachment],
+    ) -> Result<i64> {
+        let seq = self.with_writer(session_id, |locked| {
             let journal = &locked.journal;
             let claim = journal
                 .bash_claim(record.bash_call_id)
@@ -1881,11 +1986,7 @@ impl Store {
             if !record.mounts.is_empty() {
                 crate::mount::merge(&mut mounts_from_journal(journal)?, record.mounts)?;
             }
-            let persisted_attachments = attachments
-                .iter()
-                .map(|attachment| self.persist_tool_attachment(attachment))
-                .collect::<Result<Vec<_>>>()?;
-            let seq = Self::append_locked(
+            Self::append_locked(
                 locked,
                 Event::BashCompleted {
                     call_id: record.bash_call_id,
@@ -1893,20 +1994,15 @@ impl Store {
                     output: content.to_string(),
                     exit_code: record.exit_code,
                     duration_ms: record.duration_ms,
-                    attachments: persisted_attachments.clone(),
+                    attachments: attachments.to_vec(),
                     mounts: record.mounts.clone(),
                 },
-            )?;
-            Ok((seq, persisted_attachments))
+            )
         })?;
-        let hydrated = attachments
-            .iter()
-            .map(|attachment| self.hydrate_tool_attachment(attachment))
-            .collect::<Result<_>>()?;
         if let Ok((manifest, _)) = self.attachment_paths(session_id) {
             let _ = cleanup_bash_attachments(&manifest, record.bash_call_id);
         }
-        Ok((seq, hydrated))
+        Ok(seq)
     }
 
     pub fn latest_summary_sequence(&self, session_id: &str) -> Result<Option<i64>> {
@@ -1950,7 +2046,7 @@ impl Store {
         let mut journal = self.load(session_id)?;
         let mode = compaction_start_before(&journal, i64::MAX)
             .context("session has no pending compaction")?
-            .2
+            .1
             .mode;
         let seq = journal.next_seq();
         Arc::make_mut(&mut journal.events).push(EventLine {
@@ -1966,12 +2062,9 @@ impl Store {
         if mode == CompactionMode::AwaitUser && queued_prompt(&journal).is_some() {
             append_queued_turn_projection(&mut journal)?;
         }
-        Ok(estimate_messages_tokens(
-            &self.context(&journal)?,
-            config,
-            target,
-            api,
-        ))
+        Ok(self
+            .context_tokens_for_journal(&journal, config, target, api)?
+            .tokens)
     }
 
     fn context_tokens_for_journal(
@@ -1981,21 +2074,17 @@ impl Store {
         target: &ResolvedModelRef,
         api: ModelApi,
     ) -> Result<ContextTokenEstimate> {
-        let context = self.context(journal)?;
-        if let Some((message_count, reported)) =
-            self.latest_compatible_context_anchor(journal, config, target, api)?
-            && context.len() >= message_count
-        {
-            let suffix = &context[message_count..];
-            return Ok(ContextTokenEstimate {
-                tokens: reported
-                    .saturating_add(estimate_messages_tokens(suffix, config, target, api)),
-                reported: suffix.is_empty(),
-            });
-        }
+        let anchor = self.latest_compatible_context_anchor(journal, config, target, api)?;
+        let (start, reported) = anchor.unwrap_or_default();
+        let (context, media) = Self::context_for_estimate(journal, i64::MAX, start)?;
+        let suffix = context
+            .get(start..)
+            .context("usage anchor exceeds active context")?;
         Ok(ContextTokenEstimate {
-            tokens: estimate_messages_tokens(&context, config, target, api),
-            reported: false,
+            tokens: reported
+                .saturating_add(media)
+                .saturating_add(estimate_messages_tokens(suffix, config, target, api)),
+            reported: anchor.is_some() && suffix.is_empty(),
         })
     }
 
@@ -2011,31 +2100,23 @@ impl Store {
             model: target,
             api,
         };
-        let mut requests = HashMap::new();
-        let mut anchor = None;
-        for line in journal.events.iter() {
+        // A visibility change invalidates every earlier usage anchor. Search newest first,
+        // so old requests (and in particular their omitted objects) need not be rebuilt.
+        for line in journal.events.iter().rev() {
             match &line.event {
-                Event::ProviderRequested {
-                    exchange_id,
-                    origin,
-                    request_recipe,
-                    ..
-                } => {
-                    requests.insert(exchange_id.as_str(), (line.seq, origin, request_recipe));
-                }
+                Event::CompactionApplied { .. } | Event::AttachmentsOmitted { .. } => break,
                 Event::ProviderCompleted {
                     exchange_id,
                     usage: Some(usage),
                     projection,
                     ..
                 } => {
-                    let Some((request_seq, origin, recipe)) = requests.get(exchange_id.as_str())
-                    else {
-                        continue;
-                    };
-                    let Some(input_message_count) = self.request_context_compatible(
+                    let (_, origin, recipe) = journal
+                        .provider_request(*exchange_id)
+                        .context("missing provider request")?;
+                    let Some(count) = self.request_context_compatible(
                         journal,
-                        *request_seq,
+                        *exchange_id,
                         origin,
                         recipe,
                         replay_target,
@@ -2043,9 +2124,8 @@ impl Store {
                     else {
                         continue;
                     };
-                    let Projection::Assistant { native_replay, .. } = projection;
-                    let output_complete = projection.has_complete_output()
-                        && native_replay.as_ref().is_none_or(|native| {
+                    let complete = projection.has_complete_output()
+                        && projection.native_replay.as_ref().is_none_or(|native| {
                             native_replay_compatible_for_config(
                                 &hydrate_native_replay(native, origin),
                                 config,
@@ -2053,17 +2133,17 @@ impl Store {
                                 api,
                             )
                         });
-                    if output_complete && let Some(tokens) = usage.context_total() {
-                        anchor = Some((input_message_count.saturating_add(1), tokens));
-                    } else if usage.input_tokens > 0 {
-                        anchor = Some((input_message_count, usage.input_tokens));
+                    if complete && let Some(tokens) = usage.context_total() {
+                        return Ok(Some((count + 1, tokens)));
+                    }
+                    if usage.input_tokens > 0 {
+                        return Ok(Some((count, usage.input_tokens)));
                     }
                 }
-                Event::CompactionApplied { .. } | Event::AttachmentsOmitted { .. } => anchor = None,
                 _ => {}
             }
         }
-        Ok(anchor)
+        Ok(None)
     }
 
     fn request_context_compatible(
@@ -2080,30 +2160,20 @@ impl Store {
             return Ok(None);
         }
         let through_seq = request_seq.saturating_sub(1);
-        if recipe.input.get("emergency_preserved_message").is_some() {
+        if recipe.is_emergency() {
             return Ok(None);
         }
-        if let Some(elided) = recipe.input.get("emergency_elided_call_ids") {
-            let elided = serde_json::from_value::<Vec<i64>>(elided.clone())
-                .context("invalid emergency Bash elision ids in request recipe")?;
-            if !elided.is_empty() {
-                return Ok(None);
-            }
-        }
-        let Some(origins) = recipe.input.get("native_replay_origins") else {
-            return Ok(None);
-        };
-        let recorded = serde_json::from_value::<Vec<ReplayOrigin>>(origins.clone())
-            .context("invalid native replay origins in request recipe")?;
-        let historical_context = self.context_until(journal, through_seq)?;
+        let (historical_context, _) = Self::context_for_estimate(journal, through_seq, 0)?;
         let current_projection = filter_native_replay_for_config(
             &historical_context,
             target.config,
             target.model,
             target.api,
         );
-        Ok((native_replay_origins(&current_projection) == recorded)
-            .then_some(historical_context.len()))
+        Ok(
+            (native_replay_origins(&current_projection) == recipe.native_replay_origins)
+                .then_some(historical_context.len()),
+        )
     }
 
     pub fn acquire_session_lock(&self, session_id: &str) -> Result<SessionLock<'_>> {
@@ -2147,34 +2217,31 @@ impl Store {
     pub fn start_provider_request(
         &self,
         session_id: &str,
-        turn_id: &str,
+        turn_id: i64,
         origin: ProviderOrigin,
         recipe: RequestRecipe,
-    ) -> Result<String> {
+    ) -> Result<i64> {
         let exchange_id = self.with_writer(session_id, |locked| {
-            if latest_active_turn_id(&locked.journal).as_deref() != Some(turn_id) {
+            if latest_active_turn_id(&locked.journal) != Some(turn_id) {
                 bail!("provider request does not reference the active turn")
             }
-            let exchange_id = format!("e{}", locked.journal.next_seq());
             Self::append_locked(
                 locked,
                 Event::ProviderRequested {
-                    turn_id: turn_id.to_string(),
-                    exchange_id: exchange_id.clone(),
+                    turn_id,
                     origin,
                     request_recipe: recipe,
                 },
-            )?;
-            Ok(exchange_id)
+            )
         })?;
-        self.reconstruct_provider_request(session_id, &exchange_id)
+        self.reconstruct_provider_request(session_id, exchange_id)
             .with_context(|| {
                 format!("verifying persisted provider request recipe {exchange_id}")
             })?;
         Ok(exchange_id)
     }
 
-    pub fn current_turn_id(&self, session_id: &str) -> Result<String> {
+    pub fn current_turn_id(&self, session_id: &str) -> Result<i64> {
         let journal = self.load(session_id)?;
         latest_active_turn_id(&journal).context("session has no submitted turn")
     }
@@ -2183,7 +2250,7 @@ impl Store {
     pub fn complete_assistant_exchange(
         &self,
         session_id: &str,
-        exchange_id: &str,
+        exchange_id: i64,
         message: &Message,
         native_response: Option<&Value>,
         usage: Option<&Usage>,
@@ -2206,7 +2273,7 @@ impl Store {
     pub fn complete_resumable_assistant_exchange(
         &self,
         session_id: &str,
-        exchange_id: &str,
+        exchange_id: i64,
         message: &Message,
         native_response: Option<&Value>,
         usage: Option<&Usage>,
@@ -2228,7 +2295,7 @@ impl Store {
     pub(crate) fn complete_assistant_exchange_record(
         &self,
         session_id: &str,
-        exchange_id: &str,
+        exchange_id: i64,
         completion: AssistantCompletion<'_>,
     ) -> Result<(i64, Vec<i64>)> {
         let AssistantCompletion {
@@ -2243,10 +2310,13 @@ impl Store {
             self.fail_provider_exchange(
                 session_id,
                 exchange_id,
-                "invalid_response",
-                serde_json::json!({"message": reason}),
-                native_response,
-                usage,
+                ProviderFailure {
+                    class: "invalid_response",
+                    diagnostic: serde_json::json!({"message": reason}),
+                    request_context_tokens: None,
+                    partial_response: native_response,
+                    usage,
+                },
             )?;
             bail!("{reason}")
         };
@@ -2287,13 +2357,13 @@ impl Store {
         let seq = self.append(
             session_id,
             Event::ProviderCompleted {
-                exchange_id: exchange_id.to_string(),
+                exchange_id,
                 response_json: self.persist_json(native_response)?,
                 usage: usage.cloned(),
-                projection: Projection::Assistant {
+                projection: Projection {
                     resumable: first_call == next_call && resumable,
                     incomplete: !response_complete,
-                    context_output_complete,
+                    context_output_incomplete: !context_output_complete,
                     native_replay: native_replay.as_ref().map(|native| native.payload.clone()),
                     items: persisted,
                 },
@@ -2302,83 +2372,68 @@ impl Store {
         Ok((seq, (first_call..next_call).collect()))
     }
 
-    pub fn fail_provider_exchange(
+    pub(crate) fn fail_provider_exchange(
         &self,
         session_id: &str,
-        exchange_id: &str,
-        error_class: &str,
-        error: Value,
-        partial_response: Option<&Value>,
-        usage: Option<&Usage>,
+        exchange_id: i64,
+        failure: ProviderFailure<'_>,
     ) -> Result<()> {
-        let partial_response_json = self.persist_json(partial_response)?;
         self.append(
             session_id,
             Event::ProviderFailed {
-                exchange_id: exchange_id.to_string(),
-                error_class: error_class.to_string(),
-                error,
-                partial_response_json,
-                usage: usage.cloned(),
+                exchange_id,
+                error_class: failure.class.to_string(),
+                error: failure.diagnostic,
+                request_context_tokens: failure.request_context_tokens,
+                partial_response_json: self.persist_json(failure.partial_response)?,
+                usage: failure.usage.cloned(),
             },
         )?;
         Ok(())
     }
 
-    pub fn omit_audio(
-        &self,
-        session_id: &str,
-        exchange_id: Option<&str>,
-        notice: String,
-    ) -> Result<()> {
-        self.append(
-            session_id,
-            Event::AttachmentsOmitted {
-                exchange_id: exchange_id.map(str::to_owned),
-                media: OmittedMedia::Audio,
-                notice,
-            },
-        )?;
-        Ok(())
+    pub(crate) fn omit_attachments(&self, session_id: &str, reason: Omission) -> Result<bool> {
+        self.with_writer(session_id, |locked| {
+            let Some(through) = omission_cutoffs(&locked.journal.events, &reason).next() else {
+                return Ok(false);
+            };
+            Self::append_locked(locked, Event::AttachmentsOmitted { through, reason })?;
+            Ok(true)
+        })
     }
 
-    pub fn interrupt_provider_exchange(&self, session_id: &str, exchange_id: &str) -> Result<()> {
-        self.append(
-            session_id,
-            Event::ProviderInterrupted {
-                exchange_id: exchange_id.to_string(),
-            },
-        )?;
+    pub fn interrupt_provider_exchange(&self, session_id: &str, exchange_id: i64) -> Result<()> {
+        self.append(session_id, Event::ProviderInterrupted { exchange_id })?;
         Ok(())
     }
 
     pub fn request_recipe(
         &self,
         format: &str,
-        native_request: &Value,
-        input: Value,
+        native_request: Value,
+        native_replay_origins: Vec<ReplayOrigin>,
+        emergency_elided_call_ids: Option<Vec<i64>>,
     ) -> Result<RequestRecipe> {
-        serde_json::from_value::<Vec<ReplayOrigin>>(input["native_replay_origins"].clone())
-            .context("agent request recipe has no valid native replay origins")?;
-        let mut envelope = native_request.clone();
-        let object = envelope
-            .as_object_mut()
-            .context("provider request is not an object")?;
+        let canonical_sha256 = canonical_sha256(&native_request);
+        let Value::Object(mut envelope) = native_request else {
+            bail!("provider request is not an object")
+        };
         for key in RequestRecipe::REGENERATED_FIELDS {
-            object.remove(key);
+            envelope.remove(key);
         }
         Ok(RequestRecipe {
             format: format.to_string(),
-            input,
+            native_replay_origins,
+            emergency_elided_call_ids,
             envelope,
-            canonical_sha256: sha256_hex(canonical_json(native_request)),
+            canonical_sha256,
         })
     }
 
     pub fn reconstruct_provider_request(
         &self,
         session_id: &str,
-        exchange_id: &str,
+        exchange_id: i64,
     ) -> Result<Value> {
         let journal = self.load(session_id)?;
         self.reconstruct_provider_request_from(&journal, exchange_id)
@@ -2387,36 +2442,28 @@ impl Store {
     fn reconstruct_provider_request_from(
         &self,
         journal: &Journal,
-        exchange_id: &str,
+        exchange_id: i64,
     ) -> Result<Value> {
-        let (request_seq, origin, recipe) = journal
+        let (_, origin, recipe) = journal
             .provider_request(exchange_id)
             .with_context(|| format!("provider request not found: {exchange_id}"))?;
         let api = recipe
             .current_api(origin)
             .with_context(|| format!("unsupported provider request format: {}", recipe.format))?;
-        let through_seq = request_seq.saturating_sub(1);
-        let elided_call_ids = recipe
-            .input
-            .get("emergency_elided_call_ids")
-            .map(|call_ids| {
-                serde_json::from_value::<HashSet<i64>>(call_ids.clone())
-                    .context("invalid emergency Bash elision ids in request recipe")
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let mut messages =
-            self.context_until_with_elisions(journal, through_seq, &elided_call_ids)?;
-        if let Some(preserved) = recipe.input.get("emergency_preserved_message") {
-            let preserved = serde_json::from_value::<Option<usize>>(preserved.clone())
-                .context("invalid emergency preserved message in request recipe")?;
-            crate::compaction::strip_emergency_attachments(&mut messages, preserved);
-        }
-        let origins: Vec<ReplayOrigin> =
-            serde_json::from_value(recipe.input["native_replay_origins"].clone())
-                .context("agent request recipe has no valid native replay origins")?;
-        let messages = crate::provider::filter_native_replay_for_origins(&messages, api, &origins);
-        let body = Request {
+        let elided = recipe
+            .emergency_elided_call_ids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .collect();
+        let messages = self.context_until_with_elisions(journal, exchange_id - 1, &elided)?;
+        let messages = crate::provider::filter_native_replay_for_origins(
+            &messages,
+            api,
+            &recipe.native_replay_origins,
+        );
+        let mut body = Request {
             model: ResolvedModelRef {
                 canonical: origin.canonical_model_ref.clone(),
                 provider_id: origin.provider_id.clone(),
@@ -2429,30 +2476,36 @@ impl Store {
         }
         .json(api)?;
         // Keep the recorded provider options; regenerate only the fields omitted by request_recipe.
-        let mut request = recipe
-            .envelope
-            .as_object()
-            .context("provider request envelope is not an object")?
-            .clone();
+        let mut request = recipe.envelope.clone();
         for key in RequestRecipe::REGENERATED_FIELDS {
-            if let Some(value) = body.get(key) {
-                request.insert(key.into(), value.clone());
+            if let Some(value) = body.get_mut(key) {
+                request.insert(key.into(), value.take());
             }
         }
         let request = Value::Object(request);
-        if sha256_hex(canonical_json(&request)) != recipe.canonical_sha256 {
+        if canonical_sha256(&request) != recipe.canonical_sha256 {
             bail!("reconstructed provider request checksum mismatch")
         }
         Ok(request)
     }
 
     // Semantic projections over the durable event stream.
-    fn context(&self, journal: &Journal) -> Result<Vec<Message>> {
-        self.context_until(journal, i64::MAX)
-    }
-
-    fn context_until(&self, journal: &Journal, max_seq: i64) -> Result<Vec<Message>> {
-        self.context_until_with_elisions(journal, max_seq, &HashSet::new())
+    // Keep message positions and replay payloads, but count visible media from
+    // metadata only. An existing usage anchor already covers the prefix.
+    fn context_for_estimate(
+        journal: &Journal,
+        max_seq: i64,
+        start: usize,
+    ) -> Result<(Vec<Message>, u64)> {
+        let mut media = 0;
+        let projection =
+            Self::project_context(journal, max_seq, &HashSet::new(), |index, item| {
+                if index >= start {
+                    media += crate::provider::attachment_approx_tokens(item.bytes);
+                }
+                Ok(None)
+            })?;
+        Ok((projection.messages, media))
     }
 
     fn context_until_with_elisions(
@@ -2472,59 +2525,69 @@ impl Store {
         max_seq: i64,
         elided_call_ids: &HashSet<i64>,
     ) -> Result<ContextProjection> {
-        let system = journal
-            .events
+        Self::project_context(journal, max_seq, elided_call_ids, |_, item| {
+            self.hydrate_attachment(item).map(Some)
+        })
+    }
+
+    fn project_context(
+        journal: &Journal,
+        max_seq: i64,
+        elided_call_ids: &HashSet<i64>,
+        mut visible: impl FnMut(usize, &PersistedAttachment) -> Result<Option<Attachment>>,
+    ) -> Result<ContextProjection> {
+        let events = &journal.events[..journal.events.len().min(max_seq as usize)];
+        let (boundary, system) = events
             .iter()
             .rev()
-            .filter(|line| line.seq <= max_seq)
             .find_map(|line| match &line.event {
-                Event::SystemPrompt { content } => Some(content.clone()),
-                Event::CompactionApplied { system_prompt, .. } => Some(system_prompt.clone()),
+                Event::SystemPrompt { content } => Some((line, content)),
+                Event::CompactionApplied { system_prompt, .. } => Some((line, system_prompt)),
                 _ => None,
             })
             .context("missing persisted system prompt")?;
-        let applied = journal.events.iter().rev().find(|line| {
-            line.seq <= max_seq && matches!(line.event, Event::CompactionApplied { .. })
-        });
-        let through_seq = applied.map(|line| line.seq);
-        // The latest boundary determines visibility. Each earlier boundary still
-        // owns its notice, on the last affected message of that batch only.
-        let audio_cutoff = journal
-            .events
+        let epoch = &events[boundary.seq as usize..];
+        // Match each occurrence to the first omission covering it. Later batches must
+        // neither move an earlier notice nor count its savings a second time.
+        let omissions: Vec<_> = epoch
             .iter()
-            .rev()
-            .find_map(|line| match line.event {
-                Event::AttachmentsOmitted {
-                    media: OmittedMedia::Audio,
-                    ..
-                } if line.seq <= max_seq => Some(line.seq),
+            .filter_map(|line| match &line.event {
+                Event::AttachmentsOmitted { through, reason } => Some((*through, reason)),
                 _ => None,
             })
-            .unwrap_or(0);
-        let mut last_audio = None;
-        let mut messages = vec![Message::System { content: system }];
+            .collect();
+        let mut emergency_saved_tokens = 0u64;
+        let mut marker = |seq: i64, item: &PersistedAttachment| {
+            let (_, reason) = omissions
+                .iter()
+                .find(|(through, reason)| seq <= *through && reason.includes(item))?;
+            let text = item.marker();
+            if matches!(reason, Omission::Emergency) {
+                emergency_saved_tokens = emergency_saved_tokens.saturating_add(
+                    crate::provider::attachment_approx_tokens(item.bytes)
+                        .saturating_sub(crate::provider::approx_tokens(&text)),
+                );
+            }
+            Some(text)
+        };
+        let mut messages = vec![Message::System {
+            content: system.clone(),
+        }];
+        let mut notice_cost = 0;
         let mut last_input = None;
         let mut result_call_ids = HashMap::new();
-        let prompts = queued_prompt_records(journal);
-        let mut requests = HashMap::new();
         let mut calls = HashMap::new();
         let mut found_elisions = HashSet::new();
-        if let Some(line) = applied {
+        if matches!(boundary.event, Event::CompactionApplied { .. }) {
             messages.push(Message::User {
-                content: compaction_checkpoint_for_application(journal, line.seq)?.into(),
+                content: compaction_checkpoint_for_application(journal, boundary.seq)?.into(),
             });
         }
         let mut previous_location = None;
-        for line in journal.events.iter() {
-            if line.seq > max_seq {
-                break;
-            }
-            if through_seq.is_some_and(|through| line.seq <= through) {
-                continue;
-            }
+        for line in epoch {
             match &line.event {
                 event @ (Event::PromptMaterialized { .. } | Event::CompactionStarted { .. }) => {
-                    let turn = project_turn(event, &prompts)
+                    let turn = project_turn(event, journal)
                         .context("turn references an unknown queued prompt")?;
                     if let Some(location) =
                         location_context(previous_location, turn.cwd, turn.git_worktree_root)
@@ -2537,27 +2600,37 @@ impl Store {
                     if matches!(event, Event::PromptMaterialized { .. }) {
                         last_input = Some(messages.len());
                     }
-                    // A queued prompt enters context at materialization, not queue time.
-                    let omit_audio = line.seq < audio_cutoff && turn.prompt.has_audio();
-                    if omit_audio {
-                        last_audio = Some(messages.len());
-                    }
-                    messages.push(Message::User {
-                        content: self.hydrate_user_content(turn.prompt, omit_audio)?,
-                    });
-                }
-                Event::ProviderRequested {
-                    exchange_id,
-                    turn_id,
-                    origin,
-                    ..
-                } => {
-                    requests.insert(exchange_id, (turn_id, origin));
+                    let content = match turn.prompt {
+                        PersistedUserContent::Text(text) => text.clone().into(),
+                        PersistedUserContent::Parts(parts) => {
+                            let mut projected = Vec::with_capacity(parts.len());
+                            for part in parts {
+                                projected.push(match part {
+                                    PersistedContentPart::Text { text } => {
+                                        ContentPart::Text { text: text.clone() }
+                                    }
+                                    PersistedContentPart::Attachment(item) => {
+                                        if let Some(text) = marker(line.seq, item) {
+                                            ContentPart::Text { text }
+                                        } else if let Some(attachment) =
+                                            visible(messages.len(), item)?
+                                        {
+                                            ContentPart::Attachment { attachment }
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                });
+                            }
+                            UserContent::Parts(projected)
+                        }
+                    };
+                    messages.push(Message::User { content });
                 }
                 Event::ProviderCompleted {
                     exchange_id,
                     projection:
-                        Projection::Assistant {
+                        Projection {
                             resumable,
                             native_replay,
                             items,
@@ -2565,8 +2638,8 @@ impl Store {
                         },
                     ..
                 } => {
-                    let &(turn_id, origin) = requests
-                        .get(exchange_id)
+                    let (turn_id, origin, _) = journal
+                        .provider_request(*exchange_id)
                         .context("assistant completion has no request origin")?;
                     let native_replay = native_replay
                         .as_ref()
@@ -2606,14 +2679,6 @@ impl Store {
                     last_input = Some(messages.len());
                     result_call_ids.insert(messages.len(), *call_id);
                     if elided_call_ids.contains(call_id) {
-                        // Full emergency elision hides the notice too; don't move it
-                        // to an earlier result when reconstructing this request.
-                        if attachments
-                            .iter()
-                            .any(|a| a.media_type.starts_with("audio/"))
-                        {
-                            last_audio = None;
-                        }
                         found_elisions.insert(*call_id);
                         messages.push(Message::Tool {
                             content: crate::compaction::EMERGENCY_OUTPUT_UNAVAILABLE.into(),
@@ -2625,12 +2690,11 @@ impl Store {
                     let mut content = output.clone();
                     let mut retained = Vec::new();
                     for item in attachments {
-                        if line.seq < audio_cutoff && item.media_type.starts_with("audio/") {
-                            last_audio = Some(messages.len());
+                        if let Some(text) = marker(line.seq, item) {
                             content.push('\n');
-                            content.push_str(&omitted_audio(&item.filename, &item.object));
-                        } else {
-                            retained.push(self.hydrate_tool_attachment(item)?);
+                            content.push_str(&text);
+                        } else if let Some(attachment) = visible(messages.len(), item)? {
+                            retained.push(attachment);
                         }
                     }
                     messages.push(Message::Tool {
@@ -2639,29 +2703,26 @@ impl Store {
                         tool_call_id,
                     });
                 }
-                Event::AttachmentsOmitted {
-                    notice,
-                    media: OmittedMedia::Audio,
-                    ..
-                } => {
-                    if let Some(index) = last_audio.take() {
-                        match &mut messages[index] {
-                            Message::Tool { content, .. } => {
-                                content.push('\n');
-                                content.push_str(notice);
-                            }
-                            Message::User {
-                                content: UserContent::Parts(parts),
-                            } => {
-                                parts.push(ContentPart::Text {
-                                    text: notice.clone(),
-                                });
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
+                _ => continue,
+            }
+            for (through, reason) in &omissions {
+                if *through != line.seq {
+                    continue;
                 }
-                _ => {}
+                let notice = reason.notice();
+                if matches!(reason, Omission::Emergency) {
+                    notice_cost += crate::provider::approx_tokens(&notice);
+                }
+                match messages.last_mut() {
+                    Some(Message::Tool { content, .. }) => {
+                        content.push('\n');
+                        content.push_str(&notice);
+                    }
+                    Some(Message::User {
+                        content: UserContent::Parts(parts),
+                    }) => parts.push(ContentPart::Text { text: notice }),
+                    _ => bail!("attachment omission has no target message"),
+                }
             }
         }
         if &found_elisions != elided_call_ids {
@@ -2669,6 +2730,7 @@ impl Store {
         }
         Ok(ContextProjection {
             messages,
+            emergency_saved_tokens: emergency_saved_tokens.saturating_sub(notice_cost),
             last_input,
             result_call_ids,
         })
@@ -2677,96 +2739,37 @@ impl Store {
     // Content attachments and provider payload objects.
     fn persist_user_content(&self, content: &UserContent) -> Result<PersistedUserContent> {
         Ok(match content {
-            UserContent::Text(text) => PersistedUserContent::Text { text: text.clone() },
-            UserContent::Parts(parts) => PersistedUserContent::Parts {
-                parts: parts
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => {
-                            Ok(PersistedContentPart::Text { text: text.clone() })
-                        }
-                        ContentPart::Attachment { attachment } => {
-                            Ok(PersistedContentPart::Attachment {
-                                object: self.write_object(&attachment.data)?,
-                                filename: attachment.filename.clone(),
-                                media_type: attachment.media_type.clone(),
-                            })
-                        }
-                    })
-                    .collect::<Result<_>>()?,
-            },
-        })
-    }
-
-    fn hydrate_user_content(
-        &self,
-        content: &PersistedUserContent,
-        omit_audio: bool,
-    ) -> Result<UserContent> {
-        Ok(match content {
-            PersistedUserContent::Text { text } => text.clone().into(),
-            PersistedUserContent::Parts { parts } => UserContent::Parts(
+            UserContent::Text(text) => PersistedUserContent::Text(text.clone()),
+            UserContent::Parts(parts) => PersistedUserContent::Parts(
                 parts
                     .iter()
-                    .map(|part| match part {
-                        PersistedContentPart::Text { text } => {
-                            Ok(ContentPart::Text { text: text.clone() })
-                        }
-                        PersistedContentPart::Attachment {
-                            object,
-                            filename,
-                            media_type,
-                        } if omit_audio && media_type.starts_with("audio/") => {
-                            Ok(ContentPart::Text {
-                                text: omitted_audio(filename, object),
-                            })
-                        }
-                        PersistedContentPart::Attachment {
-                            object,
-                            filename,
-                            media_type,
-                        } => Ok(ContentPart::Attachment {
-                            attachment: Attachment {
-                                filename: filename.clone(),
-                                media_type: media_type.clone(),
-                                data: self.read_object(object)?,
-                            },
-                        }),
+                    .map(|part| {
+                        Ok(match part {
+                            ContentPart::Text { text } => {
+                                PersistedContentPart::Text { text: text.clone() }
+                            }
+                            ContentPart::Attachment { attachment } => {
+                                PersistedContentPart::Attachment(PersistedAttachment::save(
+                                    &self.objects_dir(),
+                                    attachment,
+                                )?)
+                            }
+                        })
                     })
                     .collect::<Result<_>>()?,
             ),
         })
     }
 
-    fn persist_tool_attachment(
-        &self,
-        attachment: &ToolAttachment,
-    ) -> Result<PersistedToolAttachment> {
-        Ok(PersistedToolAttachment {
-            object: match &attachment.object_sha256 {
-                Some(sha256) => ObjectRef {
-                    sha256: sha256.clone(),
-                },
-                None => self.write_object(&attachment.attachment.data)?,
-            },
-            filename: attachment.attachment.filename.clone(),
-            media_type: attachment.attachment.media_type.clone(),
-            detail: attachment.detail,
-        })
-    }
-
-    fn hydrate_tool_attachment(
-        &self,
-        attachment: &PersistedToolAttachment,
-    ) -> Result<ToolAttachment> {
-        Ok(ToolAttachment {
-            attachment: Attachment {
-                filename: attachment.filename.clone(),
-                media_type: attachment.media_type.clone(),
-                data: self.read_object(&attachment.object)?,
-            },
-            detail: attachment.detail,
-            object_sha256: Some(attachment.object.sha256.clone()),
+    pub(crate) fn hydrate_attachment(&self, item: &PersistedAttachment) -> Result<Attachment> {
+        let data = self.read_object(&item.object)?;
+        if data.len() as u64 != item.bytes {
+            bail!("attachment size mismatch: {}", item.object.sha256)
+        }
+        Ok(Attachment {
+            filename: item.filename.clone(),
+            media_type: item.media_type.clone(),
+            data: data.into(),
         })
     }
 
@@ -2907,7 +2910,6 @@ pub fn stage_bash_attachment(
     objects_dir: &Path,
     call_id: i64,
     attachment: &Attachment,
-    detail: ImageDetail,
 ) -> Result<()> {
     let parent = manifest
         .parent()
@@ -2929,16 +2931,13 @@ pub fn stage_bash_attachment(
         file.unlock()?;
         bail!("Bash emitted more than {MAX_BASH_ATTACHMENTS} attachments")
     }
-    let object = write_object_to(objects_dir, &attachment.data)?;
+    let attachment = PersistedAttachment::save(objects_dir, attachment)?;
     file.seek(SeekFrom::End(0))?;
     write_json_line(
         &mut file,
         &ManifestEntry {
             call_id,
-            sha256: object.sha256,
-            filename: attachment.filename.clone(),
-            media_type: attachment.media_type.clone(),
-            detail,
+            attachment,
         },
     )?;
     file.sync_data()?;
@@ -2946,11 +2945,7 @@ pub fn stage_bash_attachment(
     Ok(())
 }
 
-pub fn read_bash_attachments(
-    manifest: &Path,
-    objects_dir: &Path,
-    call_id: i64,
-) -> Result<Vec<ToolAttachment>> {
+pub fn read_bash_attachments(manifest: &Path, call_id: i64) -> Result<Vec<PersistedAttachment>> {
     let mut file = match OpenOptions::new().read(true).write(true).open(manifest) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2966,29 +2961,7 @@ pub fn read_bash_attachments(
         bail!("Bash emitted more than {MAX_BASH_ATTACHMENTS} attachments")
     }
     file.unlock()?;
-    let mut cache: HashMap<String, Vec<u8>> = HashMap::new();
-    entries
-        .into_iter()
-        .map(|entry| {
-            let data = match cache.get(&entry.sha256) {
-                Some(data) => data.clone(),
-                None => {
-                    let data = read_object_from(objects_dir, &entry.sha256)?;
-                    cache.insert(entry.sha256.clone(), data.clone());
-                    data
-                }
-            };
-            Ok(ToolAttachment {
-                attachment: Attachment {
-                    filename: entry.filename,
-                    media_type: entry.media_type,
-                    data,
-                },
-                detail: entry.detail,
-                object_sha256: Some(entry.sha256),
-            })
-        })
-        .collect()
+    Ok(entries.into_iter().map(|entry| entry.attachment).collect())
 }
 
 fn cleanup_bash_attachments(manifest: &Path, call_id: i64) -> Result<()> {
@@ -3171,25 +3144,20 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
     ) {
         bail!("session journal is missing its initial system prompt")
     }
-    let mut turns = HashSet::new();
     let mut exchanges = HashMap::new();
-    let mut terminal = HashSet::new();
     let mut calls = HashMap::new();
     let mut starts = HashSet::new();
     // Each result is checked against an existing call and must be unique.
     let mut results = HashSet::new();
-    let mut queued_prompts = HashSet::new();
     let mut unresolved_prompt = None;
-    let mut queued_audio = false;
-    let mut visible_audio = false;
-    let mut pending_compaction: Option<(String, CompactionMode, bool)> = None;
+    let mut pending_compaction: Option<(i64, CompactionMode, bool)> = None;
     let mut active_turn = None;
     for (index, line) in events.iter().enumerate() {
         match &line.event {
             Event::SystemPrompt { .. } if line.seq != 1 => {
                 bail!("system prompt must be the first event")
             }
-            Event::PromptMaterialized { prompt_id, turn_id } => {
+            Event::PromptMaterialized { prompt_id } => {
                 if calls.len() != results.len() {
                     bail!("new turn starts before prior Bash claims are resolved")
                 }
@@ -3200,51 +3168,29 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                     bail!("turn references an unknown or consumed queued prompt")
                 }
                 unresolved_prompt = None;
-                visible_audio |= queued_audio;
-                if !turns.insert(turn_id.clone()) {
-                    bail!("duplicate turn id: {turn_id}")
-                }
-                active_turn = Some(turn_id.clone());
+                active_turn = Some(line.seq);
             }
-            Event::CompactionStarted {
-                turn_id,
-                mode,
-                prompt,
-                ..
-            } => {
-                visible_audio |= prompt.has_audio();
+            Event::CompactionStarted { mode, .. } => {
                 if calls.len() != results.len() {
                     bail!("new turn starts before prior Bash claims are resolved")
                 }
                 if pending_compaction.is_some() {
                     bail!("compaction starts before the prior compaction is applied")
                 }
-                if !turns.insert(turn_id.clone()) {
-                    bail!("duplicate turn id: {turn_id}")
-                }
-                pending_compaction = Some((turn_id.clone(), *mode, false));
-                active_turn = Some(turn_id.clone());
+                pending_compaction = Some((line.seq, *mode, false));
+                active_turn = Some(line.seq);
             }
-            Event::PromptQueued {
-                prompt_id, prompt, ..
-            } => {
+            Event::PromptQueued { .. } => {
                 if pending_compaction.is_some() {
                     bail!("prompt is queued while compaction is incomplete")
                 }
                 if unresolved_prompt.is_some() {
                     bail!("multiple unresolved queued prompts")
                 }
-                if !queued_prompts.insert(prompt_id.clone()) {
-                    bail!("duplicate queued prompt id: {prompt_id}")
-                }
-                unresolved_prompt = Some(prompt_id.clone());
-                queued_audio = prompt.has_audio();
+                unresolved_prompt = Some(line.seq);
             }
             Event::ProviderRequested {
-                turn_id,
-                exchange_id,
-                request_recipe,
-                origin,
+                turn_id, origin, ..
             } => {
                 if active_turn.as_ref() != Some(turn_id) {
                     bail!("provider request does not reference the active turn")
@@ -3252,34 +3198,20 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 if calls.len() != results.len() {
                     bail!("provider request starts before prior Bash claims are resolved")
                 }
-                serde_json::from_value::<Vec<ReplayOrigin>>(
-                    request_recipe.input["native_replay_origins"].clone(),
-                )
-                .context("agent request recipe has no valid native replay origins")?;
-                if let Some((pending_turn, _, accepted)) = &mut pending_compaction
-                    && pending_turn == turn_id
-                {
+                if let Some((_, _, accepted)) = &mut pending_compaction {
                     *accepted = false;
                 }
-                if exchanges
-                    .insert(exchange_id.clone(), (turn_id.clone(), origin.api.clone()))
-                    .is_some()
-                {
-                    bail!("duplicate exchange id: {exchange_id}")
-                }
+                exchanges.insert(line.seq, (*turn_id, origin.api.as_str()));
             }
             Event::ProviderCompleted {
                 exchange_id,
                 projection,
                 ..
             } => {
-                let Some(exchange) = exchanges.get(exchange_id) else {
+                let Some(exchange) = exchanges.remove(exchange_id) else {
                     bail!("provider completion references unknown exchange: {exchange_id}")
                 };
-                if !terminal.insert(exchange_id) {
-                    bail!("duplicate terminal provider event: {exchange_id}")
-                }
-                let Projection::Assistant {
+                let Projection {
                     resumable,
                     incomplete,
                     native_replay,
@@ -3321,34 +3253,55 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
             }
             Event::ProviderFailed { exchange_id, .. }
             | Event::ProviderInterrupted { exchange_id } => {
-                let Some(exchange) = exchanges.get(exchange_id) else {
+                if let Event::ProviderFailed {
+                    error_class,
+                    request_context_tokens,
+                    ..
+                } = &line.event
+                    && matches!(error_class.as_str(), "context_length" | "request_too_large")
+                        != request_context_tokens.is_some()
+                {
+                    bail!("request context estimate must be present exactly for overflow failures")
+                }
+                let Some(exchange) = exchanges.remove(exchange_id) else {
                     bail!("provider terminal event references unknown exchange: {exchange_id}")
                 };
-                if !terminal.insert(exchange_id) {
-                    bail!("duplicate terminal provider event: {exchange_id}")
-                }
                 if let Some((turn_id, _, accepted)) = &mut pending_compaction
                     && turn_id == &exchange.0
                 {
                     *accepted = false;
                 }
             }
-            Event::AttachmentsOmitted {
-                exchange_id,
-                media: OmittedMedia::Audio,
-                notice,
-            } => {
-                if let Some(exchange_id) = exchange_id
-                    && !matches!(&events[index - 1].event,
-                    Event::ProviderFailed { exchange_id: failed, error_class, .. }
-                    if failed == exchange_id && error_class == "unsupported_input")
-                {
-                    bail!("audio omission must follow its unsupported input failure")
+            Event::AttachmentsOmitted { through, reason } => {
+                let prior = &events[..index];
+                if !omission_cutoffs(prior, reason).any(|seq| seq == *through) {
+                    bail!("invalid attachment omission boundary")
                 }
-                if !visible_audio || notice.is_empty() {
-                    bail!("audio omission requires visible audio and a notice")
+                let failure = match recovery_events(prior).next_back() {
+                    Some(Event::ProviderFailed {
+                        exchange_id,
+                        error_class,
+                        ..
+                    }) => Some((*exchange_id, error_class.as_str())),
+                    _ => None,
+                };
+                match reason {
+                    Omission::UnsupportedInput {
+                        exchange_id: Some(id),
+                        ..
+                    } if failure != Some((*id, "unsupported_input")) => {
+                        bail!("audio omission must follow its unsupported input failure")
+                    }
+                    Omission::RequestTooLarge
+                        if !matches!(failure, Some((_, "request_too_large"))) =>
+                    {
+                        bail!("size omission must follow its size failure")
+                    }
+                    Omission::Emergency if pending_compaction.is_none() => {
+                        bail!("emergency omission outside compaction")
+                    }
+                    _ => {}
                 }
-                visible_audio = false;
             }
             Event::BashStarted { call_id } => {
                 let Some(arguments) = calls.get(call_id) else {
@@ -3366,12 +3319,8 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 call_id,
                 outcome,
                 exit_code,
-                attachments,
                 ..
             } => {
-                visible_audio |= attachments
-                    .iter()
-                    .any(|a| a.media_type.starts_with("audio/"));
                 if !calls.contains_key(call_id) {
                     bail!("Bash result references unknown call: {call_id}")
                 }
@@ -3399,7 +3348,6 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 }
             }
             Event::CompactionApplied { system_prompt, .. } => {
-                visible_audio = false;
                 let Some((_, mode, accepted)) = pending_compaction.take() else {
                     bail!("compaction application references no pending compaction")
                 };
@@ -3409,15 +3357,7 @@ fn validate_events(events: &[EventLine]) -> Result<()> {
                 if system_prompt.trim().is_empty() {
                     bail!("compaction application has an empty system prompt")
                 }
-                if mode == CompactionMode::ContinueTurn {
-                    let turn_id = format!("t{}", line.seq);
-                    if !turns.insert(turn_id.clone()) {
-                        bail!("duplicate continuation turn id: {turn_id}")
-                    }
-                    active_turn = Some(turn_id);
-                } else {
-                    active_turn = None;
-                }
+                active_turn = (mode == CompactionMode::ContinueTurn).then_some(line.seq);
             }
             _ => {}
         }
@@ -3448,11 +3388,12 @@ fn mounts_from_journal(journal: &Journal) -> Result<crate::mount::Mounts> {
     Ok(mounts)
 }
 
-fn latest_active_turn_id(journal: &Journal) -> Option<String> {
+fn latest_active_turn_id(journal: &Journal) -> Option<i64> {
     for line in journal.events.iter().rev() {
         match &line.event {
-            Event::PromptMaterialized { turn_id, .. }
-            | Event::CompactionStarted { turn_id, .. } => return Some(turn_id.clone()),
+            Event::PromptMaterialized { .. } | Event::CompactionStarted { .. } => {
+                return Some(line.seq);
+            }
             Event::CompactionApplied { .. } => return continuation_turn_id(journal, line.seq),
             _ => {}
         }
@@ -3478,18 +3419,16 @@ struct CompactionProjection {
 }
 
 struct TurnProjection<'a> {
-    turn_id: &'a str,
     cwd: &'a str,
     git_worktree_root: Option<&'a str>,
     prompt: &'a PersistedUserContent,
     compaction: Option<CompactionProjection>,
 }
 
-fn queued_prompt(journal: &Journal) -> Option<(&EventLine, &str)> {
-    // Validation permits only one unresolved prompt, so the latest boundary is enough.
+fn queued_prompt(journal: &Journal) -> Option<&EventLine> {
     for line in journal.events.iter().rev() {
-        match &line.event {
-            Event::PromptQueued { prompt_id, .. } => return Some((line, prompt_id)),
+        match line.event {
+            Event::PromptQueued { .. } => return Some(line),
             Event::PromptMaterialized { .. } => return None,
             _ => {}
         }
@@ -3497,34 +3436,19 @@ fn queued_prompt(journal: &Journal) -> Option<(&EventLine, &str)> {
     None
 }
 
-fn queued_prompt_records(journal: &Journal) -> HashMap<&str, &Event> {
-    journal
-        .events
-        .iter()
-        .filter_map(|line| match &line.event {
-            event @ Event::PromptQueued { prompt_id, .. } => Some((prompt_id.as_str(), event)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn project_turn<'a>(
-    event: &'a Event,
-    prompts: &HashMap<&str, &'a Event>,
-) -> Option<TurnProjection<'a>> {
+fn project_turn<'a>(event: &'a Event, journal: &'a Journal) -> Option<TurnProjection<'a>> {
     match event {
-        Event::PromptMaterialized { prompt_id, turn_id } => {
+        Event::PromptMaterialized { prompt_id } => {
             let Event::PromptQueued {
                 cwd,
                 git_worktree_root,
                 prompt,
                 ..
-            } = *prompts.get(prompt_id.as_str())?
+            } = journal.event(*prompt_id)?
             else {
                 return None;
             };
             Some(TurnProjection {
-                turn_id,
                 cwd,
                 git_worktree_root: git_worktree_root.as_deref(),
                 prompt,
@@ -3532,7 +3456,6 @@ fn project_turn<'a>(
             })
         }
         Event::CompactionStarted {
-            turn_id,
             cwd,
             prompt,
             trigger,
@@ -3541,7 +3464,6 @@ fn project_turn<'a>(
             before_context_window,
             ..
         } => Some(TurnProjection {
-            turn_id,
             cwd,
             git_worktree_root: None,
             prompt,
@@ -3559,7 +3481,7 @@ fn project_turn<'a>(
 fn compaction_start_before(
     journal: &Journal,
     max_seq: i64,
-) -> Option<(&EventLine, &str, CompactionProjection)> {
+) -> Option<(&EventLine, CompactionProjection)> {
     for line in journal
         .events
         .iter()
@@ -3568,7 +3490,6 @@ fn compaction_start_before(
     {
         match &line.event {
             Event::CompactionStarted {
-                turn_id,
                 trigger,
                 mode,
                 before_context_tokens,
@@ -3577,7 +3498,6 @@ fn compaction_start_before(
             } => {
                 return Some((
                     line,
-                    turn_id,
                     CompactionProjection {
                         trigger: *trigger,
                         mode: *mode,
@@ -3602,7 +3522,7 @@ fn elapsed_ms_between(start: &EventLine, end: &EventLine) -> u64 {
         })
 }
 
-fn compaction_summary_before(journal: &Journal, turn_id: &str, max_seq: i64) -> Option<String> {
+fn compaction_summary_before(journal: &Journal, turn_id: i64, max_seq: i64) -> Option<String> {
     let exchange_id = journal
         .events
         .iter()
@@ -3610,10 +3530,9 @@ fn compaction_summary_before(journal: &Journal, turn_id: &str, max_seq: i64) -> 
         .filter(|line| line.seq <= max_seq)
         .find_map(|line| match &line.event {
             Event::ProviderRequested {
-                exchange_id,
                 turn_id: request_turn,
                 ..
-            } if request_turn == turn_id => Some(exchange_id.as_str()),
+            } if *request_turn == turn_id => Some(line.seq),
             _ => None,
         })?;
     journal
@@ -3625,14 +3544,14 @@ fn compaction_summary_before(journal: &Journal, turn_id: &str, max_seq: i64) -> 
             Event::ProviderCompleted {
                 exchange_id: completed_exchange,
                 projection:
-                    Projection::Assistant {
+                    Projection {
                         resumable,
                         incomplete,
                         items,
                         ..
                     },
                 ..
-            } if completed_exchange == exchange_id => {
+            } if *completed_exchange == exchange_id => {
                 assistant_summary(*resumable, *incomplete, items)
             }
             _ => None,
@@ -3640,9 +3559,9 @@ fn compaction_summary_before(journal: &Journal, turn_id: &str, max_seq: i64) -> 
 }
 
 fn compaction_checkpoint_for_application(journal: &Journal, seq: i64) -> Result<String> {
-    let (_, turn_id, compaction) = compaction_start_before(journal, seq.saturating_sub(1))
+    let (start, compaction) = compaction_start_before(journal, seq.saturating_sub(1))
         .context("compaction application has no pending compaction")?;
-    let summary = compaction_summary_before(journal, turn_id, seq.saturating_sub(1))
+    let summary = compaction_summary_before(journal, start.seq, seq.saturating_sub(1))
         .context("compaction application has no accepted summary")?;
     Ok(crate::compaction::checkpoint(
         &summary,
@@ -3651,20 +3570,20 @@ fn compaction_checkpoint_for_application(journal: &Journal, seq: i64) -> Result<
     ))
 }
 
-fn continuation_turn_id(journal: &Journal, seq: i64) -> Option<String> {
+fn continuation_turn_id(journal: &Journal, seq: i64) -> Option<i64> {
     compaction_start_before(journal, seq.saturating_sub(1))
-        .filter(|(_, _, compaction)| compaction.mode == CompactionMode::ContinueTurn)
-        .map(|_| format!("t{seq}"))
+        .filter(|(_, compaction)| compaction.mode == CompactionMode::ContinueTurn)
+        .map(|_| seq)
 }
 
-fn resume_was_requested(journal: &Journal, turn_id: &str, after_seq: i64) -> bool {
+fn resume_was_requested(journal: &Journal, turn_id: i64, after_seq: i64) -> bool {
     for line in journal.events.iter().filter(|line| line.seq > after_seq) {
         match &line.event {
             Event::PromptMaterialized { .. } | Event::CompactionStarted { .. } => return false,
             Event::ProviderRequested {
                 turn_id: request_turn,
                 ..
-            } if request_turn == turn_id => return true,
+            } if *request_turn == turn_id => return true,
             _ => {}
         }
     }
@@ -3672,16 +3591,14 @@ fn resume_was_requested(journal: &Journal, turn_id: &str, after_seq: i64) -> boo
 }
 
 fn append_queued_turn_projection(journal: &mut Journal) -> Result<()> {
-    let (_, prompt_id) = queued_prompt(journal).context("session has no queued prompt")?;
-    let prompt_id = prompt_id.to_string();
+    let prompt_id = queued_prompt(journal)
+        .context("session has no queued prompt")?
+        .seq;
     let seq = journal.next_seq();
     Arc::make_mut(&mut journal.events).push(EventLine {
         seq,
         at: now(),
-        event: Event::PromptMaterialized {
-            prompt_id,
-            turn_id: format!("projected-t{seq}"),
-        },
+        event: Event::PromptMaterialized { prompt_id },
     });
     Ok(())
 }
@@ -3705,10 +3622,7 @@ fn is_semantic(event: &Event) -> bool {
             | Event::CompactionApplied { .. }
             | Event::BashCompleted { .. }
             | Event::BashNotAttempted { .. }
-            | Event::ProviderCompleted {
-                projection: Projection::Assistant { .. },
-                ..
-            }
+            | Event::ProviderCompleted { .. }
     )
 }
 
@@ -3727,7 +3641,7 @@ fn reported_context_tokens_before(journal: &Journal, max_seq: i64) -> Option<u64
     else {
         return None;
     };
-    let (_, origin, recipe) = journal.provider_request(exchange_id)?;
+    let (_, origin, recipe) = journal.provider_request(*exchange_id)?;
     recipe.current_api(origin)?;
     if !projection.has_complete_output() {
         return None;
@@ -3772,12 +3686,12 @@ fn context_origin_compatible(
 
 fn user_text(content: &PersistedUserContent) -> String {
     match content {
-        PersistedUserContent::Text { text } => text.clone(),
-        PersistedUserContent::Parts { parts } => parts
+        PersistedUserContent::Text(text) => text.clone(),
+        PersistedUserContent::Parts(parts) => parts
             .iter()
             .filter_map(|part| match part {
                 PersistedContentPart::Text { text } => Some(text.as_str()),
-                PersistedContentPart::Attachment { .. } => None,
+                PersistedContentPart::Attachment(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -3819,10 +3733,16 @@ fn project_session(journal: &Journal) -> Session {
             Event::ProviderRequested { origin, .. } => {
                 last_model = Some(&origin.canonical_model_ref)
             }
-            Event::PromptQueued { cwd, prompt, .. } => queued = Some((cwd.as_str(), prompt)),
+            Event::PromptQueued {
+                cwd: location,
+                prompt,
+                ..
+            } => {
+                cwd = location.as_str();
+                queued = Some(prompt);
+            }
             Event::PromptMaterialized { .. } => {
-                let (location, prompt) = queued.take().expect("validated prompt");
-                cwd = location;
+                let prompt = queued.take().expect("validated prompt");
                 title.get_or_insert_with(|| user_text(prompt).chars().take(60).collect());
             }
             _ => {}
@@ -3892,8 +3812,22 @@ pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     crate::random::hex(&Sha256::digest(bytes))
 }
 
-fn canonical_json(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).expect("serializing a JSON value cannot fail")
+fn canonical_sha256(value: &Value) -> String {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value).expect("serializing a JSON value cannot fail");
+    crate::random::hex(&writer.0.finalize())
 }
 
 #[cfg(test)]
@@ -3944,7 +3878,7 @@ mod tests {
         id: &str,
         call_id: i64,
         output: &str,
-        attachments: &[ToolAttachment],
+        attachments: &[PersistedAttachment],
     ) {
         store.start_bash_attempt(id, call_id, false).unwrap();
         store
@@ -3968,12 +3902,12 @@ mod tests {
         store.append_message(id, &message).unwrap();
     }
 
-    fn resumable_answer(store: &Store, id: &str, turn: &str) {
+    fn resumable_answer(store: &Store, id: &str, turn: i64) {
         let exchange = store.start_test_provider_request(id, turn).unwrap();
         store
             .complete_resumable_assistant_exchange(
                 id,
-                &exchange,
+                exchange,
                 &Message::assistant(None, None, None, None),
                 None,
                 None,
@@ -4075,6 +4009,10 @@ mod tests {
             store.pending_trap_level(&session.id).unwrap(),
             crate::bash::TrapLevel::All
         );
+        assert_eq!(
+            store.get_session(&session.id).unwrap().unwrap().cwd,
+            "/other"
+        );
         let config = context_test_config(Some("shared"), Some("shared"));
         let target = crate::models::resolve_model_ref(&config, "target/model").unwrap();
 
@@ -4091,7 +4029,7 @@ mod tests {
             .into_iter()
             .find(|event| event["type"] == "prompt_materialized")
             .unwrap();
-        assert!(materialized["prompt_id"].is_string());
+        assert!(materialized["prompt_id"].is_i64());
         for field in ["cwd", "git_worktree_root", "prompt"] {
             assert!(materialized.get(field).is_none(), "unexpected {field}");
         }
@@ -4113,12 +4051,12 @@ mod tests {
         let request = store.test_request(&session.id, "source/model").unwrap();
         let native = request.json(api).unwrap();
         let exchange = store
-            .record_request(&session.id, &turn, api, &request, &native)
+            .record_request(&session.id, turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange_record(
                 &session.id,
-                &exchange,
+                exchange,
                 AssistantCompletion {
                     message: &Message::assistant(Some("12345678".into()), None, None, None),
                     native_response: None,
@@ -4154,12 +4092,12 @@ mod tests {
         let request = store.test_request(&session.id, "target/model").unwrap();
         let native = request.json(api).unwrap();
         let replay_exchange = store
-            .record_request(&session.id, &turn, api, &request, &native)
+            .record_request(&session.id, turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange(
                 &session.id,
-                &replay_exchange,
+                replay_exchange,
                 &Message::assistant(
                     Some("answer".into()),
                     None,
@@ -4199,12 +4137,12 @@ mod tests {
         assert_eq!(native_replay_origins(&request.messages).len(), 1);
         let native = request.json(api).unwrap();
         let exchange = store
-            .record_request(&session.id, &turn, api, &request, &native)
+            .record_request(&session.id, turn, api, &request, &native)
             .unwrap();
         store
             .complete_assistant_exchange(
                 &session.id,
-                &exchange,
+                exchange,
                 &Message::assistant(Some("done".into()), None, None, None),
                 None,
                 Some(&Usage {
@@ -4331,7 +4269,7 @@ mod tests {
         let image = Attachment {
             filename: "image.png".into(),
             media_type: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: [1, 2, 3].into(),
         };
         let prompt = UserContent::Parts(vec![
             ContentPart::Text {
@@ -4348,21 +4286,17 @@ mod tests {
             .start_turn(&session.id, "/tmp", None, &prompt)
             .unwrap();
         let call_id = claim_bash(&store, &session.id, "readonly", &["call"])[0];
-        let tool = ToolAttachment {
-            attachment: Attachment {
-                filename: "result.png".into(),
-                media_type: "image/png".into(),
-                data: vec![4, 5, 6],
-            },
-            detail: ImageDetail::High,
-            object_sha256: None,
+        let tool = Attachment {
+            filename: "result.png".into(),
+            media_type: "image/png".into(),
+            data: [4, 5, 6].into(),
         };
         complete_bash(
             &store,
             &session.id,
             call_id,
             "result",
-            std::slice::from_ref(&tool),
+            &[PersistedAttachment::save(&store.objects_dir(), &tool).unwrap()],
         );
         let context = store.load_context_messages(&session.id).unwrap();
         let [
@@ -4385,9 +4319,165 @@ mod tests {
         ] if before == "before" && attachment == &image && after == "after"));
         assert_eq!(content, "result");
         assert_eq!(attachments.len(), 1);
-        assert_eq!(attachments[0].attachment, tool.attachment);
-        assert_eq!(attachments[0].detail, tool.detail);
-        assert!(attachments[0].object_sha256.is_some());
+        assert_eq!(attachments[0], tool);
+        let config = context_test_config(None, None);
+        let target = crate::models::resolve_model_ref(&config, "source/model").unwrap();
+        let api = ModelApi::ChatCompletions;
+        assert_eq!(
+            store
+                .context_tokens(&session.id, &config, &target, api)
+                .unwrap()
+                .tokens,
+            estimate_messages_tokens(&context, &config, &target, api)
+        );
+    }
+
+    #[test]
+    fn size_repair_during_compaction_survives_reopen_and_overlapping_audio_omission() {
+        let (store, session) = test_session();
+        let id = &session.id;
+        let part = |mime: &str| ContentPart::Attachment {
+            attachment: Attachment {
+                filename: "input".into(),
+                media_type: mime.into(),
+                data: mime.as_bytes().into(),
+            },
+        };
+        let image = part("image/png");
+        let audio = part("audio/wav");
+        let prompt = UserContent::Parts(vec![image, audio.clone()]);
+        let first = store.start_turn(id, "/tmp", None, &prompt).unwrap();
+        answer(&store, id, "observed");
+        let second = store
+            .start_turn(id, "/tmp", None, &UserContent::Parts(vec![audio]))
+            .unwrap();
+        let turn = store
+            .start_compaction_turn(
+                id,
+                CompactionStart {
+                    cwd: "/tmp",
+                    prompt: &"compact".into(),
+                    trap: crate::bash::TrapLevel::Off,
+                    trigger: CompactionTrigger::Manual,
+                    mode: CompactionMode::ContinueTurn,
+                    before_context_tokens: 100,
+                    before_context_window: None,
+                },
+            )
+            .unwrap();
+        store
+            .omit_attachments(
+                id,
+                Omission::UnsupportedInput {
+                    exchange_id: None,
+                    detail: "no audio".into(),
+                },
+            )
+            .unwrap();
+        let exchange = store.start_test_provider_request(id, turn).unwrap();
+        store
+            .fail_provider_exchange(
+                id,
+                exchange,
+                ProviderFailure {
+                    class: "request_too_large",
+                    diagnostic: Value::Null,
+                    request_context_tokens: Some(456),
+                    partial_response: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+        let binding = crate::mount::Mount {
+            program: "/bin/echo".into(),
+            args: vec![],
+            cwd: "/tmp".into(),
+        };
+        store
+            .register_mounts(id, &[("before".into(), binding.clone())].into())
+            .unwrap();
+        let reopened = Store::open(&store.root).unwrap();
+        assert_eq!(
+            reopened.pending_overflow(id).unwrap(),
+            Some(("request_too_large".into(), 456))
+        );
+        assert!(
+            reopened
+                .omit_attachments(id, Omission::RequestTooLarge)
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .omit_attachments(id, Omission::RequestTooLarge)
+                .unwrap()
+        );
+        reopened
+            .register_mounts(id, &[("after".into(), binding)].into())
+            .unwrap();
+        assert!(!reopened.pending_compaction(id).unwrap().unwrap().emergency);
+        assert!(reopened.pending_overflow(id).unwrap().is_none());
+        let events = reopened.audit_events(id).unwrap();
+        let cutoffs: Vec<_> = events
+            .iter()
+            .filter_map(|e| e.get("through").and_then(Value::as_i64))
+            .collect();
+        assert_eq!(cutoffs, [second, first]);
+        let prior = reopened
+            .reconstruct_provider_request(id, exchange)
+            .unwrap()
+            .to_string();
+        assert!(prior.contains("image/png"));
+        let next = reopened.start_test_provider_request(id, turn).unwrap();
+        let current = reopened
+            .reconstruct_provider_request(id, next)
+            .unwrap()
+            .to_string();
+        assert!(!current.contains("image/png"));
+        assert_eq!(current.matches("Audio omitted:").count(), 2);
+        assert_eq!(current.matches("no audio").count(), 1);
+        assert_eq!(current.matches("load_media <").count(), 3);
+    }
+
+    #[test]
+    fn emergency_credit_survives_restart_without_hydrating_omitted_objects() {
+        let (store, session) = test_session();
+        let id = &session.id;
+        store.start_turn(id, "/tmp", None, &"work".into()).unwrap();
+        let call = claim_bash(&store, id, "readonly", &["show"])[0];
+        let image = Attachment {
+            filename: "test.png".into(),
+            media_type: "image/png".into(),
+            data: vec![1; 1024 * 1024].into(),
+        };
+        let staged = PersistedAttachment::save(&store.objects_dir(), &image).unwrap();
+        complete_bash(&store, id, call, "important result", &[staged]);
+        answer(&store, id, "seen");
+        store
+            .start_turn(id, "/tmp", None, &"continue".into())
+            .unwrap();
+        store
+            .start_compaction_turn(
+                id,
+                CompactionStart {
+                    cwd: "/tmp",
+                    prompt: &"compact".into(),
+                    trap: crate::bash::TrapLevel::Off,
+                    trigger: CompactionTrigger::Emergency,
+                    mode: CompactionMode::ContinueTurn,
+                    before_context_tokens: 4000,
+                    before_context_window: None,
+                },
+            )
+            .unwrap();
+        assert!(store.omit_attachments(id, Omission::Emergency).unwrap());
+        std::fs::remove_file(store.objects_dir().join(sha256_hex(&image.data))).unwrap();
+        let reopened = Store::open(&store.root).unwrap();
+        let projection = reopened.load_context_projection(id).unwrap();
+        // The transcript also estimates earlier contexts where the object was still visible.
+        reopened.transcript_events(id).unwrap();
+        assert!((3900..4096).contains(&projection.emergency_saved_tokens));
+        assert!(projection.messages.iter().any(|message| matches!(message,
+            Message::Tool {content, attachments, ..} if attachments.is_empty() && content.contains("important result") && content.contains("$MU_OBJECTS_DIR"))));
     }
 
     #[test]
@@ -4569,9 +4659,8 @@ mod tests {
             &Attachment {
                 filename: "uncommitted.png".into(),
                 media_type: "image/png".into(),
-                data: b"uncommitted".to_vec(),
+                data: b"uncommitted".as_slice().into(),
             },
-            ImageDetail::Auto,
         )
         .unwrap();
 
@@ -4667,12 +4756,11 @@ mod tests {
             &Attachment {
                 filename: "image.png".into(),
                 media_type: "image/png".into(),
-                data: b"image".to_vec(),
+                data: b"image".as_slice().into(),
             },
-            ImageDetail::Auto,
         )
         .unwrap();
-        let attachments = read_bash_attachments(&manifest, &objects, call_ids[0]).unwrap();
+        let attachments = read_bash_attachments(&manifest, call_ids[0]).unwrap();
         complete_bash(&store, &session.id, call_ids[0], "done", &attachments);
         assert!(std::fs::read(manifest).unwrap().is_empty());
     }
@@ -4683,20 +4771,6 @@ mod tests {
         let object = store.write_object(b"content").unwrap();
         std::fs::write(store.objects_dir().join(&object.sha256), b"corrupt").unwrap();
         assert!(store.read_object(&object).is_err());
-    }
-
-    #[test]
-    fn request_recipe_requires_native_replay_origins() {
-        let store = Store::open_memory().unwrap();
-        assert!(
-            store
-                .request_recipe(
-                    ModelApi::ChatCompletions.request_format(),
-                    &serde_json::json!({"model":"model"}),
-                    serde_json::json!({}),
-                )
-                .is_err()
-        );
     }
 
     #[test]
@@ -4716,12 +4790,12 @@ mod tests {
             native["extra_option"] = serde_json::json!({"nested": [null, false, {}]});
             native["stream"] = Value::Bool(false);
             let exchange = store
-                .record_request(&session.id, &turn, api, &request, &native)
+                .record_request(&session.id, turn, api, &request, &native)
                 .unwrap();
             let reopened = Store::open(&store.root).unwrap();
             assert_eq!(
                 reopened
-                    .reconstruct_provider_request(&session.id, &exchange)
+                    .reconstruct_provider_request(&session.id, exchange)
                     .unwrap(),
                 native
             );
@@ -4731,10 +4805,14 @@ mod tests {
             else {
                 panic!("missing provider request")
             };
+            assert_eq!(
+                request_recipe.canonical_sha256,
+                sha256_hex(serde_json::to_vec(&native).unwrap())
+            );
             request_recipe.envelope["extra_option"] = Value::Null;
             assert!(
                 reopened
-                    .reconstruct_provider_request_from(&journal, &exchange)
+                    .reconstruct_provider_request_from(&journal, exchange)
                     .unwrap_err()
                     .to_string()
                     .contains("checksum mismatch")
@@ -4758,13 +4836,13 @@ mod tests {
                 request.cache_key = Some(format!("test/model:{}:0", session.id));
                 let native = request.json(api).unwrap();
                 let exchange = store
-                    .record_request(&session.id, &turn, api, &request, &native)
+                    .record_request(&session.id, turn, api, &request, &native)
                     .unwrap();
                 let response = serde_json::json!({"service_tier":"default"});
                 store
                     .complete_assistant_exchange(
                         &session.id,
-                        &exchange,
+                        exchange,
                         &Message::assistant(Some("done".into()), None, None, None),
                         Some(&response),
                         None,
@@ -4773,7 +4851,7 @@ mod tests {
                 let reopened = Store::open(&store.root).unwrap();
                 assert_eq!(
                     reopened
-                        .reconstruct_provider_request(&session.id, &exchange)
+                        .reconstruct_provider_request(&session.id, exchange)
                         .unwrap(),
                     native
                 );
@@ -4801,13 +4879,13 @@ mod tests {
             .start_turn(&session.id, "/tmp", None, &"work".into())
             .unwrap();
         let first = store
-            .start_test_provider_request(&session.id, &turn)
+            .start_test_provider_request(&session.id, turn)
             .unwrap();
         let endpoint = "https://example.test/v1/messages";
         store
             .complete_resumable_assistant_exchange(
                 &session.id,
-                &first,
+                first,
                 &Message::assistant(
                     None,
                     None,
@@ -4837,12 +4915,12 @@ mod tests {
         });
         let native = request.json(api).unwrap();
         let resumed = store
-            .record_request(&session.id, &turn, api, &request, &native)
+            .record_request(&session.id, turn, api, &request, &native)
             .unwrap();
 
         assert_eq!(
             store
-                .reconstruct_provider_request(&session.id, &resumed)
+                .reconstruct_provider_request(&session.id, resumed)
                 .unwrap(),
             native
         );
@@ -4898,13 +4976,13 @@ mod tests {
         assert_eq!(assistant["reasoning_opaque"], "token");
         assert_eq!(assistant["reasoning_text"], "trace");
         let exchange = store
-            .record_request(&session.id, &turn, api, &request, &native)
+            .record_request(&session.id, turn, api, &request, &native)
             .unwrap();
 
         assert_eq!(
             Store::open(&store.root)
                 .unwrap()
-                .reconstruct_provider_request(&session.id, &exchange)
+                .reconstruct_provider_request(&session.id, exchange)
                 .unwrap(),
             native
         );
@@ -4919,19 +4997,13 @@ mod tests {
         let request = store.test_request(&session.id, "test/model").unwrap();
         let native = request.json(ModelApi::ChatCompletions).unwrap();
         let recipe = store
-            .request_recipe(
-                "test.v0",
-                &native,
-                serde_json::json!({"native_replay_origins": []}),
-            )
+            .request_recipe("test.v0", native, Vec::new(), None)
             .unwrap();
-        let exchange = "old-format".to_string();
-        store
+        let exchange = store
             .append(
                 &session.id,
                 Event::ProviderRequested {
                     turn_id: turn,
-                    exchange_id: exchange.clone(),
                     origin: test_origin(&request.model, ModelApi::ChatCompletions),
                     request_recipe: recipe,
                 },
@@ -4940,7 +5012,7 @@ mod tests {
         store
             .complete_assistant_exchange(
                 &session.id,
-                &exchange,
+                exchange,
                 &Message::assistant(Some("done".into()), None, None, None),
                 None,
                 Some(&Usage {
@@ -4959,10 +5031,10 @@ mod tests {
             .start_turn(&session.id, "/tmp", None, &"continue".into())
             .unwrap();
         let next = reopened
-            .start_test_provider_request(&session.id, &turn)
+            .start_test_provider_request(&session.id, turn)
             .unwrap();
         let request = reopened
-            .reconstruct_provider_request(&session.id, &next)
+            .reconstruct_provider_request(&session.id, next)
             .unwrap();
         assert!(
             request["messages"]
@@ -4997,10 +5069,10 @@ mod tests {
                 .start_turn(&session.id, "/tmp", None, &"work".into())
                 .unwrap();
             let exchange = store
-                .start_test_provider_request(&session.id, &turn)
+                .start_test_provider_request(&session.id, turn)
                 .unwrap();
             let error = store
-                .complete_assistant_exchange(&session.id, &exchange, &message, None, None)
+                .complete_assistant_exchange(&session.id, exchange, &message, None, None)
                 .unwrap_err();
             assert!(store.load_context_messages(&session.id).is_ok());
             assert!(!store.is_session_clean(&session.id).unwrap());
@@ -5076,18 +5148,14 @@ mod tests {
         let attachment = Attachment {
             filename: "same.png".into(),
             media_type: "image/png".into(),
-            data: b"image".to_vec(),
+            data: b"image".as_slice().into(),
         };
         for _ in 0..MAX_BASH_ATTACHMENTS {
-            stage_bash_attachment(&manifest, &objects, 7, &attachment, ImageDetail::Original)
-                .unwrap();
+            stage_bash_attachment(&manifest, &objects, 7, &attachment).unwrap();
         }
-        assert!(
-            stage_bash_attachment(&manifest, &objects, 7, &attachment, ImageDetail::Original)
-                .is_err()
-        );
+        assert!(stage_bash_attachment(&manifest, &objects, 7, &attachment).is_err());
         assert_eq!(
-            read_bash_attachments(&manifest, &objects, 7).unwrap().len(),
+            read_bash_attachments(&manifest, 7).unwrap().len(),
             MAX_BASH_ATTACHMENTS
         );
     }
@@ -5098,7 +5166,7 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"work".into())
             .unwrap();
-        resumable_answer(&store, &session.id, &turn);
+        resumable_answer(&store, &session.id, turn);
 
         assert!(!store.is_session_clean(&session.id).unwrap());
         assert!(store.resume_reminder_needed(&session.id).unwrap());
@@ -5107,10 +5175,10 @@ mod tests {
         ));
 
         let resumed = store
-            .start_test_provider_request(&session.id, &turn)
+            .start_test_provider_request(&session.id, turn)
             .unwrap();
         store
-            .interrupt_provider_exchange(&session.id, &resumed)
+            .interrupt_provider_exchange(&session.id, resumed)
             .unwrap();
 
         assert!(!store.resume_reminder_needed(&session.id).unwrap());
@@ -5140,12 +5208,12 @@ mod tests {
             )
             .unwrap();
         let partial = store
-            .start_test_provider_request(&session.id, &compaction_turn)
+            .start_test_provider_request(&session.id, compaction_turn)
             .unwrap();
         store
             .complete_assistant_exchange_record(
                 &session.id,
-                &partial,
+                partial,
                 AssistantCompletion {
                     message: &Message::assistant(Some("partial".into()), None, None, None),
                     native_response: None,
@@ -5158,7 +5226,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .pending_compaction_summary(&session.id, &compaction_turn)
+                .pending_compaction_summary(&session.id, compaction_turn)
                 .unwrap()
                 .is_none()
         );
@@ -5178,7 +5246,7 @@ mod tests {
         answer(&store, &session.id, "final");
         assert_eq!(
             store
-                .pending_compaction_summary(&session.id, &compaction_turn)
+                .pending_compaction_summary(&session.id, compaction_turn)
                 .unwrap()
                 .as_deref(),
             Some("final")
@@ -5191,7 +5259,7 @@ mod tests {
         let turn = store
             .start_turn(&session.id, "/tmp", None, &"work".into())
             .unwrap();
-        resumable_answer(&store, &session.id, &turn);
+        resumable_answer(&store, &session.id, turn);
 
         store
             .start_turn(&session.id, "/tmp", None, &"new direction".into())
@@ -5374,7 +5442,7 @@ mod tests {
             panic!("missing Bash exchange")
         };
         assert_eq!(request["turn_id"], continuation_turn);
-        assert_eq!(request["exchange_id"], completion["exchange_id"]);
+        assert_eq!(request["seq"], completion["exchange_id"]);
         assert_eq!(completion["projection"]["items"][0]["call_id"], call_id);
         assert_eq!(result["type"], "bash_completed");
         assert_eq!(result["call_id"], call_id);
@@ -5396,7 +5464,7 @@ mod tests {
             matches!(epoch(1).as_slice(), [TranscriptEvent::Assistant { internal: false, items, .. }]
             if matches!(items.as_slice(), [TranscriptAssistantItem::BashCall { result: Some(_), .. }]))
         );
-        resumable_answer(&store, &session.id, &continuation_turn);
+        resumable_answer(&store, &session.id, continuation_turn);
         assert!(store.resume_reminder_needed(&session.id).unwrap());
     }
 }

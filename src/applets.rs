@@ -1866,7 +1866,6 @@ mod load_media {
     use clap::Parser;
 
     use crate::attachment::read_media;
-    use crate::provider::ImageDetail;
     use crate::store::{
         ATTACHMENT_MANIFEST_ENV, BASH_CALL_ID_ENV, OBJECTS_DIR_ENV, stage_bash_attachment,
     };
@@ -1874,11 +1873,11 @@ mod load_media {
     #[derive(Debug, Parser)]
     #[command(
         name = "load_media",
-        about = "Attach an image or WAV/MP3 audio from stdin to the current Mu tool result"
+        about = "Attach an image or WAV/MP3 audio (up to 2 MiB) from stdin to the current Mu tool result"
     )]
     struct Args {
-        #[arg(long, value_enum, default_value_t = ImageDetail::Auto)]
-        detail: ImageDetail,
+        #[arg(long, hide = true)]
+        force: bool,
     }
 
     pub fn main() -> i32 {
@@ -1899,7 +1898,7 @@ mod load_media {
     }
 
     fn run(args: Args) -> anyhow::Result<()> {
-        let attachment = read_media(io::stdin().lock())?;
+        let attachment = read_media(io::stdin().lock(), args.force)?;
         let manifest = std::env::var_os(ATTACHMENT_MANIFEST_ENV)
             .context("load_media is only available inside a live Mu tool call")?;
         let bash_call_id = std::env::var(BASH_CALL_ID_ENV)
@@ -1913,18 +1912,15 @@ mod load_media {
             std::path::Path::new(&objects_dir),
             bash_call_id,
             &attachment,
-            args.detail,
         )?;
+        let kind = if attachment.is_audio() {
+            "audio"
+        } else {
+            "image"
+        };
         let mime = &attachment.media_type;
         let size = attachment.data.len();
-        if attachment.is_audio() {
-            println!("Loaded audio ({mime}, {size} bytes)");
-        } else {
-            println!(
-                "Loaded image ({mime}, {size} bytes, detail={})",
-                args.detail
-            );
-        }
+        println!("Loaded {kind} ({mime}, {size} bytes)");
         Ok(())
     }
 }

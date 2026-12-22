@@ -1078,6 +1078,7 @@ async fn run_turn_from_source(
         &prompt_content,
         trap,
     )?;
+    drop(prompt_content);
     // Publish the session only after its journal lock is held and its first
     // turn is durable. Automated turns and standalone `new` do not select.
     if !turn.automated {

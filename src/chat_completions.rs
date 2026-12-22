@@ -4,11 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::provider::{
-    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, ImageDetail, Message,
-    NativeReplay, NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent,
-    StreamEvent, StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage,
-    UserContent, assistant_text, base64_encode, classify_stream_error,
-    validate_completed_tool_arguments,
+    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, Message, NativeReplay,
+    NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent, StreamEvent,
+    StreamResult, ToolCall, ToolCallDelta as ProviderToolCallDelta, Usage, UserContent,
+    assistant_text, base64_encode, classify_stream_error, validate_completed_tool_arguments,
 };
 
 #[derive(Debug, Deserialize)]
@@ -418,7 +417,7 @@ fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
                 tool_call_id,
             } => {
                 if !attachments.is_empty() {
-                    let label = if attachments.iter().any(|a| a.attachment.is_audio()) {
+                    let label = if attachments.iter().any(Attachment::is_audio) {
                         "Media"
                     } else {
                         "Images"
@@ -427,11 +426,7 @@ fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
                         "type": "text",
                         "text": format!("{label} returned by the preceding tool call `{tool_call_id}`."),
                     })];
-                    content.extend(
-                        attachments
-                            .iter()
-                            .map(|a| media_part(&a.attachment, Some(a.detail))),
-                    );
+                    content.extend(attachments.iter().map(media_part));
                     pending_media.push(serde_json::json!({
                         "role": "user",
                         "content": content,
@@ -470,11 +465,11 @@ fn content_part_json(part: &ContentPart) -> Value {
             "type": "text",
             "text": text,
         }),
-        ContentPart::Attachment { attachment } => media_part(attachment, None),
+        ContentPart::Attachment { attachment } => media_part(attachment),
     }
 }
 
-fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
+fn media_part(attachment: &Attachment) -> Value {
     if attachment.is_audio() {
         let format = match attachment.media_type.as_str() {
             "audio/wav" => "wav",
@@ -486,12 +481,7 @@ fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
             "input_audio": {"data": base64_encode(&attachment.data), "format": format},
         });
     }
-    let mut image =
-        serde_json::json!({"type": "image_url", "image_url": {"url": attachment.data_url()}});
-    if let Some(detail) = detail {
-        image["image_url"]["detail"] = Value::String(detail.to_string());
-    }
-    image
+    serde_json::json!({"type": "image_url", "image_url": {"url": attachment.data_url()}})
 }
 
 fn consume_event(

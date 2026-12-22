@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::provider::{Attachment, ContentPart, Message, UserContent};
+use crate::provider::{Message, UserContent};
 use crate::store::{CompactionMode, CompactionTrigger};
 
 pub const EMERGENCY_OUTPUT_UNAVAILABLE: &str =
@@ -105,21 +105,26 @@ pub fn emergency_projection(
     headroom_tokens: u64,
     preserved_message: Option<usize>,
 ) -> (Vec<Message>, Vec<usize>) {
-    let mut saved_tokens = strip_emergency_attachments(&mut projected, preserved_message);
+    let mut saved_tokens = 0u64;
     let mut elided = Vec::new();
     for (index, message) in projected.iter_mut().enumerate() {
         if saved_tokens >= headroom_tokens {
             break;
         }
-        // Unprotected attachments have already been replaced with text.
         if Some(index) == preserved_message {
             continue;
         }
         let before = message.approx_tokens();
-        let Message::Tool { content, .. } = message else {
+        let Message::Tool {
+            content,
+            attachments,
+            ..
+        } = message
+        else {
             continue;
         };
-        if content == EMERGENCY_OUTPUT_UNAVAILABLE {
+        // Parallel results may contain media not yet seen by the model.
+        if !attachments.is_empty() || content == EMERGENCY_OUTPUT_UNAVAILABLE {
             continue;
         }
         *content = EMERGENCY_OUTPUT_UNAVAILABLE.into();
@@ -130,57 +135,9 @@ pub fn emergency_projection(
     (projected, elided)
 }
 
-pub fn strip_emergency_attachments(
-    messages: &mut [Message],
-    preserved_message: Option<usize>,
-) -> u64 {
-    let mut saved_tokens = 0_u64;
-    for (index, message) in messages.iter_mut().enumerate() {
-        if Some(index) == preserved_message {
-            continue;
-        }
-        let before = message.approx_tokens();
-        match message {
-            Message::User {
-                content: UserContent::Parts(parts),
-            } => {
-                for part in parts {
-                    if let ContentPart::Attachment { attachment } = part {
-                        *part = ContentPart::Text {
-                            text: omitted_attachment(attachment),
-                        };
-                    }
-                }
-            }
-            Message::Tool {
-                content,
-                attachments,
-                ..
-            } => {
-                for item in attachments.drain(..) {
-                    content.push('\n');
-                    content.push_str(&omitted_attachment(&item.attachment));
-                }
-            }
-            _ => {}
-        }
-        saved_tokens = saved_tokens.saturating_add(before.saturating_sub(message.approx_tokens()));
-    }
-    saved_tokens
-}
-
-fn omitted_attachment(attachment: &Attachment) -> String {
-    format!(
-        "[Attachment unavailable during emergency compaction: {} (object sha256: {}).]",
-        attachment.filename,
-        crate::store::sha256_hex(&attachment.data),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::ToolAttachment;
 
     #[test]
     fn threshold_math_preserves_fixed_headroom() {
@@ -212,20 +169,12 @@ mod tests {
         let messages = vec![
             Message::Tool {
                 content: "a".repeat(8_000),
-                attachments: vec![ToolAttachment {
-                    attachment: crate::provider::Attachment {
-                        filename: "plot.png".into(),
-                        media_type: "image/png".into(),
-                        data: vec![1, 2, 3],
-                    },
-                    detail: crate::provider::ImageDetail::Auto,
-                    object_sha256: None,
-                }],
+                attachments: vec![],
                 tool_call_id: "first".into(),
             },
             Message::Tool {
                 content: "b".repeat(8_000),
-                attachments: Vec::<ToolAttachment>::new(),
+                attachments: Vec::new(),
                 tool_call_id: "second".into(),
             },
         ];
@@ -242,63 +191,19 @@ mod tests {
     }
 
     #[test]
-    fn emergency_attachments_are_pruned_independently_of_headroom() {
-        let attachment = Attachment {
-            filename: "plot.png".into(),
-            media_type: "image/png".into(),
-            data: vec![1, 2, 3],
-        };
-        let user = Message::User {
-            content: UserContent::Parts(vec![
-                ContentPart::Text {
-                    text: "compare".into(),
-                },
-                ContentPart::Attachment {
-                    attachment: attachment.clone(),
-                },
-                ContentPart::Attachment {
-                    attachment: attachment.clone(),
-                },
-            ]),
-        };
+    fn emergency_text_elision_never_drops_unseen_media() {
         let tool = Message::Tool {
-            content: "output".into(),
-            attachments: vec![
-                ToolAttachment {
-                    attachment,
-                    detail: crate::provider::ImageDetail::Original,
-                    object_sha256: None,
-                };
-                2
-            ],
+            content: "new".into(),
             tool_call_id: "images".into(),
+            attachments: vec![crate::provider::Attachment {
+                filename: "plot.png".into(),
+                media_type: "image/png".into(),
+                data: [1, 2, 3].into(),
+            }],
         };
-        for last in [
-            user.clone(),
-            tool.clone(),
-            Message::User {
-                content: "text only".into(),
-            },
-        ] {
-            let messages = vec![
-                user.clone(),
-                tool.clone(),
-                last,
-                Message::User {
-                    content: "synthetic compaction".into(),
-                },
-            ];
-            for headroom in [0, 1, 100_000] {
-                let (projected, _) = emergency_projection(messages.clone(), headroom, Some(2));
-                assert!(
-                    matches!(&projected[0], Message::User { content: UserContent::Parts(parts) }
-                    if parts.iter().all(|part| matches!(part, ContentPart::Text { .. })))
-                );
-                assert!(
-                    matches!(&projected[1], Message::Tool { attachments, .. } if attachments.is_empty())
-                );
-                assert_eq!(projected[2], messages[2]);
-            }
-        }
+        let (projected, elided) =
+            emergency_projection(vec![tool.clone(), tool.clone()], 10_000, Some(1));
+        assert_eq!(projected, [tool.clone(), tool]);
+        assert!(elided.is_empty());
     }
 }

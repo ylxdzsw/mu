@@ -408,18 +408,20 @@ These are shell commands, not function tools:
   snapshot and overlapping matches are rejected. The write preserves the
   existing inode, permissions, hard links, and symlink target relationship,
   using an advisory lock and a recoverable sibling backup.
-- **`load_media [--detail auto|low|high|original]`** reads one image or audio
-  recording from stdin (`load_media < FILE` or `producer | load_media`) and
-  attaches it to the current Bash result. Detail applies only to images and
-  defaults to `auto`. It works only inside a live Mu tool call and snapshots
-  immutable bytes into the session object store. Each claim permits at most
-  eight attachments across both modalities. `view_image` remains an
-  unadvertised compatibility alias.
+- **`load_media`** reads one image or audio recording from stdin
+  (`load_media < FILE` or `producer | load_media`) and attaches it to the current Bash
+  result. It works only inside a live Mu tool call. Each claim permits at
+  most eight attachments across both modalities. The default 2 MiB limit
+  stops reading at the first excess byte. The error suggests reducing the
+  input and gives an unadvertised override for this limit only. `view_image`
+  remains an unadvertised compatibility alias.
 
 User attachments and `load_media` accept PNG, JPEG, WebP, GIF, WAV, and MP3
-by signature, up to 20 MiB each. User filenames must also match the format.
-Mu does not transcode media. Unsupported formats fail before staging.
-Provider-specific media support is defined in §7.
+by signature. To catch truncated input, Mu checks PNG, JPEG, and GIF end
+markers and the WebP container length. It does not decode or transcode media.
+User filenames must match the format; user attachments have no Mu file-size
+cap. Validation precedes staging. Mu snapshots the original bytes and leaves
+image detail to the provider. See §7 for provider behavior.
 
 ### 4.3 Session executor mounts
 
@@ -654,8 +656,10 @@ additional rules:
   API and effective `replay_key`.
 
 A model's effective replay key is its configured non-secret `replay_key`, or
-`provider/model` when omitted. Switching API or an incompatible key falls back
-to the semantic transcript without rewriting history.
+`provider/model` when omitted. Each new request resolves both historical and
+target models' keys from the current configuration. Switching to a different
+API or incompatible key falls back to the semantic transcript. Historical
+request reconstruction uses the recorded replay origins, not current keys.
 
 Images are supported by all adapters. Chat Completions sends audio as
 `input_audio` with raw Base64 and `wav` or `mp3` format. Bash media follow
@@ -673,7 +677,8 @@ Provider errors are classified by meaning rather than raw status text:
 
 | Class | Action |
 |---|---|
-| `context_length`, `request_too_large` | Apply emergency context recovery when enabled. |
+| `request_too_large` | Omit previously seen attachments and retry if possible, otherwise use emergency compaction when enabled. |
+| `context_length` | Use emergency compaction when enabled. |
 | `unsupported_input` | Omit audio and retry if eligible; otherwise advance a floating candidate. |
 | `unavailable`, `auth` | Advance a floating provider candidate immediately. |
 | `overloaded`, `rate_limit`, `transport` | Retry the candidate, then advance if floating. |
@@ -685,6 +690,15 @@ heuristics. HTTP 413 and the structured `request_too_large` code/type explicitly
 identify request-size overflow and take precedence over other classifications,
 including generic gateway errors. Invalid or malformed successful responses are
 protocol failures, not accepted partial progress.
+
+On request-size overflow outside emergency mode, Mu omits all still-visible
+images and audio from user prompts and Bash results **before the most recent
+successfully completed request** in this epoch. The boundary is that request's
+sequence, not a failed attempt or its retry. This preserves all new inputs,
+including every result of a parallel Bash batch. If anything was omitted,
+retry the same operation immediately, without spending a transient retry,
+rerunning commands, or starting a checkpoint. This correction is independent
+of `compaction.enabled`. Without eligible media, proceed to §11.5.
 
 If the effective request contains audio and the adapter rejects audio locally
 or the provider returns `subscription_sharing_unsupported_capability` for input,
@@ -1075,6 +1089,14 @@ it may warn, ignore an incompatible target, and create a new session.
 `--continue` uses the same fallback because it does not name a specific
 journal.
 
+The journal format is **version 5**. Contiguous, one-based sequence numbers
+are identities: `prompt_id` refers to `prompt_queued`, `turn_id` to
+`prompt_materialized`, `compaction_started`, or a continuing
+`compaction_applied`, and `exchange_id` to `provider_requested`. A defining
+event does not repeat its own ID. Multiple Bash calls can originate from one
+completion, so each retains a distinct durable numeric call ID as well as
+the provider's call ID. The latter can recur in other exchanges.
+
 The durable event model is:
 
 - **`system_prompt`** — exact initial model-visible prompt.
@@ -1091,17 +1113,21 @@ The durable event model is:
 - **`provider_completed`** — completed native response and accepted semantic
   projection.
 - **`provider_failed` / `provider_interrupted`** — terminal audit outcome with
-  no semantic assistant message.
-- **`attachments_omitted`** — replaces prior audio in the active epoch's user
-  prompts and Bash results with filename and object hash markers, adding one
-  notice to the last affected message. Remote omissions reference the preceding
-  failed exchange; local omissions have no exchange. This projection survives
-  provider switches, does not alter earlier requests, and does not apply to
-  later results or prompts materialized after the event.
+  no semantic assistant message. Only `context_length` and `request_too_large`
+  failures record `request_context_tokens`, the rejected input's estimate,
+  so recovery uses the same measurement after interruption.
+- **`attachments_omitted`** — `reason` selects both the policy and the notice:
+  `unsupported_input` covers audio, `request_too_large` and `emergency` cover
+  previously seen media. `through` is the inclusive sequence of the last
+  newly affected input. Readers validate that this input had eligible media
+  in the active epoch, not that today's writer would choose the same cutoff.
+  Remote audio rejection identifies the failed exchange; local rejection has
+  none. Empty omissions are never recorded.
 - **`bash_started`** — write-ahead execution boundary for one Bash attempt.
   More than one start is valid only when explicitly retrying an unresolved
   readonly claim.
 - **`mounts_registered`** — registrations made outside a live Bash call.
+  These do not interrupt the sequence of a provider failure and its recovery.
 - **`bash_completed`** — unique inline result, attachment references, and any
   staged registrations committed for one started Bash claim. Text is stored
   directly in the journal; binary attachments remain content-addressed objects.
@@ -1109,6 +1135,18 @@ The durable event model is:
   deliberately abandoned before its first start.
 - **`compaction_applied`** — exact new-epoch system prompt, after-context
   telemetry, and a structured snapshot of the active mount registry.
+
+Object references are lowercase hexadecimal SHA-256 strings. A persisted
+prompt is a string or an ordered array of parts. User and Bash attachments
+share the same fields:
+`object`, `filename`, `media_type`, and `bytes`. Visibility is per occurrence:
+the sequence of materialization (not queuing) or Bash completion. Omission
+replaces each affected item with a marker and a local `load_media` command
+using the object's hash prefix under `$MU_OBJECTS_DIR`, and adds the reason
+once to the last affected message. This needs no media reads. Omission
+invalidates earlier usage anchors and survives retry and provider switches.
+It never changes prior requests or stored bytes. Reloading the same object
+creates a new occurrence outside the cutoff.
 
 Mount reconstruction starts with the latest applied snapshot (or an empty
 registry before the first compaction) and applies subsequent registration
@@ -1133,7 +1171,6 @@ A refusal is recorded as a dedicated provider failure, with native refusal
 details and usage when available and no accepted assistant message or
 executable tool call.
 
-The journal format is version 4. It deliberately does not read version 3.
 Context epoch at event sequence `S` is the number of valid prior
 `compaction_applied` events: the application belongs to the old epoch, and
 events after it belong to the new epoch. User turns derive prompt content and
@@ -1201,7 +1238,9 @@ persist proof that a claim was displayed: approval targets the first pending
 claim at retry time, including after a crash or an intervening invocation.
 Users can retry without approval to inspect the next trap after an interruption.
 
-Before retry, Mu appends interruption outcomes for unmatched provider requests.
+Retry restores the latest submitted working directory, including that of a
+queued prompt not yet materialized. Before retry, Mu appends interruption
+outcomes for unmatched provider requests.
 Never-started claims remain pending. A started unresolved readonly claim also
 remains pending and may receive another start; higher-risk claims receive a
 conservative interrupted result and are never repeated automatically. Pending
@@ -1255,7 +1294,8 @@ Later semantic input adds an estimate to a compatible reported anchor. Only
 the current request format for the same API, model id, and effective replay
 key can supply that anchor. Otherwise Mu estimates the complete active
 projection. Text estimation uses a simple bytes/4 approximation; media has a
-bounded nonzero estimate. Mu does not ship a tokenizer.
+bounded nonzero estimate derived from the recorded byte count without reading
+attachment objects. Mu does not ship a tokenizer.
 
 ### 11.5 Compaction
 
@@ -1272,12 +1312,15 @@ Automatic context management has three triggers:
 2. **Hard tool-result threshold.** After every concurrently issued Bash call
    has reached a result, and before sending those results back to the model,
    compact when context is strictly above the lower of the configured hard
-   fraction and configured headroom boundary.
-3. **Emergency overflow.** A classified provider context-length or request-size
-   error starts emergency compaction. Either error during soft, hard, or manual
-   compaction upgrades that attempt to emergency; either error during emergency
-   compaction is fatal, without another automatic attempt. Retry also recognizes
-   a persisted overflow failure as requiring emergency mode.
+   fraction and configured headroom boundary. A soft interrupt can stop before
+   this check; retry then checks the unsent results. Provider fallback checks
+   the new candidate's threshold, but same-candidate retries do not recheck it.
+3. **Emergency overflow.** A context-length failure or a request-size failure
+   that cannot be corrected by omission starts emergency compaction. During
+   soft, hard, or manual compaction it upgrades the existing attempt instead.
+   A retry resumes recovery at the recorded boundary: a size failure followed
+   by a corrective omission is not an emergency upgrade. Overflow in emergency
+   mode is fatal, without another automatic attempt.
 
 Soft and hard thresholds require model `context_window` metadata; manual and
 emergency compaction do not.
@@ -1327,26 +1370,20 @@ Epoch-filtered transcripts place a compaction request, its streamed activity,
 and its result in `from_epoch`, matching the cache key used for that request.
 The checkpoint and subsequent provider activity appear in `to_epoch`.
 
-Emergency compaction makes a request-only projection that preserves the latest
-real user prompt or Bash-result message in full, including all its attachments.
-Synthetic compaction prompts, location reminders, checkpoints, and resume
-messages do not select the protected message. If that message has no attachments,
-no earlier attachments are retained. All other user and Bash-result attachments
-are replaced by textual omission markers with filenames and object hashes,
-independently of the token-headroom target. Their estimated savings count toward
-the configured hard headroom; if more reduction is needed, oldest unprotected
-Bash results are replaced with
-`[Bash output unavailable during emergency compaction.]` until that target is
-reached or no eligible results remain. The protected message is never elided.
+On entering emergency compaction, Mu durably omits previously seen attachments
+using the same boundary as §7.2. The estimated net savings of this emergency
+omission count toward hard headroom, including on retry. Media already absent
+from the rejected request does not earn credit again. If more space is needed,
+the request alone replaces oldest eligible Bash results with
+`[Bash output unavailable during emergency compaction.]`. The latest real input
+and results with unseen media are protected. Synthetic prompts, location
+reminders, checkpoints, and resume messages do not select the protected input.
 
-Calls, arguments, stdin, journal data, and immutable attachment objects are
-unchanged. Each emergency request recipe records the protected message index
-in its context boundary and the elided occurrence-stable durable call IDs for
-pre-send verification. A successful compaction application derives the elisions
-from its accepted request rather than copying them. If pruning is insufficient,
-Mu still makes one emergency request; a context-length or request-size error
-from that request is fatal. Mu does not drop the protected message's attachments
-as a further fallback.
+Only text elisions are request-specific. An emergency recipe records the
+occurrence-stable durable call IDs in `emergency_elided_call_ids`, even when
+the list is empty. Reconstruction applies the journal's omission boundaries
+and these IDs, not a saved message index. Mu never drops newly supplied media
+as a further size fallback, even if the emergency request cannot fit.
 
 Compaction requests do not add a provider output-token cap. Mu rejects an empty
 summary, but it does not apply a post-compaction soft-limit test. A failed

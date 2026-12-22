@@ -1,12 +1,12 @@
 use std::{
     fmt,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime};
-use clap::ValueEnum;
 use percent_encoding::percent_decode_str;
 use reqwest::Client;
 use serde::{
@@ -35,7 +35,7 @@ pub enum Message {
     },
     Tool {
         content: String,
-        attachments: Vec<ToolAttachment>,
+        attachments: Vec<Attachment>,
         tool_call_id: String,
     },
 }
@@ -112,7 +112,7 @@ impl Message {
             Self::User { content: UserContent::Parts(parts) } => parts.iter().any(|part| {
                 matches!(part, ContentPart::Attachment { attachment } if attachment.is_audio())
             }),
-            Self::Tool { attachments, .. } => attachments.iter().any(|a| a.attachment.is_audio()),
+            Self::Tool { attachments, .. } => attachments.iter().any(Attachment::is_audio),
             _ => false,
         }
     }
@@ -160,8 +160,8 @@ fn message_approx_tokens(message: &Message, keep_native_replay: bool) -> u64 {
             ..
         } => attachments
             .iter()
-            .fold(approx_tokens(content), |tokens, item| {
-                tokens.saturating_add(attachment_approx_tokens(&item.attachment))
+            .fold(approx_tokens(content), |tokens, attachment| {
+                tokens.saturating_add(attachment_approx_tokens(attachment.data.len() as u64))
             }),
     }
 }
@@ -172,19 +172,19 @@ fn user_content_approx_tokens(content: &UserContent) -> u64 {
         UserContent::Parts(parts) => parts.iter().fold(0u64, |tokens, part| {
             tokens.saturating_add(match part {
                 ContentPart::Text { text } => approx_tokens(text),
-                ContentPart::Attachment { attachment } => attachment_approx_tokens(attachment),
+                ContentPart::Attachment { attachment } => {
+                    attachment_approx_tokens(attachment.data.len() as u64)
+                }
             })
         }),
     }
 }
 
-fn attachment_approx_tokens(attachment: &Attachment) -> u64 {
+pub(crate) fn attachment_approx_tokens(bytes: u64) -> u64 {
     // Media tokenization is provider- and model-specific. Charge a bounded,
     // nonzero amount based on compressed bytes until a provider reports the
     // actual request total.
-    (attachment.data.len() as u64)
-        .div_ceil(256)
-        .clamp(1_024, 16_384)
+    bytes.div_ceil(256).clamp(1_024, 16_384)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -356,8 +356,8 @@ impl ModelApi {
     // Bump when the wire format or tool schema changes so old token counts aren't reused.
     pub fn request_format(self) -> &'static str {
         match self {
-            Self::ChatCompletions => "openai.chat_completions.v4",
-            Self::Responses => "openai.responses.v3",
+            Self::ChatCompletions => "openai.chat_completions.v5",
+            Self::Responses => "openai.responses.v4",
             Self::AnthropicMessages => "anthropic.messages.v3",
         }
     }
@@ -691,7 +691,7 @@ pub enum ContentPart {
 pub struct Attachment {
     pub filename: String,
     pub media_type: String,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
 }
 
 impl Attachment {
@@ -700,41 +700,10 @@ impl Attachment {
     }
 
     pub fn data_url(&self) -> String {
-        format!(
-            "data:{};base64,{}",
-            self.media_type,
-            base64_encode(&self.data)
-        )
+        let mut url = format!("data:{};base64,", self.media_type);
+        append_base64(&mut url, &self.data);
+        url
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-#[value(rename_all = "lower")]
-pub enum ImageDetail {
-    #[default]
-    Auto,
-    Low,
-    High,
-    Original,
-}
-
-impl std::fmt::Display for ImageDetail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::Low => "low",
-            Self::High => "high",
-            Self::Original => "original",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolAttachment {
-    pub attachment: Attachment,
-    pub detail: ImageDetail,
-    pub(crate) object_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1326,8 +1295,14 @@ fn parse_retry_after(
 }
 
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    append_base64(&mut out, bytes);
+    out
+}
+
+fn append_base64(out: &mut String, bytes: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0];
         let b1 = *chunk.get(1).unwrap_or(&0);
@@ -1345,7 +1320,6 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -1783,7 +1757,7 @@ mod tests {
         Attachment {
             filename: "pixel.png".into(),
             media_type: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: [1, 2, 3].into(),
         }
     }
 
@@ -1820,7 +1794,10 @@ mod tests {
         assert_eq!(chat["reasoning_effort"], "provider-custom");
         let parts = &chat["messages"][0]["content"];
         assert_eq!(parts[0]["type"], "text");
-        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQID");
+        assert_eq!(
+            parts[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}})
+        );
 
         assert_eq!(responses["store"], false);
         assert_eq!(responses["include"][0], "reasoning.encrypted_content");
@@ -1831,46 +1808,52 @@ mod tests {
         assert!(responses["tools"][0].get("function").is_none());
         let parts = &responses["input"][0]["content"];
         assert_eq!(parts[0]["type"], "input_text");
-        assert_eq!(parts[1]["image_url"], "data:image/png;base64,AQID");
+        assert_eq!(
+            parts[1],
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AQID"})
+        );
     }
 
     #[test]
     fn tool_images_follow_chat_replies_but_stay_inline_for_responses() {
-        let messages = ["call-1", "call-2"].map(|id| Message::Tool {
+        let tools = ["call-1", "call-2"].map(|id| Message::Tool {
             content: "Viewed image".into(),
-            attachments: vec![ToolAttachment {
-                attachment: image(),
-                detail: ImageDetail::Original,
-                object_sha256: None,
-            }],
+            attachments: vec![image()],
             tool_call_id: id.into(),
         });
-        let request = test_request(None, messages.into());
+        let mut messages = Vec::from(tools);
+        messages.push(Message::User {
+            content: UserContent::Parts(vec![ContentPart::Attachment {
+                attachment: image(),
+            }]),
+        });
+        let request = test_request(None, messages);
         let responses = request.json(ModelApi::Responses).unwrap();
-        let output = &responses["input"][0]["output"];
-        assert_eq!(output[0]["type"], "input_text");
-        assert_eq!(output[1]["type"], "input_image");
-        assert_eq!(output[1]["detail"], "original");
-
         let chat = request.json(ModelApi::ChatCompletions).unwrap();
         let messages = &chat["messages"];
         for (i, id) in ["call-1", "call-2"].into_iter().enumerate() {
+            let result = &responses["input"][i];
+            assert_eq!(result["type"], "function_call_output");
+            assert_eq!(result["call_id"], id);
+            assert_eq!(result["output"][0]["type"], "input_text");
+            assert_eq!(result["output"][1], responses["input"][2]["content"][0]);
+
             assert_eq!(messages[i]["role"], "tool");
             assert_eq!(messages[i]["tool_call_id"], id);
             assert_eq!(messages[i + 2]["role"], "user");
             let content = &messages[i + 2]["content"];
             assert!(content[0]["text"].as_str().unwrap().contains(id));
-            assert_eq!(content[1]["image_url"]["detail"], "original");
+            assert_eq!(content[1], messages[4]["content"][0]);
         }
     }
 
     #[test]
-    fn serializes_user_and_tool_audio_without_image_detail() {
+    fn serializes_user_and_tool_audio_identically() {
         for (mime, format) in [("audio/wav", "wav"), ("audio/mpeg", "mp3")] {
             let attachment = Attachment {
                 filename: format!("clip.{format}"),
                 media_type: mime.into(),
-                data: vec![1, 2, 3],
+                data: [1, 2, 3].into(),
             };
             let messages = vec![
                 Message::User {
@@ -1881,11 +1864,7 @@ mod tests {
                 Message::Tool {
                     content: "Loaded audio".into(),
                     tool_call_id: "call-audio".into(),
-                    attachments: vec![ToolAttachment {
-                        attachment,
-                        detail: ImageDetail::High,
-                        object_sha256: None,
-                    }],
+                    attachments: vec![attachment],
                 },
             ];
             let request = test_request(None, messages);

@@ -21,8 +21,8 @@ use crate::renderer::{
 };
 use crate::store::{
     AssistantCompletion, BashNotAttemptedReason, BashResultRecord, CompactionApplication,
-    CompactionMode, CompactionStart, CompactionTrigger, PendingBashCall, PendingCompaction,
-    ProviderOrigin, RESUME_PROMPT, Store,
+    CompactionMode, CompactionStart, CompactionTrigger, Omission, PendingBashCall,
+    PendingCompaction, ProviderFailure, ProviderOrigin, RESUME_PROMPT, Store,
 };
 use crate::system_prompt::SystemPromptSource;
 
@@ -60,11 +60,6 @@ pub enum TurnStop {
     Complete,
     SoftInterrupted(usize),
     Trapped(usize),
-}
-
-struct ActiveCompaction {
-    pending: PendingCompaction,
-    emergency: bool,
 }
 
 #[derive(Default)]
@@ -141,10 +136,20 @@ impl<'a> AgentLoop<'a> {
     }
 
     pub async fn resume_turn(&mut self, approved_call: Option<i64>) -> Result<TurnResult> {
-        if self.store.pending_compaction(self.session_id)?.is_none()
-            && self.store.queued_prompt(self.session_id)?.is_some()
-        {
+        let compacting = self.store.pending_compaction(self.session_id)?.is_some();
+        if !compacting && self.store.queued_prompt(self.session_id)?.is_some() {
             return self.run_queued_turn().await;
+        }
+        if let Some((class, before)) = self.store.pending_overflow(self.session_id)? {
+            let repaired = class == "request_too_large" && self.recover_request_size()?;
+            if !repaired && !compacting && self.config.compaction.enabled {
+                self.begin_compaction(
+                    CompactionTrigger::Emergency,
+                    CompactionMode::ContinueTurn,
+                    before,
+                    None,
+                )?;
+            }
         }
         self.run_turn_inner(
             self.store.pending_bash_calls(self.session_id)?,
@@ -170,8 +175,8 @@ impl<'a> AgentLoop<'a> {
         mut pending_calls: Vec<PendingBashCall>,
         mut approved_call: Option<i64>,
     ) -> Result<TurnResult> {
+        let mut active_compaction = self.prepare_compaction()?;
         let mut context = self.load_context()?;
-        let mut active_compaction = self.active_compaction()?;
         let mut total_usage = Usage::default();
         let mut header = StreamingCommandHeader::default();
         let mut live_provider_retries = 0;
@@ -180,8 +185,7 @@ impl<'a> AgentLoop<'a> {
                 bail!("turn interrupted");
             }
             // Live and recovered claims use the same execution and trapping path.
-            let after_tools = !pending_calls.is_empty();
-            if after_tools {
+            if !pending_calls.is_empty() {
                 let stop = self
                     .execute_pending_bash_calls(
                         &pending_calls,
@@ -201,11 +205,11 @@ impl<'a> AgentLoop<'a> {
             if let Some(state) = &active_compaction
                 && self
                     .store
-                    .pending_compaction_summary(self.session_id, &state.pending.turn_id)?
+                    .pending_compaction_summary(self.session_id, state.turn_id)?
                     .is_some()
             {
-                self.finish_compaction(&state.pending)?;
-                if state.pending.mode == CompactionMode::AwaitUser
+                self.finish_compaction(state)?;
+                if state.mode == CompactionMode::AwaitUser
                     && self
                         .store
                         .materialize_queued_prompt(self.session_id)?
@@ -217,11 +221,17 @@ impl<'a> AgentLoop<'a> {
                 context = self.load_context()?;
                 live_provider_retries = 0;
             }
+            // Check once per candidate, not on transient retries or corrective omissions.
+            let after_tools = matches!(context.last(), Some(Message::Tool { .. }));
+            let mut check_hard = after_tools && self.store.has_unsent_results(self.session_id)?;
             let (exchange_id, stream_result, streamed_header) = loop {
                 if bash::soft_interrupt_requested() {
                     return self.turn_result(total_usage, None, TurnStop::SoftInterrupted(0));
                 }
-                if active_compaction.is_none() && after_tools {
+                if bash::cancellation_requested() {
+                    bail!("turn interrupted");
+                }
+                if active_compaction.is_none() && std::mem::take(&mut check_hard) {
                     let before = self.current_context_estimate()?.tokens;
                     if compaction::should_compact(
                         self.config,
@@ -235,12 +245,9 @@ impl<'a> AgentLoop<'a> {
                             before,
                             None,
                         )?;
-                        active_compaction = self.active_compaction()?;
+                        active_compaction = self.prepare_compaction()?;
                         context = self.load_context()?;
                     }
-                }
-                if bash::cancellation_requested() {
-                    bail!("turn interrupted");
                 }
                 let mut current_partial_output = String::new();
                 let mut current_partial_response = None;
@@ -273,7 +280,10 @@ impl<'a> AgentLoop<'a> {
                     if let Some(projection) = &emergency_context {
                         let (messages, elided_indices) = compaction::emergency_projection(
                             request_context,
-                            self.config.compaction.hard_headroom_tokens,
+                            self.config
+                                .compaction
+                                .hard_headroom_tokens
+                                .saturating_sub(projection.emergency_saved_tokens),
                             preserved_message,
                         );
                         let call_ids = elided_indices
@@ -284,12 +294,6 @@ impl<'a> AgentLoop<'a> {
                     } else {
                         (request_context, Vec::new())
                     };
-                let request_context_tokens = estimate_messages_tokens(
-                    &request_context,
-                    self.config,
-                    self.model.active_model(),
-                    self.provider.api(),
-                );
                 let epoch = self.store.context_epoch(self.session_id)?;
                 let turn_id = self.store.current_turn_id(self.session_id)?;
                 let model = self.model.active_model();
@@ -319,39 +323,21 @@ impl<'a> AgentLoop<'a> {
                         {
                             live_provider_retries = 0;
                             context = self.load_context()?;
+                            check_hard = after_tools;
                             continue;
                         }
                         return Err(error.into());
                     }
                 };
-                let mut recipe_input = serde_json::json!({
-                    "native_replay_origins":
-                        crate::provider::native_replay_origins(&request.messages),
-                });
-                if let Some(state) = &active_compaction {
-                    recipe_input["compaction_attempt"] = if state.emergency {
-                        "emergency"
-                    } else {
-                        state.pending.trigger.as_str()
-                    }
-                    .into();
-                    if state.emergency {
-                        recipe_input["emergency_preserved_message"] =
-                            serde_json::json!(preserved_message);
-                    }
-                    if !elided_call_ids.is_empty() {
-                        recipe_input["emergency_elided_call_ids"] =
-                            serde_json::json!(elided_call_ids);
-                    }
-                }
                 let recipe = self.store.request_recipe(
                     self.provider.api().request_format(),
-                    &native_request,
-                    recipe_input,
+                    native_request,
+                    crate::provider::native_replay_origins(&request.messages),
+                    emergency.then_some(elided_call_ids),
                 )?;
                 let exchange_id = self.store.start_provider_request(
                     self.session_id,
-                    &turn_id,
+                    turn_id,
                     ProviderOrigin {
                         canonical_model_ref: request.model.canonical.clone(),
                         provider_id: request.model.provider_id.clone(),
@@ -421,27 +407,38 @@ impl<'a> AgentLoop<'a> {
                 })();
                 if let Err(error) = render_result {
                     self.store
-                        .interrupt_provider_exchange(self.session_id, &exchange_id)?;
+                        .interrupt_provider_exchange(self.session_id, exchange_id)?;
                     return Err(error.into());
                 }
                 let error = match result {
                     Ok(r) => break (exchange_id, r, header),
                     Err(error) => error,
                 };
+                let request_context_tokens = estimate_messages_tokens(
+                    &request.messages,
+                    self.config,
+                    &request.model,
+                    self.provider.api(),
+                );
                 self.store.fail_provider_exchange(
                     self.session_id,
-                    &exchange_id,
-                    error.class(),
-                    error.diagnostic(),
-                    current_partial_response
-                        .or_else(|| partial_response(&current_partial_output))
-                        .as_ref(),
-                    current_usage.as_ref(),
+                    exchange_id,
+                    ProviderFailure {
+                        class: error.class(),
+                        diagnostic: error.diagnostic(),
+                        request_context_tokens: (error.disposition()
+                            == ProviderDisposition::ContextRecovery)
+                            .then_some(request_context_tokens),
+                        partial_response: current_partial_response
+                            .or_else(|| partial_response(&current_partial_output))
+                            .as_ref(),
+                        usage: current_usage.as_ref(),
+                    },
                 )?;
                 if self.recover_unsupported_input(
                     &request,
                     &error,
-                    Some(&exchange_id),
+                    Some(exchange_id),
                     &mut live_provider_retries,
                 )? {
                     context = self.load_context()?;
@@ -449,6 +446,13 @@ impl<'a> AgentLoop<'a> {
                 }
                 match error.disposition() {
                     ProviderDisposition::ContextRecovery => {
+                        if !emergency
+                            && matches!(error, ProviderError::RequestTooLarge { .. })
+                            && self.recover_request_size()?
+                        {
+                            context = self.load_context()?;
+                            continue;
+                        }
                         if !self.config.compaction.enabled && active_compaction.is_none() {
                             return Err(error.into());
                         }
@@ -457,10 +461,12 @@ impl<'a> AgentLoop<'a> {
                                 bail!("{} during emergency compaction: {error}", error.class());
                             }
                             state.emergency = true;
+                            self.store
+                                .omit_attachments(self.session_id, Omission::Emergency)?;
                             self.renderer.compaction_trigger(
                                 CompactionTrigger::Emergency,
                                 request_context_tokens,
-                                state.pending.before_context_window,
+                                state.before_context_window,
                                 Some(&format!(
                                     "compaction request exceeded provider limit ({})",
                                     error.class()
@@ -474,7 +480,7 @@ impl<'a> AgentLoop<'a> {
                             request_context_tokens,
                             None,
                         )?;
-                        active_compaction = self.active_compaction()?;
+                        active_compaction = self.prepare_compaction()?;
                         context = self.load_context()?;
                         continue;
                     }
@@ -513,6 +519,7 @@ impl<'a> AgentLoop<'a> {
                         if should_advance && self.advance_provider(&error.to_string())? {
                             live_provider_retries = 0;
                             context = self.load_context()?;
+                            check_hard = after_tools;
                             continue;
                         }
                         bail!("provider error: {error}")
@@ -530,11 +537,14 @@ impl<'a> AgentLoop<'a> {
                 };
                 self.store.fail_provider_exchange(
                     self.session_id,
-                    &exchange_id,
-                    error.class(),
-                    error.diagnostic(),
-                    stream_result.native_response.as_ref(),
-                    stream_result.usage.as_ref(),
+                    exchange_id,
+                    ProviderFailure {
+                        class: error.class(),
+                        diagnostic: error.diagnostic(),
+                        request_context_tokens: None,
+                        partial_response: stream_result.native_response.as_ref(),
+                        usage: stream_result.usage.as_ref(),
+                    },
                 )?;
                 return Err(error.into());
             }
@@ -572,7 +582,7 @@ impl<'a> AgentLoop<'a> {
                 self.config.auto_resume && stream_result.finish_reason == FinishReason::Resume;
             let (_message_id, bash_call_ids) = self.store.complete_assistant_exchange_record(
                 self.session_id,
-                &exchange_id,
+                exchange_id,
                 AssistantCompletion {
                     message: &accepted_message,
                     native_response: stream_result.native_response.as_ref(),
@@ -860,15 +870,13 @@ impl<'a> AgentLoop<'a> {
         Ok(())
     }
 
-    fn active_compaction(&self) -> Result<Option<ActiveCompaction>> {
-        let Some(pending) = self.store.pending_compaction(self.session_id)? else {
-            return Ok(None);
-        };
-        let emergency = pending.trigger == CompactionTrigger::Emergency
-            || self
-                .store
-                .pending_compaction_is_emergency(self.session_id, &pending.turn_id)?;
-        Ok(Some(ActiveCompaction { pending, emergency }))
+    fn prepare_compaction(&self) -> Result<Option<PendingCompaction>> {
+        let pending = self.store.pending_compaction(self.session_id)?;
+        if pending.as_ref().is_some_and(|state| state.emergency) {
+            self.store
+                .omit_attachments(self.session_id, Omission::Emergency)?;
+        }
+        Ok(pending)
     }
 
     fn finish_compaction(&mut self, pending: &PendingCompaction) -> Result<()> {
@@ -904,11 +912,22 @@ impl<'a> AgentLoop<'a> {
         Ok(())
     }
 
+    fn recover_request_size(&mut self) -> Result<bool> {
+        let omitted = self
+            .store
+            .omit_attachments(self.session_id, Omission::RequestTooLarge)?;
+        if omitted {
+            self.renderer
+                .notice("[mu] request too large; retrying without earlier attachments")?;
+        }
+        Ok(omitted)
+    }
+
     fn recover_unsupported_input(
         &mut self,
         request: &Request,
         error: &ProviderError,
-        exchange_id: Option<&str>,
+        exchange_id: Option<i64>,
         retries: &mut u32,
     ) -> Result<bool> {
         let ProviderError::UnsupportedInput { code, detail, .. } = error else {
@@ -928,11 +947,13 @@ impl<'a> AgentLoop<'a> {
             ),
             None => detail.clone(),
         };
-        let notice = format!(
-            "[mu: Audio attachments omitted from context. This does not undo any commands already executed.]\n{reason}"
-        );
-        self.store
-            .omit_audio(self.session_id, exchange_id, notice)?;
+        self.store.omit_attachments(
+            self.session_id,
+            Omission::UnsupportedInput {
+                exchange_id,
+                detail: reason,
+            },
+        )?;
         self.renderer.notice(&format!(
             "[mu] audio input unsupported; retrying without audio [{retries}/{limit}]"
         ))?;
@@ -977,14 +998,20 @@ impl<'a> AgentLoop<'a> {
             if !result.mounts.is_empty() {
                 crate::mount::merge(&mut self.store.mounts(self.session_id)?, &result.mounts)?;
             }
-            Ok(result)
+            let media = result
+                .attachments
+                .iter()
+                .map(|a| self.store.hydrate_attachment(a))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((result, media))
         });
-        let (output, attachments, mounts, outcome, exit_code) = match result {
-            Ok(result) => {
+        let (output, staged, attachments, mounts, outcome, exit_code) = match result {
+            Ok((result, media)) => {
                 self.renderer.tool_finished(result.exit_code, elapsed)?;
                 (
                     result.output,
                     result.attachments,
+                    media,
                     result.mounts,
                     "completed",
                     Some(result.exit_code),
@@ -993,11 +1020,18 @@ impl<'a> AgentLoop<'a> {
             Err(error) => {
                 let message = bash::model_failure_output(&error, &self.config.limits);
                 self.renderer.tool_failed(&error.to_string(), elapsed)?;
-                (message, Vec::new(), Default::default(), "error", None)
+                (
+                    message,
+                    Vec::new(),
+                    Vec::new(),
+                    Default::default(),
+                    "error",
+                    None,
+                )
             }
         };
 
-        let (_, attachments) = self.store.persist_bash_result(
+        self.store.persist_bash_result(
             self.session_id,
             BashResultRecord {
                 mounts: &mounts,
@@ -1007,7 +1041,7 @@ impl<'a> AgentLoop<'a> {
                 duration_ms: Some(elapsed.as_millis().min(u64::MAX as u128) as u64),
             },
             &output,
-            &attachments,
+            &staged,
         )?;
         context.push(Message::Tool {
             content: output,
@@ -1561,7 +1595,11 @@ mod tests {
             .unwrap();
         assert_eq!(failure["error_class"], "refusal");
         assert_eq!(failure["usage"]["total_tokens"], 12);
-        assert!(failure["partial_response_json"].is_object());
+        assert!(
+            failure["partial_response_json"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
         assert!(
             !events
                 .iter()
@@ -1624,7 +1662,11 @@ mod tests {
             .find(|event| event["type"] == "provider_failed")
             .unwrap();
         assert_eq!(failed["error_class"], "rate_limit");
-        assert!(failed["partial_response_json"].is_object());
+        assert!(
+            failed["partial_response_json"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
     }
 
     #[tokio::test]
@@ -1676,7 +1718,18 @@ mod tests {
 
     #[tokio::test]
     async fn emergency_compaction_records_the_failed_request_context_size() {
-        let (store, session) = test_turn();
+        let store = Store::open_memory().unwrap();
+        let session = store.create_session_seeded("system").unwrap();
+        let prompt = UserContent::Parts(vec![crate::provider::ContentPart::Attachment {
+            attachment: crate::provider::Attachment {
+                filename: "plot.png".into(),
+                media_type: "image/png".into(),
+                data: [1, 2, 3].into(),
+            },
+        }]);
+        store
+            .start_turn(&session.id, "/tmp", None, &prompt)
+            .unwrap();
         let mut config = test_config();
         config.auto_resume = true;
         let provider = Script::new([
@@ -1701,6 +1754,7 @@ mod tests {
             seen[1].last(),
             Some(Message::User { content }) if content.text() == RESUME_PROMPT
         ));
+        assert!(seen[2].iter().any(|message| matches!(message, Message::User {content} if content.text().contains("Earlier attachments omitted for emergency compaction"))));
         let expected = estimate_messages_tokens(
             &seen[1],
             &config,
@@ -1801,7 +1855,7 @@ mod tests {
             attachment: Attachment {
                 filename: "recording.wav".into(),
                 media_type: "audio/wav".into(),
-                data: vec![1, 2, 3],
+                data: [1, 2, 3].into(),
             },
         }]);
         let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
@@ -1844,7 +1898,7 @@ mod tests {
             }
             let repaired = seen.last().unwrap().to_string();
             assert!(!repaired.contains("input_audio"));
-            assert_eq!(repaired.matches("Audio attachment omitted").count(), batch);
+            assert_eq!(repaired.matches("Audio omitted:").count(), batch);
             assert_eq!(repaired.matches("use an API key instead (1)").count(), 1);
             if batch >= 2 {
                 assert_eq!(
@@ -1861,9 +1915,9 @@ mod tests {
             .filter(|e| e["type"] == "attachments_omitted")
             .collect();
         assert_eq!(omissions.len(), 3);
-        assert!(omissions[0]["exchange_id"].is_string());
+        assert!(omissions[0]["exchange_id"].is_i64());
         assert!(omissions[1].get("exchange_id").is_none());
-        assert!(omissions[2]["exchange_id"].is_string());
+        assert!(omissions[2]["exchange_id"].is_i64());
         assert_eq!(
             events
                 .iter()
@@ -1874,7 +1928,7 @@ mod tests {
         for event in events {
             if event["type"] == "provider_requested" {
                 store
-                    .reconstruct_provider_request(&id, event["exchange_id"].as_str().unwrap())
+                    .reconstruct_provider_request(&id, event["seq"].as_i64().unwrap())
                     .unwrap();
             }
         }
@@ -1882,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_size_emergency_recovery_preserves_input_and_reconstructs_requests() {
-        use crate::provider::{Attachment, ContentPart, ModelApi, ToolAttachment};
+        use crate::provider::{Attachment, ContentPart, ModelApi};
 
         for api in [
             ModelApi::ChatCompletions,
@@ -1901,7 +1955,7 @@ mod tests {
                 let image = Attachment {
                     filename: "plot.png".into(),
                     media_type: "image/png".into(),
-                    data: vec![1, 2, 3],
+                    data: [1, 2, 3].into(),
                 };
                 let prompt = UserContent::Parts(vec![
                     ContentPart::Text {
@@ -1923,40 +1977,35 @@ mod tests {
                         &Message::assistant(
                             None,
                             None,
-                            Some(vec![ToolCall {
-                                id: "images".into(),
-                                arguments:
-                                    r#"{"title":"inspect","risk":"readonly","command":"true"}"#
-                                        .into(),
-                            }]),
+                            Some(["left", "right"].map(|id| ToolCall {
+                                id: id.into(),
+                                arguments: r#"{"title":"inspect","risk":"readonly","command":"true"}"#.into(),
+                            }).into()),
                             None,
                         ),
                     )
                     .unwrap();
-                store
-                    .start_bash_attempt(&session.id, calls[0], false)
-                    .unwrap();
-                store
-                    .persist_bash_result(
-                        &session.id,
-                        BashResultRecord {
-                            mounts: &Default::default(),
-                            bash_call_id: calls[0],
-                            outcome: "completed",
-                            exit_code: Some(0),
-                            duration_ms: Some(1),
-                        },
-                        &"old output".repeat(1000),
-                        &vec![
-                            ToolAttachment {
-                                attachment: image,
-                                detail: crate::provider::ImageDetail::Original,
-                                object_sha256: None,
-                            };
-                            2
-                        ],
-                    )
-                    .unwrap();
+                let staged =
+                    crate::store::PersistedAttachment::save(&store.objects_dir(), &image).unwrap();
+                for &call_id in &calls {
+                    store
+                        .start_bash_attempt(&session.id, call_id, false)
+                        .unwrap();
+                    store
+                        .persist_bash_result(
+                            &session.id,
+                            BashResultRecord {
+                                mounts: &Default::default(),
+                                bash_call_id: call_id,
+                                outcome: "completed",
+                                exit_code: Some(0),
+                                duration_ms: Some(1),
+                            },
+                            &"old output".repeat(1000),
+                            std::slice::from_ref(&staged),
+                        )
+                        .unwrap();
+                }
                 if last_is_user {
                     store
                         .append_message(
@@ -1968,10 +2017,6 @@ mod tests {
                         .start_turn(&session.id, "/tmp", None, &prompt)
                         .unwrap();
                 }
-                let preserved_message = store
-                    .load_context_projection(&session.id)
-                    .unwrap()
-                    .last_input;
                 let initial_events = store.audit_events(&session.id).unwrap().len();
                 let mut config = test_config();
                 config.compaction.enabled = enabled;
@@ -1999,34 +2044,29 @@ mod tests {
                     agent.run_turn().await
                 };
                 assert_eq!(result.is_ok(), failures == 1);
-                let count = if failures == 1 {
-                    3
-                } else if enabled || manual {
-                    2
-                } else {
-                    1
-                };
+                let emergency = failures > 1 && (enabled || manual);
+                let count = if emergency { 3 } else { 2 };
                 assert_eq!(seen.lock().unwrap().len(), count);
-                if enabled || manual {
-                    let emergency = seen.lock().unwrap()[1].to_string();
-                    assert_eq!(emergency.matches("image/png").count(), 2);
-                    assert!(
-                        emergency.contains("Attachment unavailable during emergency compaction")
-                    );
+                let corrected = seen.lock().unwrap()[1].to_string();
+                assert_eq!(corrected.matches("image/png").count(), 2);
+                assert_eq!(
+                    corrected.matches("Image omitted:").count(),
+                    if last_is_user { 4 } else { 2 }
+                );
+                assert_eq!(corrected.matches("Earlier attachments omitted").count(), 1);
+                assert!(corrected.contains("load_media <"));
+                assert!(corrected.contains(&"old output".repeat(1000)));
+                if emergency {
+                    let compact = seen.lock().unwrap()[2].to_string();
+                    assert_eq!(compact.matches("image/png").count(), 2);
                     assert_eq!(
-                        emergency.contains(compaction::EMERGENCY_OUTPUT_UNAVAILABLE),
+                        compact.contains(compaction::EMERGENCY_OUTPUT_UNAVAILABLE),
                         last_is_user
                     );
-                    assert_eq!(
-                        emergency.contains(&"old output".repeat(1000)),
-                        !last_is_user
-                    );
-                    if failures != 1 {
-                        assert!(agent.resume_turn(None).await.is_err());
-                        let requests = seen.lock().unwrap();
-                        assert_eq!(requests.len(), count + 1);
-                        assert_eq!(requests[count], requests[count - 1]);
-                    }
+                    assert!(agent.resume_turn(None).await.is_err());
+                    let requests = seen.lock().unwrap();
+                    assert_eq!(requests.len(), count + 1);
+                    assert_eq!(requests[count], requests[count - 1]);
                 }
                 let audit = store.audit_events(&session.id).unwrap();
                 let requests = audit
@@ -2037,18 +2077,13 @@ mod tests {
                 let seen = seen.lock().unwrap();
                 assert_eq!(requests.len(), seen.len());
                 for (event, native) in requests.iter().zip(seen.iter()) {
-                    let input = &event["request_recipe"]["input"];
-                    if input["compaction_attempt"] == "emergency" {
+                    if let Some(elided) = event["request_recipe"].get("emergency_elided_call_ids") {
                         assert_eq!(
-                            input["emergency_preserved_message"],
-                            serde_json::json!(preserved_message)
-                        );
-                        assert_eq!(
-                            input["emergency_elided_call_ids"],
+                            *elided,
                             if last_is_user {
                                 serde_json::json!(calls)
                             } else {
-                                Value::Null
+                                serde_json::json!([])
                             }
                         );
                     }
@@ -2056,15 +2091,19 @@ mod tests {
                         store
                             .reconstruct_provider_request(
                                 &session.id,
-                                event["exchange_id"].as_str().unwrap()
+                                event["seq"].as_i64().unwrap()
                             )
                             .unwrap(),
                         *native
                     );
                 }
+                assert_eq!(store.context_epoch(&session.id).unwrap(), 0);
                 assert_eq!(
-                    store.context_epoch(&session.id).unwrap(),
-                    u64::from(failures == 1)
+                    audit
+                        .iter()
+                        .filter(|e| e["type"] == "attachments_omitted")
+                        .count(),
+                    1
                 );
             }
         }
@@ -2640,10 +2679,7 @@ mod tests {
                 for (index, event) in requests.iter().enumerate() {
                     let summarizing = !durable_summary && index == 0;
                     let request = store
-                        .reconstruct_provider_request(
-                            &session.id,
-                            event["exchange_id"].as_str().unwrap(),
-                        )
+                        .reconstruct_provider_request(&session.id, event["seq"].as_i64().unwrap())
                         .unwrap();
                     assert_eq!(
                         request["prompt_cache_key"],

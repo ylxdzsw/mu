@@ -14,20 +14,33 @@ mu [turn options] <prompt-file-or-command>
 
 With no positional file or command, Mu reads the complete prompt from stdin.
 `-a|--attach` is repeatable and accepts PNG, JPEG, WebP, GIF, WAV, and MP3
-files up to 20 MiB each. Audio requires a Chat Completions or Responses
-endpoint and a model that supports audio input.
+files. Mu checks the filename extension, format signature, and basic image
+framing, but does not decode or convert the file. Mu imposes no size limit
+on these files, but provider limits still apply. Audio requires a Chat
+Completions or Responses endpoint and a model that supports audio input.
 
 Inside a live Bash tool call, `load_media < FILE` or `producer | load_media`
-attaches one image or recording to the result, with the same formats and size
-limit. A call can attach up to eight items. `--detail auto|low|high|original`
-applies only to images and defaults to `auto`. Convert other formats before
-piping them in, for example `ffmpeg -v error -i clip.m4a -f wav - | load_media`.
+attaches one image or recording to the result. It accepts the same formats as
+`-a`, with a default limit of 2 MiB per item and up to eight items per Bash
+call. Crop, resize, or compress large images and trim long recordings. For
+example, to convert the first ten seconds of a clip to mono WAV:
+
+```sh
+ffmpeg -v error -i clip.m4a -t 10 -ac 1 -ar 16000 -f wav - | load_media
+```
 
 `load_media` success means Mu staged the attachment, not that the model
-received it. If Anthropic Messages or a recognized provider error rejects
-audio, Mu can retry without audio, leaving omission notices in the context.
-Switching back to an audio-capable model does not restore omitted recordings;
-attach them again if needed.
+received it. If the provider rejects the request as too large (HTTP 413), Mu
+can omit attachments already sent in a successful request in this epoch and
+retry before attempting emergency compaction. This works even with automatic
+compaction disabled. New attachments, including all results of a parallel
+Bash batch, are not dropped to fit a size limit. If Anthropic Messages or a
+recognized provider error rejects audio, Mu can retry without the audio.
+Neither retry reruns Bash.
+
+Omission leaves the original bytes in Mu's object store. Switching models
+does not restore omitted media. On a model that supports the format, the
+agent can follow the omission notice to reload an item with `load_media`.
 
 `--automated` leaves the scope's `current-session` pointer untouched and
 suppresses the completion bell. Sessions are still journaled and listed normally.
@@ -355,10 +368,11 @@ Compaction itself is a persisted synthetic agent turn. If it is interrupted,
 that session rejects new prompts and another `mu compact`; use `mu retry` to
 finish the pending epoch transition.
 
-Mu does not migrate session journals. An explicitly selected session, or a
-management command that requires `current-session`, fails when that journal
-uses an unsupported version. A normal unselected turn can ignore an
-incompatible `current-session`, warn, and create a new session; `--continue`
-uses the same fallback because it does not name a specific journal.
+Mu reads only version 5 session journals and does not migrate older ones.
+An explicitly selected session, or a management command that requires
+`current-session`, fails when that journal uses an unsupported version. A
+normal unselected turn can ignore an incompatible `current-session`, warn,
+and create a new session; `--continue` uses the same fallback because it
+does not name a specific journal.
 
 Turn options must not precede a management subcommand.

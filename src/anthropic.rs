@@ -111,7 +111,7 @@ pub(crate) fn build_request_body(
                         "text": content,
                     })];
                     for attachment in attachments {
-                        parts.push(attachment_block(&attachment.attachment)?);
+                        parts.push(attachment_block(attachment)?);
                     }
                     Value::Array(parts)
                 };
@@ -593,9 +593,7 @@ fn finish_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        ImageDetail, ModelApi, ProviderDisposition, ToolAttachment, test_request as request,
-    };
+    use crate::provider::{ModelApi, ProviderDisposition, test_request as request};
     use serde_json::json;
 
     fn request_body(messages: Vec<Message>) -> Result<Value, ProviderError> {
@@ -689,7 +687,7 @@ mod tests {
         let image = Attachment {
             filename: "pixel.png".into(),
             media_type: "image/png".into(),
-            data: vec![1, 2, 3],
+            data: [1, 2, 3].into(),
         };
         let body = request_body(vec![
             system(),
@@ -714,11 +712,7 @@ mod tests {
             ),
             Message::Tool {
                 content: "Viewed image".into(),
-                attachments: vec![ToolAttachment {
-                    attachment: image,
-                    detail: ImageDetail::Original,
-                    object_sha256: None,
-                }],
+                attachments: vec![image],
                 tool_call_id: "toolu_1".into(),
             },
         ])
@@ -729,8 +723,7 @@ mod tests {
         assert_eq!(user_image["source"]["data"], "AQID");
         assert!(user_image.get("detail").is_none());
         let tool_image = &body["messages"][2]["content"][0]["content"][1];
-        assert_eq!(tool_image["type"], "image");
-        assert!(tool_image.get("detail").is_none());
+        assert_eq!(tool_image, user_image);
 
         let error = request_body(vec![
             system(),
@@ -739,7 +732,7 @@ mod tests {
                     attachment: Attachment {
                         filename: "voice.wav".into(),
                         media_type: "audio/wav".into(),
-                        data: vec![0],
+                        data: [0].into(),
                     },
                 }]),
             },

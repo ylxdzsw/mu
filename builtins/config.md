@@ -129,8 +129,8 @@ and retry the request without preserving partial content or adding `Continue`.
 Malformed terminal payloads are protocol failures. Schema-constrained
 resumable responses fail as incomplete rather than automatically continuing.
 Set `compaction.enabled` to `false` to disable automatic soft-threshold,
-hard-threshold, and emergency-overflow compaction. Context-length and request-size
-failures then abort the turn, while explicit `mu compact` remains available.
+hard-threshold, and emergency-overflow compaction. This does not disable
+attachment omission or explicit `mu compact`.
 Automatic threshold compaction requires a model `context_window` and runs only
 when context tokens are strictly greater than the applicable threshold. Manual
 and emergency compaction do not require that metadata. Before a new turn's first
@@ -138,10 +138,9 @@ provider request, `compaction.soft_fraction` sets the graceful threshold to
 `floor(context_window * soft_fraction)`. The submitted prompt is queued while
 Mu generates that out-of-turn checkpoint, then materialized afterward. After
 all concurrent Bash calls finish and before their results are sent back, the
-hard threshold is
-the lower of
-`floor(context_window * hard_fraction)` and
-`context_window.saturating_sub(hard_headroom_tokens)`.
+hard threshold is the lower of `floor(context_window * hard_fraction)` and
+`context_window.saturating_sub(hard_headroom_tokens)`. If the provider changes
+before it accepts the results, Mu checks the new candidate's threshold.
 Both fractions must be greater than zero and at most one.
 
 Compaction asks the active model to summarize the exact current context as a
@@ -150,22 +149,20 @@ system prompt and a session checkpoint. Each successful checkpoint increments
 the session context epoch; provider cache keys have the form
 `<replay-key>:<session-id>:<epoch>`, using the active model's effective replay key
 (configured `replay_key`, or `provider/model` when omitted).
-When automatic compaction is enabled, a context-length
-or request-size error starts emergency compaction. It preserves the latest real
-user prompt or Bash output in full, including all its attachments, and replaces
-all earlier attachments with omission markers and object references. Synthetic
-compaction and resume messages do not count as the latest input. If the protected
-message has no attachments, no earlier attachments are retained. Attachment
-pruning is independent of the token-headroom target; its estimated savings count
-toward that target. If further reduction is needed, Mu replaces oldest Bash
-outputs, except the protected message, until the configured headroom is reached
-or no eligible outputs remain. The journal, stored attachments,
-Bash requests, commands, and stdin remain intact. Either overflow error during
-an emergency attempt is fatal; there is no further attachment-dropping fallback.
-An already-running manual compaction can also upgrade to emergency even when
-automatic compaction is disabled. Compaction
-requests do not add a provider output-token cap; `hard_headroom_tokens` must
-still be greater than zero.
+
+On a request-size error outside emergency mode, Mu first omits images and
+audio already seen in a successful request in this epoch. If anything was
+omitted, Mu retries immediately without rerunning Bash. Omission persists
+across retries and model switches; the original objects remain available.
+
+A context-length error or uncorrected request-size error triggers emergency
+compaction when enabled, or upgrades an ongoing compaction, including a manual
+one. Emergency compaction omits previously seen media and counts only the
+new savings toward `hard_headroom_tokens`. If needed, that request also
+replaces the oldest eligible Bash outputs with placeholders. It protects the
+latest real input and any results containing unseen media. Another overflow
+during emergency compaction is fatal. Compaction requests do not add a provider
+output-token cap; `hard_headroom_tokens` must be greater than zero.
 
 Context accounting uses the latest compatible provider-reported usage and
 estimates only later messages. Compatibility requires the same API and model
@@ -241,6 +238,8 @@ reference](cli.md) for examples.
 effective key. Sharing a key allows signed or opaque reasoning to be sent
 across models and endpoints; use it only for compatible targets. A different
 API or key uses semantic history without modifying the session journal.
+Mu resolves both sides of this comparison from the current configuration,
+so changing the grouping also affects replay of earlier responses.
 
 ## Environment
 

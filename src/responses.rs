@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::provider::{
-    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, ImageDetail, Message,
-    NativeReplay, NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent,
-    StreamEvent, StreamResult, ToolCall, ToolCallDelta, Usage, UserContent, classify_stream_error,
+    AssistantItem, Attachment, ContentPart, FinishReason, HttpProvider, Message, NativeReplay,
+    NativeReplayPayload, ProviderError, ReasoningVisibility, Request, SseEvent, StreamEvent,
+    StreamResult, ToolCall, ToolCallDelta, Usage, UserContent, classify_stream_error,
     validate_completed_tool_arguments,
 };
 
@@ -167,11 +167,7 @@ fn responses_input_items(message: &Message, input: &mut Vec<Value>) {
                     "type": "input_text",
                     "text": content,
                 })];
-                parts.extend(
-                    attachments
-                        .iter()
-                        .map(|a| media_part(&a.attachment, Some(a.detail))),
-                );
+                parts.extend(attachments.iter().map(media_part));
                 Value::Array(parts)
             };
             input.push(serde_json::json!({
@@ -191,22 +187,19 @@ fn responses_user_content(content: &UserContent) -> Value {
                     ContentPart::Text { text } => {
                         serde_json::json!({"type": "input_text", "text": text})
                     }
-                    ContentPart::Attachment { attachment } => media_part(attachment, None),
+                    ContentPart::Attachment { attachment } => media_part(attachment),
                 })
                 .collect(),
         ),
     }
 }
 
-fn media_part(attachment: &Attachment, detail: Option<ImageDetail>) -> Value {
+fn media_part(attachment: &Attachment) -> Value {
     if attachment.is_audio() {
-        return serde_json::json!({"type": "input_audio", "audio_url": attachment.data_url()});
+        serde_json::json!({"type": "input_audio", "audio_url": attachment.data_url()})
+    } else {
+        serde_json::json!({"type": "input_image", "image_url": attachment.data_url()})
     }
-    let mut image = serde_json::json!({"type": "input_image", "image_url": attachment.data_url()});
-    if let Some(detail) = detail {
-        image["detail"] = Value::String(detail.to_string());
-    }
-    image
 }
 
 #[derive(Default)]
