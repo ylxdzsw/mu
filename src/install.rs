@@ -12,10 +12,6 @@ use anyhow::{Context, Result};
 #[cfg(feature = "portable")]
 const BUILTINS: &[(&str, &str)] = &[
     (
-        "agent-browser.md",
-        include_str!("../builtins/agent-browser.md"),
-    ),
-    (
         "background-task.md",
         include_str!("../builtins/background-task.md"),
     ),
