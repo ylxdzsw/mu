@@ -143,7 +143,7 @@ impl<'a> AgentLoop<'a> {
 
     fn show_prompt(&mut self, id: i64) -> Result<()> {
         if self.renderer.output_format() == OutputFormat::Jsonl {
-            let (text, cwd, internal) = self.store.turn_prompt(self.session_id, id)?;
+            let prompt = self.store.turn_prompt(self.session_id, id)?;
             let model = self.model.active_model();
             let name = if self.model.is_floating() {
                 format!("{}/{}", model.provider_id, model.canonical)
@@ -151,7 +151,7 @@ impl<'a> AgentLoop<'a> {
                 model.canonical.clone()
             };
             self.renderer
-                .transcript_prompt(Some(&name), None, &cwd, &text, internal)?;
+                .transcript_prompt(Some(&name), None, &prompt)?;
         }
         Ok(())
     }
@@ -1035,7 +1035,11 @@ impl<'a> AgentLoop<'a> {
         });
         let (output, staged, attachments, mounts, outcome, exit_code) = match result {
             Ok((result, media)) => {
-                self.renderer.tool_finished(result.exit_code, elapsed)?;
+                self.renderer.tool_finished(
+                    result.exit_code,
+                    Some(elapsed),
+                    &result.attachments,
+                )?;
                 (
                     result.output,
                     result.attachments,
@@ -1647,7 +1651,7 @@ mod tests {
         assert_eq!(stdout.events().len(), 2);
         header.finish(&mut renderer, &args)?;
         renderer.bash_output("\x1b[31mhello\n\0")?;
-        renderer.tool_finished(7, Duration::from_millis(12))?;
+        renderer.tool_finished(7, Some(Duration::from_millis(12)), &[])?;
         assert_eq!(
             &stdout.events()[2..],
             &[
@@ -1689,17 +1693,34 @@ mod tests {
 
     #[tokio::test]
     async fn jsonl_live_and_replay_share_accepted_events() -> Result<()> {
+        use crate::provider::{Attachment, ContentPart};
+        use crate::store::{sha256_hex, stage_bash_attachment};
+
         let store = Store::open_memory()?;
         let session = store.create_session_seeded("system")?;
         let config = test_config();
+        let image = Attachment {
+            filename: "plot.png".into(),
+            media_type: "image/png".into(),
+            data: [1, 2, 3].into(),
+        };
+        let audio = Attachment {
+            filename: "audio.wav".into(),
+            media_type: "audio/wav".into(),
+            data: [4, 5].into(),
+        };
+        let parts = [image.clone(), audio.clone(), image]
+            .map(|attachment| ContentPart::Attachment { attachment });
         store.queue_prompt(
             &session.id,
             "/tmp",
             None,
-            &"work".into(),
+            &crate::build_prompt_content("work", parts.into()),
             "test/fake-model",
             config.trap,
         )?;
+        let (manifest, objects) = store.attachment_paths(&session.id)?;
+        stage_bash_attachment(&manifest, &objects, 1, &audio)?;
         let args = json!({"title":"Echo","risk":"readonly","command":"cat; exit 7","stdin":"first\nsecond"});
         let mut call = tools(&[("call", args.clone())]);
         call.usage = usage(10, 4);
@@ -1719,11 +1740,24 @@ mod tests {
             |_| None,
         )?;
         let events = replay.events();
+        let image = json!({
+            "filename": "plot.png", "media_type": "image/png", "bytes": 3,
+            "object": sha256_hex([1, 2, 3]),
+        });
+        let audio = json!({
+            "filename": "audio.wav", "media_type": "audio/wav", "bytes": 2,
+            "object": sha256_hex([4, 5]),
+        });
         assert_eq!(events[0]["user"]["text"], "work");
+        assert_eq!(
+            events[0]["user"]["attachments"],
+            json!([image, audio, image])
+        );
         assert_eq!(events[1]["response"]["finish"], "tool_calls");
         assert_eq!(events[2]["bash"], args);
         assert_eq!(events[3]["output"], "first\nsecond");
         assert_eq!(events[4]["exit"]["code"], 7);
+        assert_eq!(events[4]["exit"]["attachments"], json!([audio]));
         assert_eq!(events[5]["assistant"], "done");
         assert_eq!(events[6]["response"]["finish"], "stop");
         assert_eq!(events[7]["done"]["status"], "success");

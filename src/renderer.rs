@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::OutputFormat;
 use crate::provider::{ReasoningVisibility, Usage};
-use crate::store::CompactionTrigger;
+use crate::store::{CompactionTrigger, PersistedAttachment, TranscriptPrompt};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -274,15 +274,20 @@ impl Renderer {
         &mut self,
         model: Option<&str>,
         context_percent: Option<(f64, bool)>,
-        cwd: &str,
-        text: &str,
-        internal: bool,
+        prompt: &TranscriptPrompt,
     ) -> io::Result<()> {
+        let TranscriptPrompt {
+            text,
+            attachments,
+            cwd,
+            internal,
+        } = prompt;
         if self.format == OutputFormat::Jsonl {
             return self.jsonl_fields(
                 "user",
                 json!({
                     "text": text, "cwd": cwd, "model": model, "internal": internal,
+                    "attachments": (!attachments.is_empty()).then_some(attachments),
                     "context_percent": context_percent.map(|(pct, _)| pct),
                     "context_estimated": context_percent.map(|(_, estimated)| estimated),
                 }),
@@ -855,11 +860,19 @@ impl Renderer {
         }
     }
 
-    pub fn tool_finished(&mut self, exit_code: i32, elapsed: Duration) -> io::Result<()> {
+    pub fn tool_finished(
+        &mut self,
+        exit_code: i32,
+        elapsed: Option<Duration>,
+        attachments: &[PersistedAttachment],
+    ) -> io::Result<()> {
         if self.format == OutputFormat::Jsonl {
-            return self.jsonl(
+            return self.jsonl_fields(
                 "exit",
-                json!({"code": exit_code, "elapsed_ms": elapsed.as_millis()}),
+                json!({
+                    "code": exit_code, "elapsed_ms": elapsed.map(|d| d.as_millis()),
+                    "attachments": (!attachments.is_empty()).then_some(attachments),
+                }),
             );
         }
         if self.format == OutputFormat::Final {
@@ -869,7 +882,7 @@ impl Renderer {
             return self.commit_concise_tool(&format!("exit {exit_code}"));
         }
         self.finalize_bash_preview()?;
-        let text = format_tool(exit_code, elapsed, self.styled);
+        let text = format_tool(exit_code, elapsed.unwrap_or_default(), self.styled);
         self.ensure_line_start()?;
         self.write_stdout_committed(&terminal_trim_committed_text(&text))
     }
@@ -3976,7 +3989,9 @@ mod tests {
                 .unwrap();
             renderer.tool_start().unwrap();
             renderer.bash_output(&command_output).unwrap();
-            renderer.tool_finished(0, Duration::from_millis(5)).unwrap();
+            renderer
+                .tool_finished(0, Some(Duration::from_millis(5)), &[])
+                .unwrap();
             let expected = format!(
                 "# Run script\n$ {risk}printf one\nprintf two\n< alpha\nbeta\n{command_output}✓ exit 0 · 5ms\n"
             );

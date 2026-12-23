@@ -93,11 +93,9 @@ pub struct SessionListing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEvent {
     User {
-        text: String,
-        cwd: String,
+        prompt: TranscriptPrompt,
         model: Option<String>,
         context: Option<TranscriptContext>,
-        internal: bool,
     },
     Assistant {
         turn_state: String,
@@ -123,6 +121,14 @@ pub enum TranscriptEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptPrompt {
+    pub text: String,
+    pub attachments: Vec<PersistedAttachment>,
+    pub cwd: String,
+    pub internal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptContext {
     pub tokens: u64,
     pub estimated: bool,
@@ -142,6 +148,7 @@ pub enum TranscriptAssistantItem {
 pub struct TranscriptBashResult {
     pub outcome: String,
     pub output: String,
+    pub attachments: Vec<PersistedAttachment>,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
 }
@@ -310,7 +317,7 @@ impl RequestRecipe {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 struct ObjectRef {
     sha256: String,
@@ -607,7 +614,7 @@ enum PersistedContentPart {
     Attachment(PersistedAttachment),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedAttachment {
     object: ObjectRef,
     filename: String,
@@ -1426,6 +1433,7 @@ impl Store {
                     call_id,
                     outcome,
                     output,
+                    attachments,
                     exit_code,
                     duration_ms,
                     ..
@@ -1435,6 +1443,7 @@ impl Store {
                         TranscriptBashResult {
                             outcome: outcome.clone(),
                             output: output.clone(),
+                            attachments: attachments.clone(),
                             exit_code: *exit_code,
                             duration_ms: *duration_ms,
                         },
@@ -1448,6 +1457,7 @@ impl Store {
                         TranscriptBashResult {
                             outcome: "not_attempted".into(),
                             output: output.clone(),
+                            attachments: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
                         },
@@ -1506,14 +1516,12 @@ impl Store {
                         None
                     };
                     events.push(TranscriptEvent::User {
-                        text: user_text(turn.prompt),
-                        cwd: turn.cwd.to_string(),
+                        prompt: turn.transcript_prompt(),
                         model: turn_models
                             .get(&line.seq)
                             .map(|origin| origin.resolved_model())
                             .or_else(|| remembered_model.cloned()),
                         context,
-                        internal: turn.compaction.is_some(),
                     });
                     seen_turn = true;
                 }
@@ -1740,17 +1748,13 @@ impl Store {
             .context("session has no pending turn policy")
     }
 
-    pub fn turn_prompt(&self, session_id: &str, turn_id: i64) -> Result<(String, String, bool)> {
+    pub fn turn_prompt(&self, session_id: &str, turn_id: i64) -> Result<TranscriptPrompt> {
         let journal = self.load(session_id)?;
         let turn = journal
             .event(turn_id)
             .and_then(|event| project_turn(event, &journal))
             .context("missing turn prompt")?;
-        Ok((
-            user_text(turn.prompt),
-            turn.cwd.to_owned(),
-            turn.compaction.is_some(),
-        ))
+        Ok(turn.transcript_prompt())
     }
 
     pub fn materialize_queued_prompt(&self, session_id: &str) -> Result<Option<i64>> {
@@ -3459,6 +3463,27 @@ struct TurnProjection<'a> {
     compaction: Option<CompactionProjection>,
 }
 
+impl TurnProjection<'_> {
+    fn transcript_prompt(&self) -> TranscriptPrompt {
+        let attachments = match self.prompt {
+            PersistedUserContent::Text(_) => Vec::new(),
+            PersistedUserContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    PersistedContentPart::Attachment(item) => Some(item.clone()),
+                    PersistedContentPart::Text { .. } => None,
+                })
+                .collect(),
+        };
+        TranscriptPrompt {
+            text: user_text(self.prompt),
+            attachments,
+            cwd: self.cwd.to_owned(),
+            internal: self.compaction.is_some(),
+        }
+    }
+}
+
 fn queued_prompt(journal: &Journal) -> Option<&EventLine> {
     for line in journal.events.iter().rev() {
         match line.event {
@@ -4654,11 +4679,14 @@ mod tests {
             store.transcript_events(&session.id).unwrap(),
             vec![
                 TranscriptEvent::User {
-                    text: "Run it".into(),
-                    cwd: "/tmp".into(),
+                    prompt: TranscriptPrompt {
+                        text: "Run it".into(),
+                        attachments: Vec::new(),
+                        cwd: "/tmp".into(),
+                        internal: false,
+                    },
                     model: Some("test/model".into()),
                     context: None,
-                    internal: false,
                 },
                 TranscriptEvent::Assistant {
                     turn_state: "continue".into(),
@@ -4672,6 +4700,7 @@ mod tests {
                             result: Some(TranscriptBashResult {
                                 outcome: "completed".into(),
                                 output: "ok".into(),
+                                attachments: Vec::new(),
                                 exit_code: Some(0),
                                 duration_ms: Some(7),
                             }),

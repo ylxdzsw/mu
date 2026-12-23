@@ -185,6 +185,12 @@ Example live stream (optional accounting fields omitted):
   are presented in order, even when executed concurrently. Later calls and
   replay may skip both previews. Combined, redacted `output` is followed by
   `exit` (including nonzero codes) or `failure` (error or unavailable result).
+- `user`, `exit`, and `failure` include `attachments` when the prompt or Bash
+  result contains media. Each entry has `filename`, `media_type`, `bytes`
+  (byte count), and `object` (the full lowercase SHA-256 hash). Read the
+  original bytes from `<scope>/objects/<object>`; they are not embedded in
+  JSONL. The array preserves order and duplicates, even if a later provider
+  request omits the media.
 - `trap` replaces any preview with the complete blocked arguments, effective
   cwd, trap level and number of later pending calls. The call did not start.
 - `notice`, `retry`, and `compaction` (`started` or `applied`) report progress.

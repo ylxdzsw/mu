@@ -473,17 +473,13 @@ fn replay_bash(
         }
         return Ok(());
     };
-    let elapsed = Duration::from_millis(result.duration_ms.unwrap_or_default());
+    let elapsed = result.duration_ms.map(Duration::from_millis);
     if result.outcome == "completed" {
         let code = result
             .exit_code
             .context("completed Bash result has no exit code")?;
         renderer.bash_output(&bash_output_for_transcript(&result.output, code))?;
-        if result.duration_ms.is_none() && renderer.output_format() == OutputFormat::Jsonl {
-            renderer.jsonl("exit", json!({"code": code}))?;
-        } else {
-            renderer.tool_finished(code, elapsed)?;
-        }
+        renderer.tool_finished(code, elapsed, &result.attachments)?;
     } else if renderer.output_format() == OutputFormat::Jsonl {
         let message = result
             .output
@@ -497,6 +493,7 @@ fn replay_bash(
             "failure",
             json!({
                 "message": message, "outcome": result.outcome, "elapsed_ms": result.duration_ms,
+                "attachments": (!result.attachments.is_empty()).then_some(&result.attachments),
             }),
         )?;
     } else {
@@ -505,7 +502,7 @@ fn replay_bash(
                 .output
                 .strip_prefix("error: ")
                 .unwrap_or(&result.outcome),
-            elapsed,
+            elapsed.unwrap_or_default(),
         )?;
     }
     Ok(())
@@ -521,16 +518,14 @@ fn replay_transcript(
     for event in events {
         match event {
             store::TranscriptEvent::User {
-                text,
-                cwd,
+                prompt,
                 model,
                 context,
-                internal,
             } => {
-                if output == OutputFormat::Final && *internal {
+                if output == OutputFormat::Final && prompt.internal {
                     continue;
                 }
-                if !internal {
+                if !prompt.internal {
                     turn_usage = None;
                 }
                 let context_percent = context.as_ref().and_then(|context| {
@@ -543,13 +538,7 @@ fn replay_transcript(
                             )
                         })
                 });
-                renderer.transcript_prompt(
-                    model.as_deref(),
-                    context_percent,
-                    cwd,
-                    text,
-                    *internal,
-                )?;
+                renderer.transcript_prompt(model.as_deref(), context_percent, prompt)?;
             }
             store::TranscriptEvent::Assistant {
                 turn_state,
@@ -1813,14 +1802,17 @@ mod tests {
     fn final_transcript_keeps_only_completed_assistant_text() {
         let events = vec![
             store::TranscriptEvent::User {
-                text: "Question".into(),
-                cwd: "/work".into(),
+                prompt: store::TranscriptPrompt {
+                    text: "Question".into(),
+                    attachments: Vec::new(),
+                    cwd: "/work".into(),
+                    internal: false,
+                },
                 model: Some("test/model".into()),
                 context: Some(store::TranscriptContext {
                     tokens: 42,
                     estimated: true,
                 }),
-                internal: false,
             },
             store::TranscriptEvent::Assistant {
                 turn_state: "continue".into(),
@@ -1855,11 +1847,14 @@ mod tests {
     fn detailed_transcripts_replay_bash_output_without_model_exit_marker() {
         let events = vec![
             store::TranscriptEvent::User {
-                text: "Question".into(),
-                cwd: "/work".into(),
+                prompt: store::TranscriptPrompt {
+                    text: "Question".into(),
+                    attachments: Vec::new(),
+                    cwd: "/work".into(),
+                    internal: false,
+                },
                 model: Some("test/model".into()),
                 context: None,
-                internal: false,
             },
             store::TranscriptEvent::Assistant {
                 turn_state: "continue".into(),
@@ -1874,6 +1869,7 @@ mod tests {
                             outcome: "completed".into(),
                             output: "line1\nline2\nline3\nline4\nline5\nline6\n\n[exit code: 0]"
                                 .into(),
+                            attachments: Vec::new(),
                             exit_code: Some(0),
                             duration_ms: Some(5),
                         }),
