@@ -356,9 +356,9 @@ impl ModelApi {
     // Bump when the wire format or tool schema changes so old token counts aren't reused.
     pub fn request_format(self) -> &'static str {
         match self {
-            Self::ChatCompletions => "openai.chat_completions.v5",
-            Self::Responses => "openai.responses.v4",
-            Self::AnthropicMessages => "anthropic.messages.v3",
+            Self::ChatCompletions => "openai.chat_completions.v6",
+            Self::Responses => "openai.responses.v5",
+            Self::AnthropicMessages => "anthropic.messages.v4",
         }
     }
 }
@@ -435,6 +435,38 @@ pub(crate) enum SseEvent {
     Tick,
 }
 
+// Keep canonical JSON sorted for request verification. Only the tool schema on
+// the wire hints that the model should generate preview metadata first.
+struct WireJson<'a>(&'a str, &'a Value);
+
+impl Serialize for WireJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.0, self.1) {
+            ("tools", Value::Array(tools)) => {
+                serializer.collect_seq(tools.iter().map(|tool| WireJson("tool", tool)))
+            }
+            (
+                "request" | "tool" | "function" | "parameters" | "input_schema",
+                Value::Object(fields),
+            ) => serializer.collect_map(
+                fields
+                    .iter()
+                    .map(|(key, value)| (key, WireJson(key, value))),
+            ),
+            ("properties", Value::Object(fields)) => {
+                let mut properties: Vec<_> = fields.iter().collect();
+                properties.sort_by_key(|(name, _)| match name.as_str() {
+                    "title" => 0,
+                    "risk" => 1,
+                    _ => 2,
+                });
+                serializer.collect_map(properties)
+            }
+            (_, value) => value.serialize(serializer),
+        }
+    }
+}
+
 impl HttpProvider {
     pub fn new(endpoint: String, api_key: Option<String>) -> anyhow::Result<Self> {
         let parsed = parse_endpoint(&endpoint)?;
@@ -505,7 +537,10 @@ impl HttpProvider {
     }
 
     fn post_request(&self, body: &Value) -> reqwest::RequestBuilder {
-        let mut request = self.client.post(&self.request_url).json(body);
+        let mut request = self
+            .client
+            .post(&self.request_url)
+            .json(&WireJson("request", body));
         if let Some(key) = &self.api_key {
             request = match self.api {
                 ModelApi::AnthropicMessages => request.header("x-api-key", key),
@@ -1767,6 +1802,33 @@ mod tests {
             filename: "pixel.png".into(),
             media_type: "image/png".into(),
             data: [1, 2, 3].into(),
+        }
+    }
+
+    #[test]
+    fn wire_schema_puts_title_and_risk_first() {
+        let request = test_request(
+            None,
+            vec![Message::System {
+                content: "system".into(),
+            }],
+        );
+        let properties = &crate::bash::parameters_schema()["properties"];
+        let prefix = format!(
+            r#""properties":{{"title":{},"risk":{},"#,
+            properties["title"], properties["risk"]
+        );
+        for path in ["chat/completions", "responses", "messages"] {
+            let provider =
+                HttpProvider::new(format!("https://example.test/v1/{path}"), None).unwrap();
+            let body = request.json(provider.api).unwrap();
+            let http = provider.post_request(&body).build().unwrap();
+            let bytes = http.body().unwrap().as_bytes().unwrap();
+            assert!(
+                std::str::from_utf8(bytes).unwrap().contains(&prefix),
+                "{path}"
+            );
+            assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), body);
         }
     }
 
