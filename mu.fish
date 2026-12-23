@@ -593,7 +593,7 @@ function _mu_fish_resolve_load --argument-names requested_session
         printf '%s\n' 'mu mu.fish: status returned an invalid session id' >&2
         return 1
     end
-    contains -- "$output" final concise detail full; or begin
+    contains -- "$output" final concise detail full jsonl; or begin
         printf '%s\n' 'mu mu.fish: status returned an invalid output density' >&2
         return 1
     end

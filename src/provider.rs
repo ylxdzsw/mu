@@ -770,7 +770,7 @@ pub(crate) fn validate_completed_tool_arguments(arguments: &str) -> Result<Strin
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub cache_read_input_tokens: u64,

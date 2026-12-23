@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 mod agent;
 mod anthropic;
@@ -122,6 +123,7 @@ pub enum OutputFormat {
     #[default]
     Detail,
     Full,
+    Jsonl,
 }
 
 #[derive(Subcommand, Debug)]
@@ -452,12 +454,70 @@ fn bash_output_for_transcript(output: &str, exit_code: i32) -> Cow<'_, str> {
     Cow::Owned(format!("{preview}{note}"))
 }
 
+fn replay_bash(
+    renderer: &mut Renderer,
+    arguments: &str,
+    result: Option<&store::TranscriptBashResult>,
+) -> Result<()> {
+    let args = serde_json::from_str(arguments).context("parsing persisted Bash arguments")?;
+    renderer.bash_header_full(&args)?;
+    renderer.tool_start()?;
+    let Some(result) = result else {
+        if renderer.output_format() == OutputFormat::Jsonl {
+            renderer.jsonl(
+                "failure",
+                json!({"message": "incomplete", "outcome": "incomplete"}),
+            )?;
+        } else {
+            renderer.tool_failed("incomplete", Duration::ZERO)?;
+        }
+        return Ok(());
+    };
+    let elapsed = Duration::from_millis(result.duration_ms.unwrap_or_default());
+    if result.outcome == "completed" {
+        let code = result
+            .exit_code
+            .context("completed Bash result has no exit code")?;
+        renderer.bash_output(&bash_output_for_transcript(&result.output, code))?;
+        if result.duration_ms.is_none() && renderer.output_format() == OutputFormat::Jsonl {
+            renderer.jsonl("exit", json!({"code": code}))?;
+        } else {
+            renderer.tool_finished(code, elapsed)?;
+        }
+    } else if renderer.output_format() == OutputFormat::Jsonl {
+        let message = result
+            .output
+            .strip_prefix("error: ")
+            .unwrap_or(&result.output);
+        let (message, partial) = message
+            .split_once("\npartial output:\n")
+            .unwrap_or((message, ""));
+        renderer.bash_output(partial)?;
+        renderer.jsonl_fields(
+            "failure",
+            json!({
+                "message": message, "outcome": result.outcome, "elapsed_ms": result.duration_ms,
+            }),
+        )?;
+    } else {
+        renderer.tool_failed(
+            result
+                .output
+                .strip_prefix("error: ")
+                .unwrap_or(&result.outcome),
+            elapsed,
+        )?;
+    }
+    Ok(())
+}
+
 fn replay_transcript(
     renderer: &mut Renderer,
     events: &[store::TranscriptEvent],
     output: OutputFormat,
     context_window: impl Fn(&str) -> Option<u64>,
 ) -> Result<()> {
+    let mut turn_usage = None;
     for event in events {
         match event {
             store::TranscriptEvent::User {
@@ -470,6 +530,9 @@ fn replay_transcript(
                 if output == OutputFormat::Final && *internal {
                     continue;
                 }
+                if !internal {
+                    turn_usage = None;
+                }
                 let context_percent = context.as_ref().and_then(|context| {
                     context_window(model.as_deref()?)
                         .filter(|window| *window > 0)
@@ -480,10 +543,17 @@ fn replay_transcript(
                             )
                         })
                 });
-                renderer.transcript_prompt(model.as_deref(), context_percent, cwd, text)?;
+                renderer.transcript_prompt(
+                    model.as_deref(),
+                    context_percent,
+                    cwd,
+                    text,
+                    *internal,
+                )?;
             }
             store::TranscriptEvent::Assistant {
                 turn_state,
+                usage,
                 items,
                 internal,
             } => {
@@ -505,7 +575,8 @@ fn replay_transcript(
                 for item in items {
                     match item {
                         store::TranscriptAssistantItem::Reasoning(Some(reasoning))
-                            if output == OutputFormat::Full && !reasoning.is_empty() =>
+                            if matches!(output, OutputFormat::Full | OutputFormat::Jsonl)
+                                && !reasoning.is_empty() =>
                         {
                             renderer
                                 .reasoning_start(provider::ReasoningVisibility::StreamedTrace)?;
@@ -516,38 +587,32 @@ fn replay_transcript(
                             renderer.assistant_text(text)?;
                             renderer.assistant_end()?;
                         }
-                        store::TranscriptAssistantItem::BashCall { arguments, result } => {
-                            let args: serde_json::Value = serde_json::from_str(arguments)
-                                .context("parsing persisted Bash arguments")?;
-                            renderer.bash_header_full(&args)?;
-                            renderer.tool_start()?;
-                            match result {
-                                Some(result) if result.outcome == "completed" => {
-                                    let exit_code = result
-                                        .exit_code
-                                        .context("completed Bash result has no exit code")?;
-                                    renderer.bash_output(&bash_output_for_transcript(
-                                        &result.output,
-                                        exit_code,
-                                    ))?;
-                                    renderer.tool_finished(
-                                        exit_code,
-                                        Duration::from_millis(
-                                            result.duration_ms.unwrap_or_default(),
-                                        ),
-                                    )?;
-                                }
-                                Some(result) => renderer.tool_failed(
-                                    result
-                                        .output
-                                        .strip_prefix("error: ")
-                                        .unwrap_or(&result.outcome),
-                                    Duration::from_millis(result.duration_ms.unwrap_or_default()),
-                                )?,
-                                None => renderer.tool_failed("incomplete", Duration::ZERO)?,
-                            }
+                        store::TranscriptAssistantItem::BashCall { arguments, result }
+                            if output != OutputFormat::Jsonl =>
+                        {
+                            replay_bash(renderer, arguments, result.as_ref())?;
                         }
                         _ => {}
+                    }
+                }
+                if output == OutputFormat::Jsonl {
+                    // Live calls appear only after all streamed content has been accepted.
+                    renderer.response(Some(match turn_state.as_str() {
+                        "continue" => "tool_calls",
+                        "resume" => "resume",
+                        _ => "stop",
+                    }))?;
+                    for item in items {
+                        if let store::TranscriptAssistantItem::BashCall { arguments, result } = item
+                        {
+                            replay_bash(renderer, arguments, result.as_ref())?;
+                        }
+                    }
+                    if let Some(usage) = usage {
+                        agent::merge_usage(turn_usage.get_or_insert_default(), usage);
+                    }
+                    if !internal && turn_state == "complete" {
+                        renderer.jsonl_success(turn_usage.take().as_ref(), None, None)?;
                     }
                 }
             }
@@ -677,7 +742,8 @@ async fn run() -> Result<()> {
                     .context_window
             };
             let stdout = io::stdout();
-            if stdout.is_terminal()
+            if output != OutputFormat::Jsonl
+                && stdout.is_terminal()
                 && events
                     .iter()
                     .any(|event| matches!(event, store::TranscriptEvent::User { .. }))
@@ -804,7 +870,10 @@ async fn run() -> Result<()> {
 
             // Nothing to resume on a session whose last turn already finished.
             if store.is_session_clean(&session.id)? {
-                if output != OutputFormat::Final {
+                if output == OutputFormat::Jsonl {
+                    Renderer::with_format(output)
+                        .notice("session is already complete; nothing to retry")?;
+                } else if output != OutputFormat::Final {
                     println!("session is already complete; nothing to retry");
                 }
                 return Ok(());
@@ -1329,7 +1398,12 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
                     renderer.soft_interrupt_complete(pending)?;
                     return Ok(());
                 }
-                agent::TurnStop::Trapped(_) => return Err(TrappedExit.into()),
+                agent::TurnStop::Trapped(pending) => {
+                    if output == OutputFormat::Jsonl {
+                        renderer.jsonl("done", json!({"status": "trapped", "pending": pending}))?;
+                    }
+                    return Err(TrappedExit.into());
+                }
                 agent::TurnStop::Complete => {}
             }
             let ctx_pct = r.context_window.map(|cw| {
@@ -1340,6 +1414,8 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
             });
             if output == OutputFormat::Final {
                 write_final_stdout(r.final_assistant.as_deref())?;
+            } else if output == OutputFormat::Jsonl {
+                renderer.jsonl_success(Some(&r.usage), ctx_pct, Some(turn_started.elapsed()))?;
             } else {
                 let turn_elapsed = turn_started.elapsed();
                 renderer.turn_summary(
@@ -1358,7 +1434,18 @@ async fn run_turn(args: RunTurnArgs<'_>) -> Result<()> {
             // A resumable completion is deliberately persisted but remains
             // unclean; other failures may leave an interrupted request or Bash
             // claim for the next turn or `mu retry` to normalize.
-            if output != OutputFormat::Final {
+            if output == OutputFormat::Jsonl {
+                renderer.cancel_live_state()?;
+                let status = if bash::cancellation_requested() {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                renderer.jsonl(
+                    "done",
+                    json!({"status": status, "message": error.to_string()}),
+                )?;
+            } else if output != OutputFormat::Final {
                 if let Some(exhausted) = error.downcast_ref::<agent::AutoResumeExhausted>() {
                     renderer.turn_auto_resume_exhausted(exhausted.limit as u64)?;
                 } else {
@@ -1737,11 +1824,13 @@ mod tests {
             },
             store::TranscriptEvent::Assistant {
                 turn_state: "continue".into(),
+                usage: None,
                 items: vec![store::TranscriptAssistantItem::Text("Intermediate".into())],
                 internal: false,
             },
             store::TranscriptEvent::Assistant {
                 turn_state: "complete".into(),
+                usage: None,
                 items: vec![
                     store::TranscriptAssistantItem::Text("Final ".into()),
                     store::TranscriptAssistantItem::Reasoning(None),
@@ -1774,6 +1863,7 @@ mod tests {
             },
             store::TranscriptEvent::Assistant {
                 turn_state: "continue".into(),
+                usage: None,
                 items: vec![
                     store::TranscriptAssistantItem::Reasoning(Some("Private trace".into())),
                     store::TranscriptAssistantItem::Text("Running **now**.".into()),

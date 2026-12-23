@@ -101,6 +101,7 @@ pub enum TranscriptEvent {
     },
     Assistant {
         turn_state: String,
+        usage: Option<Usage>,
         items: Vec<TranscriptAssistantItem>,
         internal: bool,
     },
@@ -1532,6 +1533,7 @@ impl Store {
                 }
                 Event::ProviderCompleted {
                     exchange_id,
+                    usage,
                     projection:
                         Projection {
                             resumable, items, ..
@@ -1543,6 +1545,7 @@ impl Store {
                     };
                     events.push(TranscriptEvent::Assistant {
                         turn_state: assistant_turn_state(*resumable, items).into(),
+                        usage: usage.clone(),
                         items: items
                             .iter()
                             .map(|item| match item {
@@ -1735,6 +1738,19 @@ impl Store {
         queued
             .or(active)
             .context("session has no pending turn policy")
+    }
+
+    pub fn turn_prompt(&self, session_id: &str, turn_id: i64) -> Result<(String, String, bool)> {
+        let journal = self.load(session_id)?;
+        let turn = journal
+            .event(turn_id)
+            .and_then(|event| project_turn(event, &journal))
+            .context("missing turn prompt")?;
+        Ok((
+            user_text(turn.prompt),
+            turn.cwd.to_owned(),
+            turn.compaction.is_some(),
+        ))
     }
 
     pub fn materialize_queued_prompt(&self, session_id: &str) -> Result<Option<i64>> {
@@ -4646,6 +4662,7 @@ mod tests {
                 },
                 TranscriptEvent::Assistant {
                     turn_state: "continue".into(),
+                    usage: None,
                     items: vec![
                         TranscriptAssistantItem::Reasoning(Some("Inspect first.".into())),
                         TranscriptAssistantItem::Text("I will run it.".into()),

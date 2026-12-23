@@ -755,7 +755,7 @@ _mu_zsh_resolve_load() {
     return 1
   fi
   case "$output" in
-    final|concise|detail|full) ;;
+    final|concise|detail|full|jsonl) ;;
     *)
       print -u2 -- "mu mu.zsh: status returned an invalid output density"
       return 1

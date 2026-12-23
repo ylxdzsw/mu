@@ -71,7 +71,7 @@ Complete shape, with bundled defaults and an illustrative provider/model block:
 
 ```jsonc
 {
-  "output": "concise",            // final | concise | detail | full
+  "output": "concise",            // final | concise | detail | full | jsonl
   "trap": "destructive",          // off | destructive | reversible | all
   "auto_resume": false,           // continue completed responses with no answer or tool calls
   "soft_interrupt": true,         // Ctrl+\\ finishes active work, leaves pending calls, then stops

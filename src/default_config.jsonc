@@ -1,5 +1,5 @@
 {
-  // Output detail: final, concise, detail, or full.
+  // Output format: final, concise, detail, full, or jsonl.
   "output": "concise",
   // Bash trap level: off, destructive, reversible, or all.
   "trap": "destructive",

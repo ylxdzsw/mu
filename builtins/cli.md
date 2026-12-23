@@ -9,7 +9,7 @@ prints the installed version.
 
 ```text
 mu [-s <session-id> | -c] [-m <model>] [-a <file> ...]
-   [-o final|concise|detail|full] [--no-context] [--automated]
+   [-o final|concise|detail|full|jsonl] [--no-context] [--automated]
 mu [turn options] <prompt-file-or-command>
 ```
 
@@ -103,6 +103,7 @@ An explicit `-o|--output` overrides `config.jsonc`:
 - `concise`: assistant text plus compact tool activity.
 - `detail`: the normal human transcript.
 - `full`: complete reasoning and tool details.
+- `jsonl`: structured events for live integrations and transcript replay.
 
 `final` is intended for supervisors and scripts. On success, stdout contains
 only the final assistant message. Fatal diagnostics, including unrecovered
@@ -139,6 +140,64 @@ bash({
   stdin: "Review the current changes and report correctness issues."
 })
 ```
+
+## JSONL events
+
+`mu`, `mu retry`, `mu compact`, and `mu transcript` accept `-o jsonl`. Each
+stdout line is one complete UTF-8 JSON object with one event key, flushed
+immediately, even on a terminal. Read stdout while Mu runs. Allow long lines:
+the complete Bash command and stdin are included and may contain secrets.
+
+```sh
+printf '%s' 'Check the build' | mu -o jsonl | jq --unbuffered -c .
+mu transcript -o jsonl | jq -r '.bash.command // empty'
+```
+
+Example live stream (optional accounting fields omitted):
+
+```jsonl
+{"user":{"text":"Check the build","cwd":"/work","model":"test/model","internal":false}}
+{"assistant":"I'll check"}
+{"assistant":" the build."}
+{"preparing":{}}
+{"preparing":{"title":"Check build","risk":"readonly"}}
+{"response":{"status":"accepted","finish":"tool_calls"}}
+{"bash":{"command":"cargo check","title":"Check build","risk":"readonly"}}
+{"output":"Finished dev profile\n"}
+{"exit":{"code":0,"elapsed_ms":832}}
+{"assistant":"The build succeeds."}
+{"response":{"status":"accepted","finish":"stop"}}
+{"done":{"status":"success"}}
+```
+
+- `user` starts a prompt. `internal: true` identifies a compaction prompt.
+  A retry can continue an existing turn without another `user`.
+- Append `assistant`, `reasoning` (displayable text only), and `output`
+  strings without adding separators. Fragment boundaries carry no meaning.
+  `thinking` indicates reasoning activity, including opaque reasoning.
+- `preparing` replaces a single provisional tool display. Show a spinner for
+  `{}`, then the risk-colored title when both fields are complete. Neither
+  means execution has started. `{"cancelled":"bash"}` removes the preview.
+- `response` closes a provider attempt. Keep the streamed assistant content
+  for `accepted` (`finish`: `tool_calls`, `resume`, or `stop`); discard it for
+  `discarded`. A tool preview can remain visible across acceptance.
+- `bash` replaces any preview with the complete accepted arguments. Calls
+  are presented in order, even when executed concurrently. Later calls and
+  replay may skip both previews. Combined, redacted `output` is followed by
+  `exit` (including nonzero codes) or `failure` (error or unavailable result).
+- `trap` replaces any preview with the complete blocked arguments, effective
+  cwd, trap level and number of later pending calls. The call did not start.
+- `notice`, `retry`, and `compaction` (`started` or `applied`) report progress.
+- `done.status` is `success`, `trapped`, `soft_interrupted`, `interrupted`,
+  or `failed`. Accounting fields are optional; durations are milliseconds.
+  Check the process exit status too. Early errors can produce only stderr,
+  and abrupt termination can leave an unterminated final line. Ignore unknown
+  events and fields.
+
+Replay uses the same protocol, not a recording of stdout. It emits accepted
+content, stored bounded Bash results and `done` for completed user turns.
+It does not recreate provisional updates, rejected attempts or original chunk
+boundaries. An unresolved historical command has an incomplete result.
 
 ## Patch editing
 

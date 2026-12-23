@@ -2,10 +2,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::bash;
 use crate::bash::{BashRisk, ToolResult};
 use crate::compaction;
 use crate::config::Config;
@@ -25,6 +24,7 @@ use crate::store::{
     PendingCompaction, ProviderFailure, ProviderOrigin, RESUME_PROMPT, Store,
 };
 use crate::system_prompt::SystemPromptSource;
+use crate::{OutputFormat, bash};
 
 #[derive(Debug)]
 pub struct AutoResumeExhausted {
@@ -127,12 +127,33 @@ impl<'a> AgentLoop<'a> {
                 candidate_tokens,
                 None,
             )?;
-        } else {
-            self.store
-                .materialize_queued_prompt(self.session_id)?
-                .ok_or_else(|| anyhow::anyhow!("queued prompt disappeared"))?;
+        } else if !self.materialize_prompt()? {
+            bail!("queued prompt disappeared");
         }
         self.run_turn_inner(Vec::new(), None).await
+    }
+
+    fn materialize_prompt(&mut self) -> Result<bool> {
+        let Some(id) = self.store.materialize_queued_prompt(self.session_id)? else {
+            return Ok(false);
+        };
+        self.show_prompt(id)?;
+        Ok(true)
+    }
+
+    fn show_prompt(&mut self, id: i64) -> Result<()> {
+        if self.renderer.output_format() == OutputFormat::Jsonl {
+            let (text, cwd, internal) = self.store.turn_prompt(self.session_id, id)?;
+            let model = self.model.active_model();
+            let name = if self.model.is_floating() {
+                format!("{}/{}", model.provider_id, model.canonical)
+            } else {
+                model.canonical.clone()
+            };
+            self.renderer
+                .transcript_prompt(Some(&name), None, &cwd, &text, internal)?;
+        }
+        Ok(())
     }
 
     pub async fn resume_turn(&mut self, approved_call: Option<i64>) -> Result<TurnResult> {
@@ -211,12 +232,7 @@ impl<'a> AgentLoop<'a> {
                     .is_some()
             {
                 self.finish_compaction(state)?;
-                if state.mode == CompactionMode::AwaitUser
-                    && self
-                        .store
-                        .materialize_queued_prompt(self.session_id)?
-                        .is_none()
-                {
+                if state.mode == CompactionMode::AwaitUser && !self.materialize_prompt()? {
                     break None;
                 }
                 active_compaction = None;
@@ -226,7 +242,7 @@ impl<'a> AgentLoop<'a> {
             // Check once per candidate, not on transient retries or corrective omissions.
             let after_tools = matches!(context.last(), Some(Message::Tool { .. }));
             let mut check_hard = after_tools && self.store.has_unsent_results(self.session_id)?;
-            let (exchange_id, stream_result, streamed_header) = loop {
+            let (exchange_id, stream_result, streamed_header, streamed_text) = loop {
                 if bash::soft_interrupt_requested() {
                     return self.turn_result(total_usage, None, TurnStop::SoftInterrupted(0));
                 }
@@ -413,7 +429,7 @@ impl<'a> AgentLoop<'a> {
                     return Err(error.into());
                 }
                 let error = match result {
-                    Ok(r) => break (exchange_id, r, header),
+                    Ok(r) => break (exchange_id, r, header, current_partial_output),
                     Err(error) => error,
                 };
                 let request_context_tokens = estimate_messages_tokens(
@@ -437,6 +453,7 @@ impl<'a> AgentLoop<'a> {
                         usage: current_usage.as_ref(),
                     },
                 )?;
+                self.renderer.response(None)?;
                 if self.recover_unsupported_input(
                     &request,
                     &error,
@@ -554,6 +571,7 @@ impl<'a> AgentLoop<'a> {
                         usage: stream_result.usage.as_ref(),
                     },
                 )?;
+                self.renderer.response(None)?;
                 return Err(error.into());
             }
 
@@ -601,6 +619,19 @@ impl<'a> AgentLoop<'a> {
                 },
             )?;
             let accepted_message = context.push_mut(accepted_message);
+            // Some providers deliver text only in the terminal snapshot.
+            if self.renderer.output_format() == OutputFormat::Jsonl
+                && let Some(text) = accepted_message.assistant_text()
+                && let Some(suffix) = text.strip_prefix(&streamed_text)
+            {
+                self.renderer.assistant_text(suffix)?;
+            }
+            self.renderer
+                .response(Some(match stream_result.finish_reason {
+                    FinishReason::ToolCalls => "tool_calls",
+                    FinishReason::Resume if resumable => "resume",
+                    _ => "stop",
+                }))?;
             self.renderer.provider_tier(
                 self.model.active_model().processing.as_deref(),
                 crate::provider::reported_service_tier(stream_result.native_response.as_ref()),
@@ -842,7 +873,7 @@ impl<'a> AgentLoop<'a> {
             .get_session(self.session_id)?
             .ok_or_else(|| anyhow::anyhow!("session not found: {}", self.session_id))?
             .cwd;
-        self.store.start_compaction_turn(
+        let turn_id = self.store.start_compaction_turn(
             self.session_id,
             CompactionStart {
                 cwd: &cwd,
@@ -864,7 +895,7 @@ impl<'a> AgentLoop<'a> {
             self.model_context_window(),
             None,
         )?;
-        Ok(())
+        self.show_prompt(turn_id)
     }
 
     fn prepare_compaction(&self) -> Result<Option<PendingCompaction>> {
@@ -1053,7 +1084,7 @@ fn partial_response(text: &str) -> Option<Value> {
     (!text.is_empty()).then(|| serde_json::json!({"output_text":text}))
 }
 
-fn merge_usage(total: &mut Usage, addition: &Usage) {
+pub(crate) fn merge_usage(total: &mut Usage, addition: &Usage) {
     total.input_tokens = total.input_tokens.saturating_add(addition.input_tokens);
     total.cache_read_input_tokens = total
         .cache_read_input_tokens
@@ -1093,25 +1124,49 @@ impl StreamingCommandHeader {
     ) -> std::io::Result<()> {
         // Only the first call can stream into the current transcript block.
         // Later headers are rendered from their accepted arguments in order.
-        if delta.index != 0 || renderer.output_format() == crate::OutputFormat::Final {
+        if delta.index != 0 || renderer.output_format() == OutputFormat::Final {
             return Ok(());
+        }
+        let jsonl = renderer.output_format() == OutputFormat::Jsonl;
+        if jsonl {
+            // Only preview metadata. The provider already assembles the authoritative arguments.
+            if self.display.title_line_done {
+                return Ok(());
+            }
+            if !self.display.started {
+                renderer.bash_header_start()?;
+                self.display.started = true;
+            }
         }
         self.arguments.push_str(&delta.arguments_delta);
         let (args, partial, complete) = header_fields(&self.arguments);
-        if !self.display.started && trap != bash::TrapLevel::Off {
-            let risk = args["risk"]
+        let finished = |key: &str| {
+            args[key]
                 .as_str()
-                .filter(|_| partial.as_deref() != Some("risk"));
-            if risk.map_or(!complete, |s| s.parse().is_ok_and(|risk| trap.traps(risk))) {
-                return Ok(());
+                .filter(|_| partial.as_deref() != Some(key))
+        };
+        let risk = finished("risk");
+        if jsonl {
+            if let (Some(title), Some(risk)) = (finished("title"), risk) {
+                self.display.title_line_done = true;
+                if risk.parse().is_ok_and(|risk| !trap.traps(risk)) {
+                    renderer.jsonl("preparing", json!({"title": title, "risk": risk}))?;
+                }
             }
+            return Ok(());
+        }
+        if !self.display.started
+            && trap != bash::TrapLevel::Off
+            && risk.map_or(!complete, |s| s.parse().is_ok_and(|risk| trap.traps(risk)))
+        {
+            return Ok(());
         }
         self.display
             .update(renderer, &args, partial.as_deref(), complete)
     }
 
     fn finish(&mut self, renderer: &mut Renderer, args: &Value) -> std::io::Result<()> {
-        if !self.display.started {
+        if renderer.output_format() == OutputFormat::Jsonl || !self.display.started {
             return renderer.bash_header_full(args);
         }
         std::mem::take(&mut self.display).update(renderer, args, None, true)
@@ -1559,6 +1614,133 @@ mod tests {
         }
     }
 
+    #[test]
+    fn jsonl_previews_before_command_and_stdin() -> Result<()> {
+        let (mut renderer, stdout, stderr) =
+            Renderer::with_test_output(OutputFormat::Jsonl, true, true);
+        let mut header = StreamingCommandHeader::default();
+        let mut push = |part: &str| {
+            header.push(
+                &mut renderer,
+                ToolCallDelta {
+                    index: 0,
+                    arguments_delta: part.into(),
+                },
+                bash::TrapLevel::Destructive,
+            )
+        };
+
+        push("")?;
+        assert_eq!(stdout.events(), [json!({"preparing":{}})]);
+        push(r#"{"risk":"readonly","title":"Check \"the"#)?;
+        assert_eq!(stdout.events().len(), 1);
+        push(r#" build\"","#)?;
+        assert_eq!(
+            stdout.events()[1],
+            json!({"preparing":{"title":"Check \"the build\"","risk":"readonly"}})
+        );
+        let args = json!({"risk":"readonly","title":"Check \"the build\"","command":"cat","stdin":"a\n\"b\"".repeat(20000)});
+        push(&format!(
+            "\"command\":\"cat\",\"stdin\":{}}}",
+            args["stdin"]
+        ))?;
+        assert_eq!(stdout.events().len(), 2);
+        header.finish(&mut renderer, &args)?;
+        renderer.bash_output("\x1b[31mhello\n\0")?;
+        renderer.tool_finished(7, Duration::from_millis(12))?;
+        assert_eq!(
+            &stdout.events()[2..],
+            &[
+                json!({"bash":args}),
+                json!({"output":"\x1b[31mhello\n\0"}),
+                json!({"exit":{"code":7,"elapsed_ms":12}}),
+            ]
+        );
+        assert!(stderr.transcript().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn jsonl_preparation_is_cancelled_or_replaced_by_a_full_trap() -> Result<()> {
+        let (mut renderer, stdout, _) = Renderer::with_test_output(OutputFormat::Jsonl, true, true);
+        renderer.bash_header_start()?;
+        renderer.response(None)?;
+        let args = json!({"title":"Blocked","risk":"destructive","command":"cat","stdin":"a\nb"});
+        let trap = bash::TrapLevel::Destructive;
+        StreamingCommandHeader::default().push(
+            &mut renderer,
+            ToolCallDelta {
+                index: 0,
+                arguments_delta: args.to_string(),
+            },
+            trap,
+        )?;
+        renderer.trapped_bash(&args, trap, 1)?;
+        let events = stdout.events();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[1], json!({"cancelled":"bash"}));
+        assert_eq!(events[2], json!({"response":{"status":"discarded"}}));
+        assert_eq!(events[3], json!({"preparing":{}}));
+        assert_eq!(events[4]["trap"]["stdin"], "a\nb");
+        assert_eq!(events[4]["trap"]["pending"], 1);
+        assert!(events[4]["trap"]["cwd"].as_str().unwrap().starts_with('/'));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jsonl_live_and_replay_share_accepted_events() -> Result<()> {
+        let store = Store::open_memory()?;
+        let session = store.create_session_seeded("system")?;
+        let config = test_config();
+        store.queue_prompt(
+            &session.id,
+            "/tmp",
+            None,
+            &"work".into(),
+            "test/fake-model",
+            config.trap,
+        )?;
+        let args = json!({"title":"Echo","risk":"readonly","command":"cat; exit 7","stdin":"first\nsecond"});
+        let mut call = tools(&[("call", args.clone())]);
+        call.usage = usage(10, 4);
+        let mut reply = answer("done");
+        reply.usage = usage(20, 2);
+        let provider = Script::new([Ok(call), Ok(reply)]);
+        let (mut renderer, live, _) = Renderer::with_test_output(OutputFormat::Jsonl, false, false);
+        let result = test_agent(&config, &store, &session.id, &mut renderer, provider)
+            .run_queued_turn()
+            .await?;
+        renderer.jsonl_success(Some(&result.usage), None, None)?;
+        let (mut renderer, replay, _) = Renderer::with_test_output(OutputFormat::Jsonl, true, true);
+        crate::replay_transcript(
+            &mut renderer,
+            &store.transcript_events(&session.id)?,
+            OutputFormat::Jsonl,
+            |_| None,
+        )?;
+        let events = replay.events();
+        assert_eq!(events[0]["user"]["text"], "work");
+        assert_eq!(events[1]["response"]["finish"], "tool_calls");
+        assert_eq!(events[2]["bash"], args);
+        assert_eq!(events[3]["output"], "first\nsecond");
+        assert_eq!(events[4]["exit"]["code"], 7);
+        assert_eq!(events[5]["assistant"], "done");
+        assert_eq!(events[6]["response"]["finish"], "stop");
+        assert_eq!(events[7]["done"]["status"], "success");
+        assert_eq!(events[7]["done"]["input_tokens"], 30);
+        assert_eq!(events[7]["done"]["output_tokens"], 6);
+        let live = live.events();
+        let output: String = live.iter().filter_map(|e| e["output"].as_str()).collect();
+        assert_eq!(output, events[3]["output"]);
+        let not_output = |e: &&Value| e.get("output").is_none();
+        assert!(
+            live.iter()
+                .filter(not_output)
+                .eq(events.iter().filter(not_output))
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn refusal_is_audit_only_and_manual_retry_recovers() {
         let store = Store::open_memory().unwrap();
@@ -1613,7 +1795,8 @@ mod tests {
     async fn live_provider_retry_completes_turn() {
         let (store, session) = test_turn();
         let config = test_config();
-        let (mut renderer, _, _) = Renderer::with_test_output(OutputFormat::Final, false, false);
+        let (mut renderer, stdout, _) =
+            Renderer::with_test_output(OutputFormat::Jsonl, false, false);
         let mut agent = test_agent(
             &config,
             &store,
@@ -1622,6 +1805,13 @@ mod tests {
             RetryThenStopProvider(false.into()),
         );
         let result = agent.run_turn().await.unwrap();
+
+        let events = stdout.events();
+        assert_eq!(events[0]["assistant"], "discarded partial");
+        assert_eq!(events[1]["response"]["status"], "discarded");
+        assert_eq!(events[2]["retry"]["attempt"], 1);
+        assert_eq!(events[3]["assistant"], "done");
+        assert_eq!(events[4]["response"]["status"], "accepted");
 
         // The transient provider error was retried in-process without adding a
         // second user message, and the session is clean after completion.

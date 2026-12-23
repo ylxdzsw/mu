@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::OutputFormat;
-use crate::provider::ReasoningVisibility;
+use crate::provider::{ReasoningVisibility, Usage};
 use crate::store::CompactionTrigger;
 
 const RESET: &str = "\x1b[0m";
@@ -107,6 +108,15 @@ impl SharedOutput {
     pub(crate) fn transcript(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
+
+    pub(crate) fn events(&self) -> Vec<Value> {
+        let output = self.transcript();
+        assert!(output.ends_with('\n'));
+        output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -135,7 +145,8 @@ impl Renderer {
         turn_done_bell_min_duration: Option<Duration>,
     ) -> Self {
         let stdout = io::stdout();
-        let styled = format != OutputFormat::Final && stdout.is_terminal();
+        let styled =
+            !matches!(format, OutputFormat::Final | OutputFormat::Jsonl) && stdout.is_terminal();
         let line_width =
             styled.then(|| stdout_terminal_width(&stdout).unwrap_or(DEFAULT_TERMINAL_WIDTH));
         let stderr = io::stderr();
@@ -175,6 +186,7 @@ impl Renderer {
         line_width: Option<usize>,
         turn_done_bell_min_duration: Option<Duration>,
     ) -> Self {
+        let line_width = line_width.filter(|_| format != OutputFormat::Jsonl);
         Self {
             stdout,
             stderr,
@@ -224,6 +236,24 @@ impl Renderer {
         (renderer, stdout, stderr)
     }
 
+    // Keep text fragments and complete argument objects borrowed, including large stdin.
+    pub(crate) fn jsonl(&mut self, kind: &str, data: impl serde::Serialize) -> io::Result<()> {
+        debug_assert_eq!(self.format, OutputFormat::Jsonl);
+        serde::Serializer::collect_map(
+            &mut serde_json::Serializer::new(&mut self.stdout),
+            [(kind, data)],
+        )?;
+        self.stdout.write_all(b"\n")?;
+        self.stdout.flush()
+    }
+
+    pub(crate) fn jsonl_fields(&mut self, kind: &str, mut data: Value) -> io::Result<()> {
+        data.as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        self.jsonl(kind, data)
+    }
+
     pub fn markdown_document(&mut self, provenance: &str, text: &str) -> io::Result<()> {
         self.end_reasoning_run()?;
         if !self.styled {
@@ -246,7 +276,18 @@ impl Renderer {
         context_percent: Option<(f64, bool)>,
         cwd: &str,
         text: &str,
+        internal: bool,
     ) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl_fields(
+                "user",
+                json!({
+                    "text": text, "cwd": cwd, "model": model, "internal": internal,
+                    "context_percent": context_percent.map(|(pct, _)| pct),
+                    "context_estimated": context_percent.map(|(_, estimated)| estimated),
+                }),
+            );
+        }
         self.assistant_end()?;
         self.end_reasoning_run()?;
         self.ensure_block_separator_if_needed()?;
@@ -279,6 +320,9 @@ impl Renderer {
     pub fn assistant_text(&mut self, text: &str) -> io::Result<()> {
         if self.format == OutputFormat::Final || text.is_empty() {
             return Ok(());
+        }
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("assistant", text);
         }
         self.end_reasoning_run()?;
         if !self.styled {
@@ -335,6 +379,9 @@ impl Renderer {
         if self.format == OutputFormat::Final {
             return Ok(());
         }
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("thinking", json!({}));
+        }
         self.assistant_end()?;
         let started = *self.reasoning_run_started.get_or_insert_with(Instant::now);
         self.reasoning = Some(ReasoningState {
@@ -357,6 +404,9 @@ impl Renderer {
         if self.format == OutputFormat::Final || text.is_empty() {
             return Ok(());
         }
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("reasoning", text);
+        }
         let Some(reasoning) = self.reasoning.as_mut() else {
             return Ok(());
         };
@@ -376,6 +426,9 @@ impl Renderer {
     pub fn reasoning_summary_delta(&mut self, part_index: usize, text: &str) -> io::Result<()> {
         if self.format == OutputFormat::Final || text.is_empty() {
             return Ok(());
+        }
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("reasoning", text);
         }
         if self.format == OutputFormat::Full {
             return self.full_reasoning_text(text, Some(part_index));
@@ -468,9 +521,28 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn response(&mut self, finish: Option<&str>) -> io::Result<()> {
+        if self.format != OutputFormat::Jsonl {
+            return Ok(());
+        }
+        if finish != Some("tool_calls") {
+            self.cancel_live_state()?;
+        }
+        let status = if finish.is_some() {
+            "accepted"
+        } else {
+            "discarded"
+        };
+        self.jsonl_fields("response", json!({"status": status, "finish": finish}))
+    }
+
     pub fn bash_header_start(&mut self) -> io::Result<()> {
         if self.format == OutputFormat::Final {
             return Ok(());
+        }
+        if self.format == OutputFormat::Jsonl {
+            self.live_line = Some(LiveLine::ToolComposition);
+            return self.jsonl("preparing", json!({}));
         }
         self.assistant_end()?;
         self.end_reasoning_run()?;
@@ -608,6 +680,10 @@ impl Renderer {
         if self.format == OutputFormat::Final {
             return Ok(());
         }
+        if self.format == OutputFormat::Jsonl {
+            self.live_line = None;
+            return self.jsonl("bash", args);
+        }
         let title = args["title"].as_str().unwrap_or_default();
         let command = args["command"].as_str().unwrap_or_default();
         let risk = args["risk"].as_str();
@@ -679,6 +755,13 @@ impl Renderer {
                 .to_string()
         };
 
+        if self.format == OutputFormat::Jsonl {
+            let mut blocked = args.clone();
+            blocked["cwd"] = cwd.into();
+            blocked["trap"] = json!(trap);
+            blocked["pending"] = later_pending.into();
+            return self.jsonl("trap", blocked);
+        }
         self.write_stdout_committed(&format!("# {title}\n$ [{risk}] {command}"))?;
         if !command.ends_with('\n') {
             self.write_stdout_committed("\n")?;
@@ -716,6 +799,9 @@ impl Renderer {
         if self.format == OutputFormat::Final {
             return Ok(());
         }
+        if self.format == OutputFormat::Jsonl && self.live_line.take().is_some() {
+            return self.jsonl("cancelled", "bash");
+        }
         self.clear_live_line()?;
         self.live_line = None;
         self.reasoning = None;
@@ -740,6 +826,9 @@ impl Renderer {
     pub fn bash_output(&mut self, text: &str) -> io::Result<()> {
         if matches!(self.format, OutputFormat::Final | OutputFormat::Concise) || text.is_empty() {
             return Ok(());
+        }
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("output", text);
         }
         let sanitized = strip_ansi(text);
         let Some(preview) = self.bash_preview.as_mut() else {
@@ -767,6 +856,12 @@ impl Renderer {
     }
 
     pub fn tool_finished(&mut self, exit_code: i32, elapsed: Duration) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl(
+                "exit",
+                json!({"code": exit_code, "elapsed_ms": elapsed.as_millis()}),
+            );
+        }
         if self.format == OutputFormat::Final {
             return Ok(());
         }
@@ -780,6 +875,12 @@ impl Renderer {
     }
 
     pub fn tool_failed(&mut self, error: &str, elapsed: Duration) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl(
+                "failure",
+                json!({"message": error, "elapsed_ms": elapsed.as_millis()}),
+            );
+        }
         if self.format == OutputFormat::Final {
             return Ok(());
         }
@@ -801,6 +902,9 @@ impl Renderer {
     }
 
     pub fn notice(&mut self, msg: &str) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("notice", msg);
+        }
         if self.format == OutputFormat::Final {
             return Ok(());
         }
@@ -811,6 +915,13 @@ impl Renderer {
     }
 
     pub fn soft_interrupt_complete(&mut self, pending: usize) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            self.cancel_live_state()?;
+            return self.jsonl(
+                "done",
+                json!({"status": "soft_interrupted", "pending": pending}),
+            );
+        }
         let suffix = match pending {
             0 => String::new(),
             1 => " · 1 Bash command left pending for retry".to_string(),
@@ -826,6 +937,15 @@ impl Renderer {
         context_window: Option<u64>,
         reason: Option<&str>,
     ) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl_fields(
+                "compaction",
+                json!({
+                    "status": "started", "trigger": trigger, "context_tokens": context_tokens,
+                    "context_window": context_window, "reason": reason,
+                }),
+            );
+        }
         let context = context_window.map_or_else(
             || format!("{} context tokens", format_number(context_tokens)),
             |window| {
@@ -843,6 +963,15 @@ impl Renderer {
     }
 
     pub fn compaction_result(&mut self, report: &CompactionReport) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl_fields("compaction", json!({
+                "status": "applied", "from_epoch": report.from_epoch, "to_epoch": report.to_epoch,
+                "before_context_tokens": report.before_context_tokens,
+                "before_context_window": report.before_context_window,
+                "after_context_tokens_estimate": report.after_context_tokens_estimate,
+                "after_context_window": report.after_context_window, "elapsed_ms": report.elapsed.as_millis(),
+            }));
+        }
         let line = format_compaction_result(report);
         if self.styled {
             self.notice(&line)
@@ -853,6 +982,9 @@ impl Renderer {
     }
 
     pub fn transcript_compaction_result(&mut self, report: &CompactionReport) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.compaction_result(report);
+        }
         self.notice(&format_compaction_result(report))
     }
 
@@ -863,6 +995,11 @@ impl Renderer {
         delay: Duration,
         reason: &str,
     ) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl("retry", json!({
+                "attempt": retry_count, "limit": max_auto_retries, "delay_ms": delay.as_millis(), "reason": reason,
+            }));
+        }
         self.notice(&format!(
             "[mu] retrying [{retry_count}/{max_auto_retries}] in {}s after {reason}",
             delay.as_secs()
@@ -870,6 +1007,12 @@ impl Renderer {
     }
 
     pub fn turn_auto_resume(&mut self, retry_count: u64, max_auto_retries: u64) -> io::Result<()> {
+        if self.format == OutputFormat::Jsonl {
+            return self.jsonl(
+                "retry",
+                json!({"attempt": retry_count, "limit": max_auto_retries, "reason": "auto_resume"}),
+            );
+        }
         self.notice(&format!(
             "[mu] auto-resuming [{retry_count}/{max_auto_retries}] after incomplete response"
         ))
@@ -939,6 +1082,26 @@ impl Renderer {
                 tiers.push(tier.into());
             }
         }
+    }
+
+    pub fn jsonl_success(
+        &mut self,
+        usage: Option<&Usage>,
+        context_pct: Option<(f64, bool)>,
+        elapsed: Option<Duration>,
+    ) -> io::Result<()> {
+        self.jsonl_fields("done", json!({
+            "status": "success",
+            "input_tokens": usage.map(Usage::visible_input_tokens),
+            "output_tokens": usage.map(Usage::visible_output_tokens),
+            "cache_read_input_tokens": usage.map(|u| u.cache_read_input_tokens),
+            "cache_write_input_tokens": usage.and_then(|u| u.cache_write_input_tokens),
+            "context_percent": context_pct.map(|(pct, _)| pct),
+            "context_estimated": context_pct.map(|(_, estimated)| estimated),
+            "elapsed_ms": elapsed.map(|duration| duration.as_millis()),
+            "requested_tiers": self.processing_requested.then_some(&self.requested_tiers),
+            "served_tiers": self.served_tiers.iter().any(|tier| tier != "unknown").then_some(&self.served_tiers),
+        }))
     }
 
     pub fn turn_summary(
