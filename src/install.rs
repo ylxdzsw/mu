@@ -26,6 +26,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("mount.md", include_str!("../builtins/mount.md")),
     ("mu-doc.md", include_str!("../builtins/mu-doc.md")),
     ("mu-history.md", include_str!("../builtins/mu-history.md")),
+    ("persistent", include_str!("../builtins/persistent")),
     ("subagent.md", include_str!("../builtins/subagent.md")),
     ("ultracode", include_str!("../builtins/ultracode")),
 ];
